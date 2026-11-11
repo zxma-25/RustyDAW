@@ -3,6 +3,8 @@ pub mod clip;
 pub mod clock;
 pub mod engine;
 pub mod messages;
+mod midi;
+mod synth;
 
 pub use clip::AudioClip;
 #[allow(unused_imports)]
