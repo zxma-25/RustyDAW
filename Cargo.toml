@@ -1,0 +1,13 @@
+[package]
+name = "efame"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+egui = "0.37.0"
+eframe = "0.37.0"
+cpal = "0.15"
+rtrb = "0.3"
+hound = "3.5"
+rfd = "0.15"
+
