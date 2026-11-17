@@ -3,11 +3,19 @@ pub mod clip;
 pub mod clock;
 pub mod engine;
 pub mod messages;
-mod midi;
-mod synth;
+pub mod midi;
+pub mod settings;
+pub mod synth;
+pub mod track;
 
 pub use clip::AudioClip;
 #[allow(unused_imports)]
 pub use clock::{MusicalTime, TransportClock};
 pub use engine::{AudioEngine, AudioEngineHandle};
 pub use messages::{AudioCommand, AudioTelemetry, PlaybackSource, Waveform};
+pub use midi::{MidiClip, MidiNote};
+pub use settings::DawSettings;
+#[allow(unused_imports)]
+pub use synth::{AdsrEnvelope, PolySynth};
+#[allow(unused_imports)]
+pub use track::{is_track_active, TrackChannelStrip, TrackMetadata, TrackType, MAX_TRACKS};

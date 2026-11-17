@@ -2,6 +2,7 @@ use super::clock::TransportClock;
 use super::messages::{AudioCommand, AudioTelemetry, PlaybackSource, Waveform};
 use super::midi::MidiClip;
 use super::synth::PolySynth;
+use super::track::{is_track_active, TrackChannelStrip, MAX_TRACKS};
 use rtrb::{Consumer, Producer};
 use std::f32::consts::PI;
 use std::sync::Arc;
@@ -42,10 +43,15 @@ pub struct AudioProcessor {
     click_freq: f32,
     click_amp: f32,
 
-    // Polyphonic Synthesizer & MIDI Sequencer
+    // Multi-Track Mixer Channel Strips
+    pub track_strips: [TrackChannelStrip; MAX_TRACKS],
+
+    // Polyphonic Synthesizers (Track 1: Lead, Track 2: Bass)
     pub synth: PolySynth,
+    pub bass_synth: PolySynth,
     midi_clip: Option<Arc<MidiClip>>,
     sounding_notes: [bool; 128],
+    sounding_notes_bass: [bool; 128],
 
     cmd_consumer: Consumer<AudioCommand>,
     telemetry_producer: Producer<AudioTelemetry>,
@@ -63,6 +69,11 @@ impl AudioProcessor {
         let clock = TransportClock::new(sample_rate as f64, 120.0, 4, 4);
         let click_total = (sample_rate * 0.018).round() as usize;
 
+        let mut bass_synth = PolySynth::new();
+        bass_synth.waveform = Waveform::Saw;
+        bass_synth.cutoff = 1800.0;
+        bass_synth.set_adsr(0.01, 0.25, 0.5, 0.2);
+
         Self {
             sample_rate,
             channels: channels.max(1),
@@ -74,7 +85,7 @@ impl AudioProcessor {
             muted: false,
             is_playing: false,
             waveform: Waveform::Sine,
-            playback_source: PlaybackSource::MidiSynth,
+            playback_source: PlaybackSource::All,
             rng_state: 123456789,
 
             current_clip: None,
@@ -94,9 +105,18 @@ impl AudioProcessor {
             click_freq: 1200.0,
             click_amp: 0.7,
 
+            track_strips: [
+                TrackChannelStrip::new(0.85, 0.0),  // Track 0: Drums & Audio
+                TrackChannelStrip::new(0.80, -0.15), // Track 1: Synth Lead (slightly left)
+                TrackChannelStrip::new(0.85, 0.15),  // Track 2: Synth Bass (slightly right)
+                TrackChannelStrip::new(0.50, 0.0),  // Track 3: Tone Generator
+            ],
+
             synth: PolySynth::new(),
+            bass_synth,
             midi_clip: None,
             sounding_notes: [false; 128],
+            sounding_notes_bass: [false; 128],
 
             cmd_consumer,
             telemetry_producer,
@@ -137,7 +157,9 @@ impl AudioProcessor {
                 AudioCommand::Pause => {
                     self.is_playing = false;
                     self.synth.all_notes_off();
+                    self.bass_synth.all_notes_off();
                     self.sounding_notes.fill(false);
+                    self.sounding_notes_bass.fill(false);
                 }
                 AudioCommand::Stop => {
                     self.is_playing = false;
@@ -145,7 +167,9 @@ impl AudioProcessor {
                     self.prev_beat_index = usize::MAX;
                     self.prev_bar_index = usize::MAX;
                     self.synth.all_notes_off();
+                    self.bass_synth.all_notes_off();
                     self.sounding_notes.fill(false);
+                    self.sounding_notes_bass.fill(false);
                 }
                 AudioCommand::Seek(frame) => {
                     self.playhead_frame = if self.clip_frames > 0 {
@@ -156,7 +180,9 @@ impl AudioProcessor {
                     self.prev_beat_index = usize::MAX;
                     self.prev_bar_index = usize::MAX;
                     self.synth.all_notes_off();
+                    self.bass_synth.all_notes_off();
                     self.sounding_notes.fill(false);
+                    self.sounding_notes_bass.fill(false);
                 }
                 AudioCommand::SetVolume(v) => self.target_volume = v.clamp(0.0, 1.0),
                 AudioCommand::SetFrequency(f) => self.target_frequency = f.clamp(20.0, 20_000.0),
@@ -195,20 +221,32 @@ impl AudioProcessor {
                     self.playhead_frame = 0;
                 }
                 AudioCommand::LiveNoteOn { pitch, velocity } => {
-                    self.synth.note_on(pitch, velocity);
+                    if pitch < 48 {
+                        self.bass_synth.note_on(pitch, velocity);
+                    } else {
+                        self.synth.note_on(pitch, velocity);
+                    }
                 }
                 AudioCommand::LiveNoteOff { pitch } => {
-                    self.synth.note_off(pitch);
+                    if pitch < 48 {
+                        self.bass_synth.note_off(pitch);
+                    } else {
+                        self.synth.note_off(pitch);
+                    }
                 }
                 AudioCommand::LoadMidiClip(clip) => {
                     self.midi_clip = Some(clip);
                     self.synth.all_notes_off();
+                    self.bass_synth.all_notes_off();
                     self.sounding_notes.fill(false);
+                    self.sounding_notes_bass.fill(false);
                 }
                 AudioCommand::UnloadMidiClip => {
                     self.midi_clip = None;
                     self.synth.all_notes_off();
+                    self.bass_synth.all_notes_off();
                     self.sounding_notes.fill(false);
+                    self.sounding_notes_bass.fill(false);
                 }
                 AudioCommand::SetSynthParams {
                     waveform,
@@ -222,6 +260,28 @@ impl AudioProcessor {
                     self.synth.set_adsr(attack, decay, sustain, release);
                     self.synth.cutoff = cutoff;
                 }
+
+                // Track Mixer Controls
+                AudioCommand::SetTrackVolume { track_idx, volume } => {
+                    if track_idx < MAX_TRACKS {
+                        self.track_strips[track_idx].target_volume = volume.clamp(0.0, 1.5);
+                    }
+                }
+                AudioCommand::SetTrackPan { track_idx, pan } => {
+                    if track_idx < MAX_TRACKS {
+                        self.track_strips[track_idx].target_pan = pan.clamp(-1.0, 1.0);
+                    }
+                }
+                AudioCommand::SetTrackMute { track_idx, muted } => {
+                    if track_idx < MAX_TRACKS {
+                        self.track_strips[track_idx].muted = muted;
+                    }
+                }
+                AudioCommand::SetTrackSolo { track_idx, soloed } => {
+                    if track_idx < MAX_TRACKS {
+                        self.track_strips[track_idx].soloed = soloed;
+                    }
+                }
             }
         }
     }
@@ -233,13 +293,36 @@ impl AudioProcessor {
         let frames = output.len() / self.channels;
         let mut peak_l = 0.0f32;
         let mut peak_r = 0.0f32;
+        const SMOOTHING: f32 = 0.005;
+
+        // Check track mute/solo active states
+        let active_0 = is_track_active(0, &self.track_strips);
+        let active_1 = is_track_active(1, &self.track_strips);
+        let active_2 = is_track_active(2, &self.track_strips);
+        let active_3 = is_track_active(3, &self.track_strips);
 
         if !self.is_playing || self.muted {
-            // Even if paused/muted, process live audition synth voices so they ring out and fade cleanly
+            // Even when paused/muted, process live audition synth voices so they ring out cleanly
             for frame in output.chunks_exact_mut(self.channels) {
                 let (sl, sr) = self.synth.process_sample(self.sample_rate);
-                let out_l = if self.muted { 0.0 } else { sl * self.volume };
-                let out_r = if self.muted { 0.0 } else { sr * self.volume };
+                let (bl, br) = self.bass_synth.process_sample(self.sample_rate);
+
+                let (t1_l, t1_r) = self.track_strips[1].process_sample(sl, sr, SMOOTHING);
+                let (t2_l, t2_r) = self.track_strips[2].process_sample(bl, br, SMOOTHING);
+
+                let mut master_l = 0.0f32;
+                let mut master_r = 0.0f32;
+                if active_1 {
+                    master_l += t1_l;
+                    master_r += t1_r;
+                }
+                if active_2 {
+                    master_l += t2_l;
+                    master_r += t2_r;
+                }
+
+                let out_l = if self.muted { 0.0 } else { master_l * self.volume };
+                let out_r = if self.muted { 0.0 } else { master_r * self.volume };
 
                 let abs_l = out_l.abs();
                 let abs_r = out_r.abs();
@@ -258,8 +341,6 @@ impl AudioProcessor {
                 }
             }
         } else {
-            const SMOOTHING: f32 = 0.005;
-
             let play_gen = self.playback_source == PlaybackSource::ToneGenerator
                 || self.playback_source == PlaybackSource::All;
             let play_clip = (self.playback_source == PlaybackSource::Clip
@@ -298,31 +379,68 @@ impl AudioProcessor {
                         let beat_in_clip = total_beats % clip_length;
 
                         // Check which notes should be playing at this beat
-                        let mut desired_notes = [false; 128];
+                        let mut desired_lead = [false; 128];
+                        let mut desired_bass = [false; 128];
+
                         for note in &midi.notes {
                             if beat_in_clip >= note.start_beat && beat_in_clip < note.end_beat() {
-                                desired_notes[note.pitch as usize] = true;
-                                if !self.sounding_notes[note.pitch as usize] {
-                                    self.synth.note_on(note.pitch, note.velocity);
-                                    self.sounding_notes[note.pitch as usize] = true;
+                                if note.pitch < 48 {
+                                    desired_bass[note.pitch as usize] = true;
+                                    if !self.sounding_notes_bass[note.pitch as usize] {
+                                        self.bass_synth.note_on(note.pitch, note.velocity);
+                                        self.sounding_notes_bass[note.pitch as usize] = true;
+                                    }
+                                } else {
+                                    desired_lead[note.pitch as usize] = true;
+                                    if !self.sounding_notes[note.pitch as usize] {
+                                        self.synth.note_on(note.pitch, note.velocity);
+                                        self.sounding_notes[note.pitch as usize] = true;
+                                    }
                                 }
                             }
                         }
 
-                        // Stop notes that finished
+                        // Stop lead notes that finished
                         for pitch in 0..128 {
-                            if self.sounding_notes[pitch] && !desired_notes[pitch] {
+                            if self.sounding_notes[pitch] && !desired_lead[pitch] {
                                 self.synth.note_off(pitch as u8);
                                 self.sounding_notes[pitch] = false;
+                            }
+                            if self.sounding_notes_bass[pitch] && !desired_bass[pitch] {
+                                self.bass_synth.note_off(pitch as u8);
+                                self.sounding_notes_bass[pitch] = false;
                             }
                         }
                     }
                 }
 
-                let mut sample_l = 0.0f32;
-                let mut sample_r = 0.0f32;
+                // Track 0: Audio Clip Playback
+                let mut raw_clip_l = 0.0f32;
+                let mut raw_clip_r = 0.0f32;
+                if play_clip {
+                    if let Some(clip) = &self.current_clip {
+                        if self.playhead_frame < self.clip_frames {
+                            let idx = self.playhead_frame * 2;
+                            if idx + 1 < clip.len() {
+                                raw_clip_l = clip[idx];
+                                raw_clip_r = clip[idx + 1];
+                            }
+                        }
+                    }
+                }
+                let (t0_l, t0_r) = self.track_strips[0].process_sample(raw_clip_l, raw_clip_r, SMOOTHING);
 
-                // 3. Synthesizer Tone Generator
+                // Track 1: Synth Lead
+                let (raw_synth_l, raw_synth_r) = self.synth.process_sample(self.sample_rate);
+                let (t1_l, t1_r) = self.track_strips[1].process_sample(raw_synth_l, raw_synth_r, SMOOTHING);
+
+                // Track 2: Synth Bass
+                let (raw_bass_l, raw_bass_r) = self.bass_synth.process_sample(self.sample_rate);
+                let (t2_l, t2_r) = self.track_strips[2].process_sample(raw_bass_l, raw_bass_r, SMOOTHING);
+
+                // Track 3: Tone Generator
+                let mut raw_gen_l = 0.0f32;
+                let mut raw_gen_r = 0.0f32;
                 if play_gen {
                     let phase_inc = self.frequency / self.sample_rate;
                     self.phase = (self.phase + phase_inc).fract();
@@ -340,29 +458,33 @@ impl AudioProcessor {
                         Waveform::Triangle => 2.0 * (2.0 * (self.phase - 0.5).abs() - 0.5),
                         Waveform::Noise => self.next_noise(),
                     };
-                    sample_l += raw_sample * 0.4;
-                    sample_r += raw_sample * 0.4;
+                    raw_gen_l = raw_sample * 0.4;
+                    raw_gen_r = raw_sample * 0.4;
+                }
+                let (t3_l, t3_r) = self.track_strips[3].process_sample(raw_gen_l, raw_gen_r, SMOOTHING);
+
+                // Sum active tracks onto Master Bus
+                let mut master_l = 0.0f32;
+                let mut master_r = 0.0f32;
+
+                if active_0 {
+                    master_l += t0_l;
+                    master_r += t0_r;
+                }
+                if active_1 {
+                    master_l += t1_l;
+                    master_r += t1_r;
+                }
+                if active_2 {
+                    master_l += t2_l;
+                    master_r += t2_r;
+                }
+                if active_3 {
+                    master_l += t3_l;
+                    master_r += t3_r;
                 }
 
-                // 4. Audio Clip Sample Playback
-                if play_clip {
-                    if let Some(clip) = &self.current_clip {
-                        if self.playhead_frame < self.clip_frames {
-                            let idx = self.playhead_frame * 2;
-                            if idx + 1 < clip.len() {
-                                sample_l += clip[idx];
-                                sample_r += clip[idx + 1];
-                            }
-                        }
-                    }
-                }
-
-                // 5. Polyphonic Synth Render
-                let (synth_l, synth_r) = self.synth.process_sample(self.sample_rate);
-                sample_l += synth_l;
-                sample_r += synth_r;
-
-                // 6. Metronome Click Sound
+                // Metronome Click Sound
                 if self.metronome_enabled && self.click_samples_left > 0 {
                     let progress =
                         self.click_samples_left as f32 / self.click_total_samples as f32;
@@ -376,8 +498,8 @@ impl AudioProcessor {
                         (self.click_phase + self.click_freq / self.sample_rate).fract();
                     self.click_samples_left -= 1;
 
-                    sample_l += click_val;
-                    sample_r += click_val;
+                    master_l += click_val;
+                    master_r += click_val;
                 }
 
                 // Advance playhead
@@ -399,13 +521,15 @@ impl AudioProcessor {
                         self.is_playing = false;
                         self.playhead_frame = 0;
                         self.synth.all_notes_off();
+                        self.bass_synth.all_notes_off();
                         self.sounding_notes.fill(false);
+                        self.sounding_notes_bass.fill(false);
                     }
                 }
 
                 // Apply master volume
-                let out_l = sample_l * self.volume;
-                let out_r = sample_r * self.volume;
+                let out_l = master_l * self.volume;
+                let out_r = master_r * self.volume;
 
                 let abs_l = out_l.abs();
                 let abs_r = out_r.abs();
@@ -426,7 +550,8 @@ impl AudioProcessor {
         }
 
         // Active voice count
-        let active_voices = self.synth.voices.iter().filter(|v| v.active).count();
+        let active_voices = self.synth.voices.iter().filter(|v| v.active).count()
+            + self.bass_synth.voices.iter().filter(|v| v.active).count();
 
         // Compute sample-accurate musical time
         let musical_time = self.clock.frame_to_musical_time(self.playhead_frame);
@@ -447,7 +572,18 @@ impl AudioProcessor {
             total_beats: musical_time.total_beats,
             is_downbeat: musical_time.beat == 1 && musical_time.sixteenth == 1,
             active_voices,
+            track_peaks: [
+                (self.track_strips[0].peak_l, self.track_strips[0].peak_r),
+                (self.track_strips[1].peak_l, self.track_strips[1].peak_r),
+                (self.track_strips[2].peak_l, self.track_strips[2].peak_r),
+                (self.track_strips[3].peak_l, self.track_strips[3].peak_r),
+            ],
         };
+
+        // Reset per-track peak accumulators for next buffer
+        for strip in &mut self.track_strips {
+            strip.reset_peaks();
+        }
 
         let _ = self.telemetry_producer.push(telemetry);
     }

@@ -251,3 +251,71 @@ impl PolySynth {
         (out, out)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_adsr_stages() {
+        let mut env = AdsrEnvelope::new(0.01, 0.02, 0.5, 0.03);
+        assert_eq!(env.stage, EnvStage::Idle);
+        assert!(!env.is_active());
+
+        env.gate_on();
+        assert_eq!(env.stage, EnvStage::Attack);
+        assert!(env.is_active());
+
+        // Process samples through attack to decay
+        let sample_rate = 1000.0; // 1 ms per sample
+        for _ in 0..15 {
+            env.process_sample(sample_rate);
+        }
+        assert!(env.stage == EnvStage::Decay || env.stage == EnvStage::Sustain);
+
+        // Gate off to enter release
+        env.gate_off();
+        assert_eq!(env.stage, EnvStage::Release);
+
+        // Process release to completion
+        for _ in 0..50 {
+            env.process_sample(sample_rate);
+        }
+        assert_eq!(env.stage, EnvStage::Idle);
+        assert!(!env.is_active());
+    }
+
+    #[test]
+    fn test_polysynth_voice_allocation_and_stealing() {
+        let mut synth = PolySynth::new();
+
+        // Play 16 distinct notes to fill all voices
+        for pitch in 60..76 {
+            synth.note_on(pitch, 100);
+        }
+
+        let active_count = synth.voices.iter().filter(|v| v.active).count();
+        assert_eq!(active_count, 16);
+
+        // Retriggering an existing pitch should not steal another voice
+        synth.note_on(60, 110);
+        let active_count2 = synth.voices.iter().filter(|v| v.active).count();
+        assert_eq!(active_count2, 16);
+
+        // Playing a 17th note should steal the oldest voice (which was pitch 61)
+        synth.note_on(76, 120);
+        let active_count3 = synth.voices.iter().filter(|v| v.active).count();
+        assert_eq!(active_count3, 16);
+        assert!(synth.voices.iter().any(|v| v.pitch == 76));
+
+        // Release a note
+        synth.note_off(60);
+        assert_eq!(synth.voices.iter().find(|v| v.pitch == 60).unwrap().envelope.stage, EnvStage::Release);
+
+        // All notes off
+        synth.all_notes_off();
+        for v in &synth.voices {
+            assert_eq!(v.envelope.stage, EnvStage::Release);
+        }
+    }
+}

@@ -1,0 +1,563 @@
+use crate::audio::{MidiClip, MidiNote};
+use egui::{pos2, vec2, Color32, CursorIcon, Rect, Sense, Stroke, Ui};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DragMode {
+    Move {
+        note_id: u64,
+        orig_start_beat: f64,
+        orig_pitch: u8,
+        click_beat: f64,
+        click_pitch: u8,
+    },
+    ResizeRight {
+        note_id: u64,
+        orig_duration: f64,
+        click_beat: f64,
+    },
+    Creating {
+        note_id: u64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct PianoRollState {
+    pub snap_grid: f64,  // Snap interval in beats (0.25 = 1/16, 0.5 = 1/8, 1.0 = 1/4)
+    pub beat_width: f32, // Pixels per beat
+    pub key_height: f32, // Pixels per vertical key row
+    pub min_pitch: u8,   // Lowest note (21 = A0)
+    pub max_pitch: u8,   // Highest note (108 = C8)
+    pub scroll_to_c4_done: bool,
+
+    drag: Option<DragMode>,
+    audition_pitch: Option<u8>,
+}
+
+impl Default for PianoRollState {
+    fn default() -> Self {
+        Self {
+            snap_grid: 0.25, // 1/16th note default snap
+            beat_width: 55.0,
+            key_height: 16.0,
+            min_pitch: 21,
+            max_pitch: 108,
+            scroll_to_c4_done: false,
+            drag: None,
+            audition_pitch: None,
+        }
+    }
+}
+
+pub struct PianoRollOutput {
+    pub audition_note_on: Option<u8>,
+    pub audition_note_off: Option<u8>,
+    pub clip_modified: bool,
+}
+
+pub struct PianoRollWidget<'a> {
+    clip: &'a mut MidiClip,
+    state: &'a mut PianoRollState,
+    playhead_beat: Option<f64>,
+}
+
+impl<'a> PianoRollWidget<'a> {
+    pub const KEYBOARD_WIDTH: f32 = 62.0;
+    pub const RULER_HEIGHT: f32 = 24.0;
+    pub const RESIZE_BORDER: f32 = 7.0;
+
+    pub fn new(
+        clip: &'a mut MidiClip,
+        state: &'a mut PianoRollState,
+        playhead_beat: Option<f64>,
+    ) -> Self {
+        Self {
+            clip,
+            state,
+            playhead_beat,
+        }
+    }
+
+    pub fn show(self, ui: &mut Ui) -> PianoRollOutput {
+        let mut output = PianoRollOutput {
+            audition_note_on: None,
+            audition_note_off: None,
+            clip_modified: false,
+        };
+
+        let min_pitch = self.state.min_pitch;
+        let max_pitch = self.state.max_pitch;
+        let num_keys = (max_pitch - min_pitch + 1) as usize;
+        let key_height = self.state.key_height;
+        let beat_width = self.state.beat_width;
+        let snap = self.state.snap_grid;
+
+        let total_grid_height = num_keys as f32 * key_height;
+        let total_grid_width = (self.clip.length_beats as f32 * beat_width).max(400.0);
+        let canvas_width = Self::KEYBOARD_WIDTH + total_grid_width;
+        let canvas_height = Self::RULER_HEIGHT + total_grid_height;
+
+        // Scrollable container for the piano roll
+        let scroll_area = egui::ScrollArea::both()
+            .auto_shrink([false, false])
+            .max_height(ui.available_height().max(200.0));
+
+        scroll_area.show(ui, |ui| {
+            // Scroll to Middle C (C4 = pitch 60) on initial load
+            if !self.state.scroll_to_c4_done {
+                let c4_row = (max_pitch - 60) as f32;
+                let c4_y = Self::RULER_HEIGHT + c4_row * key_height - 120.0;
+                let target_rect = Rect::from_min_size(pos2(0.0, c4_y.max(0.0)), vec2(10.0, 10.0));
+                ui.scroll_to_rect(target_rect, Some(egui::Align::Center));
+                self.state.scroll_to_c4_done = true;
+            }
+
+            let (rect, response) = ui.allocate_exact_size(
+                vec2(canvas_width, canvas_height),
+                Sense::click_and_drag(),
+            );
+
+            let painter = ui.painter_at(rect);
+            let mouse_pos = response.interact_pointer_pos();
+
+            // Background canvas
+            painter.rect_filled(rect, 0.0, Color32::from_rgb(20, 22, 26));
+
+            // Helper closures for coordinates
+            let pitch_to_y = |p: u8| -> f32 {
+                let row = (max_pitch.saturating_sub(p)) as f32;
+                rect.min.y + Self::RULER_HEIGHT + row * key_height
+            };
+
+            let y_to_pitch = |y: f32| -> u8 {
+                let rel_y = y - (rect.min.y + Self::RULER_HEIGHT);
+                let row = (rel_y / key_height).floor() as i32;
+                let pitch = max_pitch as i32 - row;
+                pitch.clamp(min_pitch as i32, max_pitch as i32) as u8
+            };
+
+            let beat_to_x = |b: f64| -> f32 {
+                rect.min.x + Self::KEYBOARD_WIDTH + (b as f32 * beat_width)
+            };
+
+            let x_to_beat = |x: f32| -> f64 {
+                let rel_x = x - (rect.min.x + Self::KEYBOARD_WIDTH);
+                ((rel_x / beat_width) as f64).max(0.0)
+            };
+
+            let snap_beat = |b: f64| -> f64 {
+                if snap <= 0.001 {
+                    b.max(0.0)
+                } else {
+                    ((b / snap).round() * snap).max(0.0)
+                }
+            };
+
+            // 1. Draw Key Row Backgrounds & Keyboard Keys
+            for p in (min_pitch..=max_pitch).rev() {
+                let y = pitch_to_y(p);
+                let row_rect = Rect::from_min_size(
+                    pos2(rect.min.x + Self::KEYBOARD_WIDTH, y),
+                    vec2(total_grid_width, key_height),
+                );
+
+                let is_black = MidiNote::is_black_key(p);
+                let is_c = p % 12 == 0;
+
+                // Timeline Row Color
+                let row_color = if is_black {
+                    Color32::from_rgb(25, 27, 32)
+                } else if is_c {
+                    Color32::from_rgb(33, 37, 44)
+                } else {
+                    Color32::from_rgb(30, 32, 38)
+                };
+                painter.rect_filled(row_rect, 0.0, row_color);
+                painter.line_segment(
+                    [pos2(row_rect.min.x, row_rect.max.y), pos2(row_rect.max.x, row_rect.max.y)],
+                    Stroke::new(0.5, Color32::from_rgb(38, 41, 48)),
+                );
+
+                // Keyboard Key on Left
+                let key_rect = Rect::from_min_size(
+                    pos2(rect.min.x, y),
+                    vec2(Self::KEYBOARD_WIDTH, key_height),
+                );
+
+                let key_hovered = mouse_pos.map_or(false, |pos| key_rect.contains(pos));
+                let is_key_auditioned = self.state.audition_pitch == Some(p);
+
+                let (key_fill, key_text_color) = if is_key_auditioned {
+                    (Color32::from_rgb(0, 210, 180), Color32::BLACK)
+                } else if is_black {
+                    let fill = if key_hovered {
+                        Color32::from_rgb(55, 58, 68)
+                    } else {
+                        Color32::from_rgb(34, 36, 42)
+                    };
+                    (fill, Color32::from_rgb(160, 165, 175))
+                } else {
+                    let fill = if key_hovered {
+                        Color32::from_rgb(235, 238, 245)
+                    } else if is_c {
+                        Color32::from_rgb(215, 220, 230)
+                    } else {
+                        Color32::from_rgb(195, 200, 210)
+                    };
+                    (fill, Color32::from_rgb(30, 32, 38))
+                };
+
+                painter.rect_filled(key_rect, 1.0, key_fill);
+                painter.rect_stroke(
+                    key_rect,
+                    1.0,
+                    Stroke::new(0.6, Color32::from_rgb(50, 52, 60)),
+                    egui::StrokeKind::Inside,
+                );
+
+                // Note label on key (always show C notes, show others if height permits)
+                if is_c || key_height >= 15.0 {
+                    let name = MidiNote::pitch_name(p);
+                    let font_size = if is_c { 11.0 } else { 9.0 };
+                    painter.text(
+                        pos2(key_rect.max.x - 4.0, key_rect.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        name,
+                        if is_c {
+                            egui::FontId::monospace(font_size)
+                        } else {
+                            egui::FontId::proportional(font_size)
+                        },
+                        key_text_color,
+                    );
+                }
+            }
+
+            // 2. Timeline Grid: Vertical Bar & Beat Lines
+            let total_beats = self.clip.length_beats;
+            let mut beat = 0.0;
+            while beat <= total_beats {
+                let x = beat_to_x(beat);
+                let is_bar = (beat % 4.0).abs() < 1e-4;
+                let stroke = if is_bar {
+                    Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 255, 255, 55))
+                } else {
+                    Stroke::new(0.6, Color32::from_rgba_unmultiplied(255, 255, 255, 20))
+                };
+
+                painter.line_segment(
+                    [
+                        pos2(x, rect.min.y + Self::RULER_HEIGHT),
+                        pos2(x, rect.max.y),
+                    ],
+                    stroke,
+                );
+
+                // Subdivisions (1/16th)
+                if beat_width >= 40.0 && beat < total_beats {
+                    for sub in 1..4 {
+                        let sub_beat = beat + sub as f64 * 0.25;
+                        let sub_x = beat_to_x(sub_beat);
+                        painter.line_segment(
+                            [
+                                pos2(sub_x, rect.min.y + Self::RULER_HEIGHT),
+                                pos2(sub_x, rect.max.y),
+                            ],
+                            Stroke::new(0.4, Color32::from_rgba_unmultiplied(255, 255, 255, 8)),
+                        );
+                    }
+                }
+
+                beat += 1.0;
+            }
+
+            // 3. Top Musical Timeline Ruler
+            let ruler_rect = Rect::from_min_size(
+                pos2(rect.min.x, rect.min.y),
+                vec2(canvas_width, Self::RULER_HEIGHT),
+            );
+            painter.rect_filled(ruler_rect, 0.0, Color32::from_rgb(26, 29, 36));
+            painter.line_segment(
+                [pos2(rect.min.x, ruler_rect.max.y), pos2(rect.max.x, ruler_rect.max.y)],
+                Stroke::new(1.0, Color32::from_rgb(50, 55, 65)),
+            );
+
+            // Bar numbers on ruler
+            let mut b = 0.0;
+            while b < total_beats {
+                let bar_num = (b / 4.0) as usize + 1;
+                let x = beat_to_x(b);
+                painter.text(
+                    pos2(x + 4.0, ruler_rect.min.y + 4.0),
+                    egui::Align2::LEFT_TOP,
+                    format!("Bar {bar_num}"),
+                    egui::FontId::monospace(10.0),
+                    Color32::from_rgb(180, 205, 225),
+                );
+                b += 4.0;
+            }
+
+            // 4. Render MIDI Notes
+            let mut hovered_note_id = None;
+            let mut hovered_edge = false;
+
+            for note in &self.clip.notes {
+                if note.pitch < min_pitch || note.pitch > max_pitch {
+                    continue;
+                }
+                let x1 = beat_to_x(note.start_beat);
+                let x2 = beat_to_x(note.end_beat());
+                let y = pitch_to_y(note.pitch);
+                let note_width = (x2 - x1).max(5.0);
+                let note_rect = Rect::from_min_size(
+                    pos2(x1, y + 1.0),
+                    vec2(note_width, key_height - 2.0),
+                );
+
+                let is_hovered = mouse_pos.map_or(false, |pos| note_rect.contains(pos));
+                if is_hovered {
+                    hovered_note_id = Some(note.id);
+                    if let Some(pos) = mouse_pos {
+                        if (pos.x - note_rect.max.x).abs() <= Self::RESIZE_BORDER {
+                            hovered_edge = true;
+                        }
+                    }
+                }
+
+                // Velocity color grading: brighter for higher velocity
+                let vel_factor = note.velocity as f32 / 127.0;
+                let fill_color = if is_hovered {
+                    Color32::from_rgb(70, 220, 255)
+                } else {
+                    let r = (20.0 + 30.0 * vel_factor) as u8;
+                    let g = (140.0 + 80.0 * vel_factor) as u8;
+                    let b = (200.0 + 55.0 * vel_factor) as u8;
+                    Color32::from_rgb(r, g, b)
+                };
+
+                painter.rect_filled(note_rect, 3.0, fill_color);
+                painter.rect_stroke(
+                    note_rect,
+                    3.0,
+                    Stroke::new(1.0, Color32::from_rgb(15, 60, 90)),
+                    egui::StrokeKind::Inside,
+                );
+
+                // Right edge handle indicator
+                if is_hovered {
+                    let handle_rect = Rect::from_min_max(
+                        pos2(note_rect.max.x - 3.0, note_rect.min.y),
+                        note_rect.max,
+                    );
+                    painter.rect_filled(handle_rect, 1.0, Color32::WHITE);
+                }
+
+                // Note pitch name text
+                if note_width >= 24.0 {
+                    painter.text(
+                        pos2(note_rect.min.x + 4.0, note_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        MidiNote::pitch_name(note.pitch),
+                        egui::FontId::monospace(9.5),
+                        Color32::from_rgb(15, 25, 35),
+                    );
+                }
+            }
+
+            // Set cursor icon
+            if hovered_edge {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+            }
+
+            // 5. Handle Mouse Input & Interactions
+            if let Some(pos) = mouse_pos {
+                let in_grid = pos.x >= rect.min.x + Self::KEYBOARD_WIDTH
+                    && pos.x <= rect.max.x
+                    && pos.y >= rect.min.y + Self::RULER_HEIGHT
+                    && pos.y <= rect.max.y;
+
+                let in_keyboard = pos.x >= rect.min.x
+                    && pos.x < rect.min.x + Self::KEYBOARD_WIDTH
+                    && pos.y >= rect.min.y + Self::RULER_HEIGHT
+                    && pos.y <= rect.max.y;
+
+                // A. Keyboard Auditioning
+                if in_keyboard {
+                    let pitch = y_to_pitch(pos.y);
+                    if response.is_pointer_button_down_on() {
+                        if self.state.audition_pitch != Some(pitch) {
+                            if let Some(old) = self.state.audition_pitch.take() {
+                                output.audition_note_off = Some(old);
+                            }
+                            self.state.audition_pitch = Some(pitch);
+                            output.audition_note_on = Some(pitch);
+                        }
+                    }
+                }
+
+                // Release keyboard audition if mouse released
+                if !response.is_pointer_button_down_on() {
+                    if let Some(pitch) = self.state.audition_pitch.take() {
+                        output.audition_note_off = Some(pitch);
+                    }
+                }
+
+                // B. Grid Right-Click to Delete Note
+                if response.secondary_clicked() && in_grid {
+                    if let Some(id) = hovered_note_id {
+                        self.clip.remove_note(id);
+                        output.clip_modified = true;
+                    }
+                }
+
+                // C. Grid Primary Click & Drag (Create, Move, Resize)
+                if response.drag_started_by(egui::PointerButton::Primary) && in_grid {
+                    let click_beat = x_to_beat(pos.x);
+                    let click_pitch = y_to_pitch(pos.y);
+
+                    if let Some(id) = hovered_note_id {
+                        let note_opt = self.clip.notes.iter().find(|n| n.id == id).copied();
+                        if let Some(note) = note_opt {
+                            if hovered_edge {
+                                self.state.drag = Some(DragMode::ResizeRight {
+                                    note_id: id,
+                                    orig_duration: note.duration_beats,
+                                    click_beat,
+                                });
+                            } else {
+                                self.state.drag = Some(DragMode::Move {
+                                    note_id: id,
+                                    orig_start_beat: note.start_beat,
+                                    orig_pitch: note.pitch,
+                                    click_beat,
+                                    click_pitch,
+                                });
+                                output.audition_note_on = Some(note.pitch);
+                            }
+                        }
+                    } else {
+                        // Create a new note
+                        let snapped_start = snap_beat(click_beat);
+                        let duration = snap.max(0.25);
+                        let id = self.clip.add_note(click_pitch, snapped_start, duration, 100);
+                        self.state.drag = Some(DragMode::Creating { note_id: id });
+                        output.audition_note_on = Some(click_pitch);
+                        output.clip_modified = true;
+                    }
+                }
+
+                // D. Active Drag Processing
+                if response.dragged_by(egui::PointerButton::Primary) {
+                    let curr_beat = x_to_beat(pos.x);
+                    let curr_pitch = y_to_pitch(pos.y);
+
+                    if let Some(drag_mode) = self.state.drag {
+                        match drag_mode {
+                            DragMode::Move {
+                                note_id,
+                                orig_start_beat,
+                                orig_pitch,
+                                click_beat,
+                                click_pitch,
+                            } => {
+                                if let Some(note) = self.clip.find_note_mut(note_id) {
+                                    let delta_beat = curr_beat - click_beat;
+                                    let new_start = snap_beat(orig_start_beat + delta_beat);
+                                    let pitch_diff = curr_pitch as i32 - click_pitch as i32;
+                                    let new_pitch = (orig_pitch as i32 + pitch_diff)
+                                        .clamp(min_pitch as i32, max_pitch as i32)
+                                        as u8;
+
+                                    if (note.start_beat - new_start).abs() > 1e-4
+                                        || note.pitch != new_pitch
+                                    {
+                                        note.start_beat = new_start;
+                                        if note.pitch != new_pitch {
+                                            output.audition_note_on = Some(new_pitch);
+                                        }
+                                        note.pitch = new_pitch;
+                                        output.clip_modified = true;
+                                    }
+                                }
+                            }
+                            DragMode::ResizeRight {
+                                note_id,
+                                orig_duration,
+                                click_beat,
+                            } => {
+                                if let Some(note) = self.clip.find_note_mut(note_id) {
+                                    let delta_beat = curr_beat - click_beat;
+                                    let raw_duration = orig_duration + delta_beat;
+                                    let snapped_duration =
+                                        snap_beat(raw_duration).max(snap.max(0.125));
+                                    if (note.duration_beats - snapped_duration).abs() > 1e-4 {
+                                        note.duration_beats = snapped_duration;
+                                        output.clip_modified = true;
+                                    }
+                                }
+                            }
+                            DragMode::Creating { note_id } => {
+                                if let Some(note) = self.clip.find_note_mut(note_id) {
+                                    let raw_duration = curr_beat - note.start_beat;
+                                    let snapped_duration =
+                                        snap_beat(raw_duration).max(snap.max(0.125));
+                                    if (note.duration_beats - snapped_duration).abs() > 1e-4 {
+                                        note.duration_beats = snapped_duration;
+                                        output.clip_modified = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // E. Drag Stopped
+                if response.drag_stopped() {
+                    if let Some(drag_mode) = self.state.drag.take() {
+                        match drag_mode {
+                            DragMode::Move { note_id, .. } => {
+                                if let Some(note) = self.clip.find_note_mut(note_id) {
+                                    output.audition_note_off = Some(note.pitch);
+                                }
+                            }
+                            DragMode::Creating { note_id } => {
+                                if let Some(note) = self.clip.find_note_mut(note_id) {
+                                    output.audition_note_off = Some(note.pitch);
+                                }
+                            }
+                            _ => {}
+                        }
+                        self.clip.sort_notes();
+                    }
+                }
+            }
+
+            // 6. Visual Playhead Tracking Line
+            if let Some(p_beat) = self.playhead_beat {
+                let bounded_beat = p_beat % self.clip.length_beats;
+                let playhead_x = beat_to_x(bounded_beat);
+
+                if playhead_x >= rect.min.x + Self::KEYBOARD_WIDTH && playhead_x <= rect.max.x {
+                    // Playhead vertical line
+                    painter.line_segment(
+                        [pos2(playhead_x, rect.min.y), pos2(playhead_x, rect.max.y)],
+                        Stroke::new(2.0, Color32::from_rgb(255, 65, 80)),
+                    );
+
+                    // Top triangular marker on ruler
+                    let marker_half_w = 6.0;
+                    let marker_h = 10.0;
+                    let p1 = pos2(playhead_x - marker_half_w, rect.min.y);
+                    let p2 = pos2(playhead_x + marker_half_w, rect.min.y);
+                    let p3 = pos2(playhead_x, rect.min.y + marker_h);
+                    painter.add(egui::epaint::PathShape::convex_polygon(
+                        vec![p1, p2, p3],
+                        Color32::from_rgb(255, 65, 80),
+                        Stroke::NONE,
+                    ));
+                }
+            }
+        });
+
+        output
+    }
+}

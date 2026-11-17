@@ -1,13 +1,21 @@
 use crate::audio::{
-    AudioClip, AudioCommand, AudioEngine, AudioEngineHandle, AudioTelemetry, PlaybackSource,
-    TransportClock, Waveform,
+    AudioClip, AudioCommand, AudioEngine, AudioEngineHandle, AudioTelemetry, DawSettings, MidiClip,
+    PlaybackSource, TrackChannelStrip, TrackMetadata, TransportClock, Waveform, MAX_TRACKS,
 };
-use crate::ui::widgets::{PeakMeter, TimelineView};
+use crate::ui::widgets::{MixerConsole, PeakMeter, PianoRollState, PianoRollWidget, TimelineView};
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::Instant;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveView {
+    PianoRoll,
+    Timeline,
+    Mixer,
+    Split,
+}
 
 pub struct DawApp {
     engine: Option<AudioEngineHandle>,
@@ -29,15 +37,38 @@ pub struct DawApp {
     metronome_volume: f32,
     tap_tempo_times: Vec<Instant>,
 
-    // Tone Generator
-    frequency: f32,
-    waveform: Waveform,
+    // View Navigation
+    active_view: ActiveView,
 
-    // Audio Clip & Timeline
+    // Multi-Track Architecture & Mixer (Phase 7)
+    tracks: [TrackMetadata; MAX_TRACKS],
+    track_strips: [TrackChannelStrip; MAX_TRACKS],
+
+    // Polyphonic Synthesizer Parameters & Persistence
+    synth_waveform: Waveform,
+    synth_attack: f32,
+    synth_decay: f32,
+    synth_sustain: f32,
+    synth_release: f32,
+    synth_cutoff: f32,
+
+    // Simple Tone Generator
+    frequency: f32,
+
+    // Audio Clip & Waveform Timeline
     active_clip: Option<AudioClip>,
     clip_status_message: Option<String>,
     path_input: String,
     file_dialog_rx: Option<Receiver<PathBuf>>,
+
+    // MIDI Clip & Piano Roll
+    active_midi_clip: MidiClip,
+    piano_roll_state: PianoRollState,
+    midi_status_message: Option<String>,
+
+    // Musical Typing & Host Keyboard Input
+    keyboard_octave: i8,
+    held_musical_keys: [bool; 128],
 
     // Metering & Telemetry
     meter_l: f32,
@@ -54,30 +85,55 @@ impl DawApp {
         };
 
         let sample_rate = engine.as_ref().map(|e| e.sample_rate).unwrap_or(44100);
-        let clock = TransportClock::new(sample_rate as f64, 120.0, 4, 4);
+        let settings = DawSettings::load_from_file(DawSettings::DEFAULT_FILENAME);
+        let clock = TransportClock::new(sample_rate as f64, settings.bpm, 4, 4);
         let demo_clip = AudioClip::generate_demo_loop(sample_rate);
+        let demo_midi = MidiClip::generate_demo_arpeggio();
+
+        let tracks = TrackMetadata::default_tracks();
+        let track_strips = [
+            TrackChannelStrip::new(settings.track_volumes[0], settings.track_pans[0]),
+            TrackChannelStrip::new(settings.track_volumes[1], settings.track_pans[1]),
+            TrackChannelStrip::new(settings.track_volumes[2], settings.track_pans[2]),
+            TrackChannelStrip::new(settings.track_volumes[3], settings.track_pans[3]),
+        ];
 
         let mut app = Self {
             engine,
             engine_error,
             playing: false,
-            volume: 0.5,
+            volume: settings.volume,
             muted: false,
             looping: true,
-            playback_source: PlaybackSource::Clip,
+            playback_source: PlaybackSource::All,
             clock,
-            bpm: 120.0,
+            bpm: settings.bpm,
             time_sig_num: 4,
             time_sig_den: 4,
             metronome_enabled: false,
             metronome_volume: 0.6,
             tap_tempo_times: Vec::new(),
+            active_view: ActiveView::PianoRoll,
+            tracks,
+            track_strips,
+            synth_waveform: settings.waveform,
+            synth_attack: settings.attack,
+            synth_decay: settings.decay,
+            synth_sustain: settings.sustain,
+            synth_release: settings.release,
+            synth_cutoff: settings.cutoff,
             frequency: 440.0,
-            waveform: Waveform::Sine,
             active_clip: Some(demo_clip),
             clip_status_message: Some("Loaded demo 120 BPM drum & synth loop.".to_string()),
             path_input: String::new(),
             file_dialog_rx: None,
+            active_midi_clip: demo_midi,
+            piano_roll_state: PianoRollState::default(),
+            midi_status_message: Some(
+                "Phase 7 Multi-Track Mixer active. 4 Tracks: Drums, Lead, Bass, Tone.".to_string(),
+            ),
+            keyboard_octave: 4,
+            held_musical_keys: [false; 128],
             meter_l: 0.0,
             meter_r: 0.0,
             telemetry: AudioTelemetry::default(),
@@ -86,6 +142,8 @@ impl DawApp {
 
         // Send initial state to audio thread
         app.load_current_clip_into_engine();
+        app.load_current_midi_clip_into_engine();
+        app.sync_synth_params();
         app.send_command(AudioCommand::SetVolume(app.volume));
         app.send_command(AudioCommand::SetLooping(app.looping));
         app.send_command(AudioCommand::SetPlaybackSource(app.playback_source));
@@ -94,6 +152,18 @@ impl DawApp {
             num: app.time_sig_num,
             den: app.time_sig_den,
         });
+
+        // Initialize track mixer state in audio engine
+        for i in 0..MAX_TRACKS {
+            app.send_command(AudioCommand::SetTrackVolume {
+                track_idx: i,
+                volume: app.track_strips[i].volume,
+            });
+            app.send_command(AudioCommand::SetTrackPan {
+                track_idx: i,
+                pan: app.track_strips[i].pan,
+            });
+        }
 
         app
     }
@@ -111,6 +181,48 @@ impl DawApp {
                 frames: clip.frames,
             });
         }
+    }
+
+    fn load_current_midi_clip_into_engine(&mut self) {
+        self.send_command(AudioCommand::LoadMidiClip(Arc::new(
+            self.active_midi_clip.clone(),
+        )));
+    }
+
+    fn sync_synth_params(&mut self) {
+        self.send_command(AudioCommand::SetSynthParams {
+            waveform: self.synth_waveform,
+            attack: self.synth_attack,
+            decay: self.synth_decay,
+            sustain: self.synth_sustain,
+            release: self.synth_release,
+            cutoff: self.synth_cutoff,
+        });
+
+        // Persist parameters and mixer states to settings.toml
+        let settings = DawSettings {
+            waveform: self.synth_waveform,
+            attack: self.synth_attack,
+            decay: self.synth_decay,
+            sustain: self.synth_sustain,
+            release: self.synth_release,
+            cutoff: self.synth_cutoff,
+            volume: self.volume,
+            bpm: self.bpm,
+            track_volumes: [
+                self.track_strips[0].volume,
+                self.track_strips[1].volume,
+                self.track_strips[2].volume,
+                self.track_strips[3].volume,
+            ],
+            track_pans: [
+                self.track_strips[0].pan,
+                self.track_strips[1].pan,
+                self.track_strips[2].pan,
+                self.track_strips[3].pan,
+            ],
+        };
+        let _ = settings.save_to_file(DawSettings::DEFAULT_FILENAME);
     }
 
     fn load_wav_from_path(&mut self, path: PathBuf) {
@@ -136,6 +248,15 @@ impl DawApp {
             while let Ok(t) = engine.telemetry_consumer.pop() {
                 self.meter_l = self.meter_l.max(t.peak_l);
                 self.meter_r = self.meter_r.max(t.peak_r);
+
+                // Update per-track peak meters from audio thread telemetry
+                for i in 0..MAX_TRACKS {
+                    self.track_strips[i].peak_l =
+                        self.track_strips[i].peak_l.max(t.track_peaks[i].0);
+                    self.track_strips[i].peak_r =
+                        self.track_strips[i].peak_r.max(t.track_peaks[i].1);
+                }
+
                 self.telemetry = t;
                 self.playing = t.is_playing;
                 got_any = true;
@@ -144,9 +265,15 @@ impl DawApp {
             if !got_any && !self.playing {
                 self.meter_l *= 0.85;
                 self.meter_r *= 0.85;
+                for strip in &mut self.track_strips {
+                    strip.decay_peaks(0.85);
+                }
             } else {
-                self.meter_l *= 0.90;
-                self.meter_r *= 0.90;
+                self.meter_l *= 0.92;
+                self.meter_r *= 0.92;
+                for strip in &mut self.track_strips {
+                    strip.decay_peaks(0.92);
+                }
             }
 
             while let Ok(disposed) = engine.disposal_consumer.pop() {
@@ -228,7 +355,74 @@ impl DawApp {
                 self.bpm = calculated_bpm;
                 self.clock.bpm = calculated_bpm;
                 self.send_command(AudioCommand::SetBpm(calculated_bpm));
+                self.sync_synth_params();
             }
+        }
+    }
+
+    /// Captures computer keyboard keys for musical typing when not editing a text input
+    fn handle_musical_typing(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+
+        // Octave shifting with Z and X
+        if ctx.input(|i| i.key_pressed(egui::Key::Z)) {
+            self.keyboard_octave = (self.keyboard_octave - 1).clamp(1, 7);
+            self.midi_status_message =
+                Some(format!("Octave shifted down to Octave {}", self.keyboard_octave));
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::X)) {
+            self.keyboard_octave = (self.keyboard_octave + 1).clamp(1, 7);
+            self.midi_status_message =
+                Some(format!("Octave shifted up to Octave {}", self.keyboard_octave));
+        }
+
+        let base_pitch = ((self.keyboard_octave as i32 + 1) * 12).clamp(0, 115) as u8;
+
+        let key_map = [
+            (egui::Key::A, 0),  // C
+            (egui::Key::W, 1),  // C#
+            (egui::Key::S, 2),  // D
+            (egui::Key::E, 3),  // D#
+            (egui::Key::D, 4),  // E
+            (egui::Key::F, 5),  // F
+            (egui::Key::T, 6),  // F#
+            (egui::Key::G, 7),  // G
+            (egui::Key::Y, 8),  // G#
+            (egui::Key::H, 9),  // A
+            (egui::Key::U, 10), // A#
+            (egui::Key::J, 11), // B
+            (egui::Key::K, 12), // C +1 Oct
+            (egui::Key::O, 13), // C# +1 Oct
+            (egui::Key::L, 14), // D +1 Oct
+            (egui::Key::P, 15), // D# +1 Oct
+        ];
+
+        let mut note_on_to_send = Vec::new();
+        let mut note_off_to_send = Vec::new();
+
+        ctx.input(|i| {
+            for &(key, semitone) in &key_map {
+                let pitch = (base_pitch + semitone).clamp(0, 127);
+                let is_down = i.key_down(key);
+                let was_down = self.held_musical_keys[pitch as usize];
+
+                if is_down && !was_down {
+                    note_on_to_send.push(pitch);
+                } else if !is_down && was_down {
+                    note_off_to_send.push(pitch);
+                }
+            }
+        });
+
+        for pitch in note_on_to_send {
+            self.held_musical_keys[pitch as usize] = true;
+            self.send_command(AudioCommand::LiveNoteOn { pitch, velocity: 105 });
+        }
+        for pitch in note_off_to_send {
+            self.held_musical_keys[pitch as usize] = false;
+            self.send_command(AudioCommand::LiveNoteOff { pitch });
         }
     }
 }
@@ -236,8 +430,9 @@ impl DawApp {
 impl eframe::App for DawApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_telemetry();
+        self.handle_musical_typing(ui.ctx());
 
-        // Drag & Drop
+        // Drag & Drop WAV files
         let dropped_files = ui.ctx().input(|i| i.raw.dropped_files.clone());
         for file in dropped_files {
             let path = file.path().to_path_buf();
@@ -251,7 +446,7 @@ impl eframe::App for DawApp {
             ui.ctx().request_repaint();
         }
 
-        // --- TOP PANEL: Audio Device Status ---
+        // --- TOP PANEL: Audio Device Status & Master Summary ---
         egui::Panel::top("top_bar").show(ui, |ui| {
             ui.add_space(3.0);
             ui.horizontal(|ui| {
@@ -267,13 +462,27 @@ impl eframe::App for DawApp {
                 } else if let Some(err) = &self.engine_error {
                     ui.colored_label(egui::Color32::RED, format!("Audio Error: {err}"));
                 }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Active Voices: {} / 32",
+                            self.telemetry.active_voices
+                        ))
+                        .color(if self.telemetry.active_voices > 0 {
+                            egui::Color32::from_rgb(0, 240, 180)
+                        } else {
+                            egui::Color32::from_rgb(160, 170, 180)
+                        }),
+                    );
+                });
             });
             ui.add_space(3.0);
         });
 
         // --- CENTRAL PANEL ---
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.add_space(4.0);
+            ui.add_space(3.0);
 
             // Drag-and-drop visual hover feedback
             let is_hovering_file = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
@@ -284,7 +493,7 @@ impl eframe::App for DawApp {
                         "📂 Drop your WAV file here to load into timeline!",
                     );
                 });
-                ui.add_space(4.0);
+                ui.add_space(3.0);
             }
 
             // 1. MASTER TRANSPORT & CLOCK BAR
@@ -299,7 +508,7 @@ impl eframe::App for DawApp {
                     };
 
                     if ui
-                        .add_sized([85.0, 32.0], egui::Button::new(play_text).fill(play_color))
+                        .add_sized([85.0, 30.0], egui::Button::new(play_text).fill(play_color))
                         .clicked()
                     {
                         if self.playing {
@@ -310,7 +519,7 @@ impl eframe::App for DawApp {
                     }
 
                     // Stop
-                    if ui.add_sized([65.0, 32.0], egui::Button::new("⏹ Stop")).clicked() {
+                    if ui.add_sized([65.0, 30.0], egui::Button::new("⏹ Stop")).clicked() {
                         self.send_command(AudioCommand::Stop);
                     }
 
@@ -321,7 +530,7 @@ impl eframe::App for DawApp {
                         egui::Color32::from_rgb(55, 55, 60)
                     };
                     if ui
-                        .add_sized([75.0, 32.0], egui::Button::new("🔁 Loop").fill(loop_color))
+                        .add_sized([75.0, 30.0], egui::Button::new("🔁 Loop").fill(loop_color))
                         .clicked()
                     {
                         self.looping = !self.looping;
@@ -332,20 +541,17 @@ impl eframe::App for DawApp {
 
                     // --- Digital Musical Time Counter Display ---
                     let m_time = self.clock.frame_to_musical_time(self.telemetry.playhead_frame);
-
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
-                            // Bar.Beat.16th readout
                             ui.label(
                                 egui::RichText::new(m_time.format_bar_beat())
-                                    .font(egui::FontId::monospace(17.0))
+                                    .font(egui::FontId::monospace(16.0))
                                     .color(egui::Color32::from_rgb(0, 230, 190)),
                             );
                             ui.separator();
-                            // Clock time readout
                             ui.label(
                                 egui::RichText::new(m_time.format_timecode())
-                                    .font(egui::FontId::monospace(14.0))
+                                    .font(egui::FontId::monospace(13.0))
                                     .color(egui::Color32::from_rgb(180, 210, 230)),
                             );
                         });
@@ -362,24 +568,24 @@ impl eframe::App for DawApp {
                     if ui.add(bpm_drag).changed() {
                         self.clock.bpm = self.bpm;
                         self.send_command(AudioCommand::SetBpm(self.bpm));
+                        self.sync_synth_params();
                     }
 
                     if ui.button("TAP").clicked() {
                         self.handle_tap_tempo();
                     }
 
-                    // Time Signature
                     ui.separator();
                     ui.label(format!("{}/{}", self.time_sig_num, self.time_sig_den));
 
                     ui.separator();
 
-                    // --- Metronome Controls with Beat Flasher ---
+                    // --- Metronome Controls ---
                     let metronome_color = if self.metronome_enabled {
                         if self.playing && self.telemetry.is_downbeat {
-                            egui::Color32::from_rgb(0, 240, 200) // Downbeat flash
+                            egui::Color32::from_rgb(0, 240, 200)
                         } else if self.playing && self.telemetry.sixteenth == 1 {
-                            egui::Color32::from_rgb(230, 190, 40) // Off-beat flash
+                            egui::Color32::from_rgb(230, 190, 40)
                         } else {
                             egui::Color32::from_rgb(40, 130, 220)
                         }
@@ -389,7 +595,7 @@ impl eframe::App for DawApp {
 
                     if ui
                         .add_sized(
-                            [85.0, 32.0],
+                            [80.0, 30.0],
                             egui::Button::new("🔔 Click").fill(metronome_color),
                         )
                         .clicked()
@@ -407,97 +613,376 @@ impl eframe::App for DawApp {
                 });
             });
 
-            ui.add_space(6.0);
+            ui.add_space(4.0);
 
-            // 2. Timeline & Waveform Section
-            ui.group(|ui| {
-                ui.horizontal(|ui| {
-                    ui.heading("Timeline & Audio Clip View");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("📂 Open WAV File...").clicked() {
-                            self.open_wav_dialog();
-                        }
-                        if ui.button("⚡ Reload Demo Loop").clicked() {
-                            let sr = self.engine.as_ref().map(|e| e.sample_rate).unwrap_or(44100);
-                            self.active_clip = Some(AudioClip::generate_demo_loop(sr));
-                            self.clip_status_message =
-                                Some("Loaded demo 120 BPM drum & synth loop.".to_string());
-                            self.load_current_clip_into_engine();
-                        }
-                        if ui.button("✖ Clear Clip").clicked() {
-                            self.active_clip = None;
-                            self.send_command(AudioCommand::UnloadClip);
-                            self.clip_status_message = Some("Clip unloaded.".to_string());
-                        }
-                    });
-                });
-
-                // Path input & Drag-and-drop bar
-                ui.horizontal(|ui| {
-                    ui.label("Path / Drag & Drop:");
-                    let text_edit = egui::TextEdit::singleline(&mut self.path_input)
-                        .hint_text("/path/to/audio.wav (or drag file here)")
-                        .desired_width(320.0);
-                    let res = ui.add(text_edit);
-
-                    if ui.button("Load Path").clicked()
-                        || (res.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                    {
-                        let trimmed = self.path_input.trim();
-                        if !trimmed.is_empty() {
-                            let expanded = if trimmed.starts_with("~/") {
-                                if let Ok(home) = std::env::var("HOME") {
-                                    format!("{home}/{}", &trimmed[2..])
-                                } else {
-                                    trimmed.to_string()
-                                }
-                            } else {
-                                trimmed.to_string()
-                            };
-                            self.load_wav_from_path(PathBuf::from(expanded));
-                        }
-                    }
-                });
-
-                if let Some(msg) = &self.clip_status_message {
-                    ui.label(
-                        egui::RichText::new(msg)
-                            .small()
-                            .color(egui::Color32::from_rgb(180, 205, 230)),
-                    );
+            // 2. VIEW SELECTOR TABS (Phase 7: Added 🎛 Mixer Console)
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(
+                        self.active_view == ActiveView::PianoRoll,
+                        "🎹 Piano Roll & MIDI",
+                    )
+                    .clicked()
+                {
+                    self.active_view = ActiveView::PianoRoll;
+                }
+                if ui
+                    .selectable_label(
+                        self.active_view == ActiveView::Mixer,
+                        "🎛 Mixer Console (Phase 7)",
+                    )
+                    .clicked()
+                {
+                    self.active_view = ActiveView::Mixer;
+                }
+                if ui
+                    .selectable_label(
+                        self.active_view == ActiveView::Timeline,
+                        "🌊 Waveform Timeline",
+                    )
+                    .clicked()
+                {
+                    self.active_view = ActiveView::Timeline;
+                }
+                if ui
+                    .selectable_label(self.active_view == ActiveView::Split, "◫ Split View")
+                    .clicked()
+                {
+                    self.active_view = ActiveView::Split;
                 }
 
-                ui.add_space(4.0);
-
-                // Render Timeline Waveform with Musical Clock Grid
-                if let Some(clip) = &self.active_clip {
-                    let (_, seek_target) = TimelineView::new(clip, self.telemetry.playhead_frame)
-                        .clock(&self.clock)
-                        .height(130.0)
-                        .show(ui);
-
-                    if let Some(target_frame) = seek_target {
-                        self.send_command(AudioCommand::Seek(target_frame));
-                    }
-                } else {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(35.0);
-                        ui.label("No audio clip loaded. Click 'Open WAV File...', drag a WAV into the window, or enter a path.");
-                        ui.add_space(35.0);
-                    });
-                }
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("⌨ Musical Typing: [A..K] = Notes, [Z/X] = Octave")
+                        .small()
+                        .color(egui::Color32::from_rgb(180, 200, 220)),
+                );
             });
 
-            ui.add_space(6.0);
+            ui.add_space(3.0);
 
-            // 3. Lower Workspace: Tone Generator Controls & Master Strip
+            // 3. PIANO ROLL SECTION
+            if self.active_view == ActiveView::PianoRoll || self.active_view == ActiveView::Split {
+                ui.group(|ui| {
+                    // MIDI Toolbar
+                    ui.horizontal(|ui| {
+                        ui.heading("MIDI Clip Editor");
+                        ui.separator();
+
+                        // Snap Grid Dropdown
+                        ui.label("Snap:");
+                        let snap_options = [
+                            ("1/32 Beat", 0.125),
+                            ("1/16 Beat", 0.25),
+                            ("1/8 Beat", 0.5),
+                            ("1/4 Beat", 1.0),
+                            ("1 Bar", 4.0),
+                        ];
+                        for &(label, grid_val) in &snap_options {
+                            let selected =
+                                (self.piano_roll_state.snap_grid - grid_val).abs() < 1e-4;
+                            if ui.selectable_label(selected, label).clicked() {
+                                self.piano_roll_state.snap_grid = grid_val;
+                            }
+                        }
+
+                        ui.separator();
+
+                        // Clip Length
+                        ui.label("Length:");
+                        let length_options = [
+                            ("1 Bar", 4.0),
+                            ("2 Bars", 8.0),
+                            ("4 Bars", 16.0),
+                            ("8 Bars", 32.0),
+                        ];
+                        for &(lbl, len_beats) in &length_options {
+                            let selected =
+                                (self.active_midi_clip.length_beats - len_beats).abs() < 1e-4;
+                            if ui.selectable_label(selected, lbl).clicked() {
+                                self.active_midi_clip.set_length_beats(len_beats);
+                                self.load_current_midi_clip_into_engine();
+                            }
+                        }
+
+                        ui.separator();
+
+                        // Quantize Button
+                        if ui.button("⏱ Quantize").clicked() {
+                            let grid = self.piano_roll_state.snap_grid;
+                            self.active_midi_clip.quantize(grid);
+                            self.load_current_midi_clip_into_engine();
+                            self.midi_status_message =
+                                Some(format!("Quantized notes to {} beat grid.", grid));
+                        }
+
+                        // Transpose Buttons
+                        if ui.button("▼ -1 Oct").clicked() {
+                            self.active_midi_clip.transpose(-12);
+                            self.load_current_midi_clip_into_engine();
+                            self.midi_status_message =
+                                Some("Transposed -1 Octave (-12 st).".to_string());
+                        }
+                        if ui.button("▽ -1 St").clicked() {
+                            self.active_midi_clip.transpose(-1);
+                            self.load_current_midi_clip_into_engine();
+                        }
+                        if ui.button("△ +1 St").clicked() {
+                            self.active_midi_clip.transpose(1);
+                            self.load_current_midi_clip_into_engine();
+                        }
+                        if ui.button("▲ +1 Oct").clicked() {
+                            self.active_midi_clip.transpose(12);
+                            self.load_current_midi_clip_into_engine();
+                            self.midi_status_message =
+                                Some("Transposed +1 Octave (+12 st).".to_string());
+                        }
+
+                        // Duplicate & Reset Actions
+                        ui.separator();
+                        if ui.button("⎘ 2x Loop").clicked() {
+                            self.active_midi_clip.duplicate_loop();
+                            self.load_current_midi_clip_into_engine();
+                            self.midi_status_message = Some("Duplicated loop length.".to_string());
+                        }
+                        if ui.button("✨ Demo Arp").clicked() {
+                            self.active_midi_clip = MidiClip::generate_demo_arpeggio();
+                            self.load_current_midi_clip_into_engine();
+                            self.midi_status_message =
+                                Some("Loaded demo C-Minor arpeggio.".to_string());
+                        }
+                        if ui.button("🗑 Clear").clicked() {
+                            self.active_midi_clip.clear();
+                            self.load_current_midi_clip_into_engine();
+                            self.midi_status_message = Some("Cleared all notes.".to_string());
+                        }
+
+                        ui.separator();
+                        ui.label(format!("Notes: {}", self.active_midi_clip.notes.len()));
+
+                        // Keyboard octave readout & selector
+                        ui.separator();
+                        ui.label(format!("Typing Octave: {}", self.keyboard_octave));
+                        if ui.small_button("-").clicked() {
+                            self.keyboard_octave = (self.keyboard_octave - 1).clamp(1, 7);
+                        }
+                        if ui.small_button("+").clicked() {
+                            self.keyboard_octave = (self.keyboard_octave + 1).clamp(1, 7);
+                        }
+                    });
+
+                    if let Some(msg) = &self.midi_status_message {
+                        ui.label(
+                            egui::RichText::new(msg)
+                                .small()
+                                .color(egui::Color32::from_rgb(170, 215, 235)),
+                        );
+                    }
+
+                    ui.add_space(2.0);
+
+                    // Piano Roll Canvas Widget
+                    let playhead_beat = if self.playing {
+                        Some(self.telemetry.total_beats)
+                    } else {
+                        None
+                    };
+
+                    let out = PianoRollWidget::new(
+                        &mut self.active_midi_clip,
+                        &mut self.piano_roll_state,
+                        playhead_beat,
+                    )
+                    .show(ui);
+
+                    if let Some(pitch) = out.audition_note_on {
+                        self.send_command(AudioCommand::LiveNoteOn {
+                            pitch,
+                            velocity: 105,
+                        });
+                    }
+                    if let Some(pitch) = out.audition_note_off {
+                        self.send_command(AudioCommand::LiveNoteOff { pitch });
+                    }
+                    if out.clip_modified {
+                        self.load_current_midi_clip_into_engine();
+                    }
+                });
+
+                ui.add_space(4.0);
+            }
+
+            // 4. MIXER CONSOLE SECTION (Phase 7: Full Multi-Track Mixer)
+            if self.active_view == ActiveView::Mixer || self.active_view == ActiveView::Split {
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.heading("🎛 Multi-Track Mixer Console");
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(
+                                "Phase 7: 4-Track Channel Strips with Stereo Pan, Mute, Solo & LED Meters",
+                            )
+                            .small()
+                            .color(egui::Color32::from_rgb(160, 200, 220)),
+                        );
+                    });
+
+                    ui.add_space(3.0);
+
+                    let action = MixerConsole::new(
+                        &self.tracks,
+                        &mut self.track_strips,
+                        &mut self.volume,
+                        self.meter_l,
+                        self.meter_r,
+                        &mut self.muted,
+                    )
+                    .show(ui);
+
+                    // Process Mixer User Interactions
+                    if let Some((idx, vol)) = action.volume_changed {
+                        self.send_command(AudioCommand::SetTrackVolume {
+                            track_idx: idx,
+                            volume: vol,
+                        });
+                        self.sync_synth_params();
+                    }
+                    if let Some((idx, pan)) = action.pan_changed {
+                        self.send_command(AudioCommand::SetTrackPan {
+                            track_idx: idx,
+                            pan,
+                        });
+                        self.sync_synth_params();
+                    }
+                    if let Some((idx, muted)) = action.mute_toggled {
+                        self.send_command(AudioCommand::SetTrackMute {
+                            track_idx: idx,
+                            muted,
+                        });
+                    }
+                    if let Some((idx, soloed)) = action.solo_toggled {
+                        self.send_command(AudioCommand::SetTrackSolo {
+                            track_idx: idx,
+                            soloed,
+                        });
+                    }
+                    if let Some(m_vol) = action.master_volume_changed {
+                        self.send_command(AudioCommand::SetVolume(m_vol));
+                        self.sync_synth_params();
+                    }
+                    if let Some(m_muted) = action.master_mute_toggled {
+                        self.send_command(AudioCommand::Mute(m_muted));
+                    }
+                });
+
+                ui.add_space(4.0);
+            }
+
+            // 5. TIMELINE & AUDIO CLIP SECTION
+            if self.active_view == ActiveView::Timeline {
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.heading("Audio Clip Timeline");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("📂 Open WAV File...").clicked() {
+                                self.open_wav_dialog();
+                            }
+                            if ui.button("⚡ Reload Demo Loop").clicked() {
+                                let sr =
+                                    self.engine.as_ref().map(|e| e.sample_rate).unwrap_or(44100);
+                                self.active_clip = Some(AudioClip::generate_demo_loop(sr));
+                                self.clip_status_message =
+                                    Some("Loaded demo 120 BPM drum & synth loop.".to_string());
+                                self.load_current_clip_into_engine();
+                            }
+                            if ui.button("✖ Clear Clip").clicked() {
+                                self.active_clip = None;
+                                self.send_command(AudioCommand::UnloadClip);
+                                self.clip_status_message = Some("Clip unloaded.".to_string());
+                            }
+                        });
+                    });
+
+                    // Path input
+                    ui.horizontal(|ui| {
+                        ui.label("Path / Drag & Drop:");
+                        let text_edit = egui::TextEdit::singleline(&mut self.path_input)
+                            .hint_text("/path/to/audio.wav (or drag file here)")
+                            .desired_width(320.0);
+                        let res = ui.add(text_edit);
+
+                        if ui.button("Load Path").clicked()
+                            || (res.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                        {
+                            let trimmed = self.path_input.trim();
+                            if !trimmed.is_empty() {
+                                let expanded = if trimmed.starts_with("~/") {
+                                    if let Ok(home) = std::env::var("HOME") {
+                                        format!("{home}/{}", &trimmed[2..])
+                                    } else {
+                                        trimmed.to_string()
+                                    }
+                                } else {
+                                    trimmed.to_string()
+                                };
+                                self.load_wav_from_path(PathBuf::from(expanded));
+                            }
+                        }
+                    });
+
+                    if let Some(msg) = &self.clip_status_message {
+                        ui.label(
+                            egui::RichText::new(msg)
+                                .small()
+                                .color(egui::Color32::from_rgb(180, 205, 230)),
+                        );
+                    }
+
+                    ui.add_space(2.0);
+
+                    // Render Timeline Waveform with Musical Clock Grid
+                    if let Some(clip) = &self.active_clip {
+                        let (_, seek_target) =
+                            TimelineView::new(clip, self.telemetry.playhead_frame)
+                                .clock(&self.clock)
+                                .height(110.0)
+                                .show(ui);
+
+                        if let Some(target_frame) = seek_target {
+                            self.send_command(AudioCommand::Seek(target_frame));
+                        }
+                    } else {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(25.0);
+                            ui.label("No audio clip loaded. Click 'Open WAV File...', drag a WAV into the window, or enter a path.");
+                            ui.add_space(25.0);
+                        });
+                    }
+                });
+
+                ui.add_space(4.0);
+            }
+
+            // 6. LOWER WORKSPACE: SYNTH / TONE GENERATOR & MASTER STRIP
             ui.columns(2, |cols| {
-                // Column 1: Synth / Generator Settings
+                // Column 1: Polyphonic Synthesizer & ADSR Envelope
                 cols[0].group(|ui| {
                     ui.horizontal(|ui| {
-                        ui.heading("Tone Generator");
+                        ui.heading("PolySynth & Envelope");
                         ui.separator();
-                        ui.label("Source:");
+                        ui.label("Playback Source:");
+                        if ui
+                            .selectable_label(
+                                self.playback_source == PlaybackSource::MidiSynth,
+                                "MIDI Synth",
+                            )
+                            .clicked()
+                        {
+                            self.playback_source = PlaybackSource::MidiSynth;
+                            self.send_command(AudioCommand::SetPlaybackSource(
+                                PlaybackSource::MidiSynth,
+                            ));
+                        }
                         if ui
                             .selectable_label(self.playback_source == PlaybackSource::Clip, "Clip")
                             .clicked()
@@ -508,57 +993,123 @@ impl eframe::App for DawApp {
                         if ui
                             .selectable_label(
                                 self.playback_source == PlaybackSource::ToneGenerator,
-                                "Synth",
+                                "Test Tone",
                             )
                             .clicked()
                         {
                             self.playback_source = PlaybackSource::ToneGenerator;
-                            self.send_command(AudioCommand::SetPlaybackSource(PlaybackSource::ToneGenerator));
+                            self.send_command(AudioCommand::SetPlaybackSource(
+                                PlaybackSource::ToneGenerator,
+                            ));
                         }
                         if ui
-                            .selectable_label(self.playback_source == PlaybackSource::Both, "Both")
+                            .selectable_label(
+                                self.playback_source == PlaybackSource::All,
+                                "All Sources",
+                            )
                             .clicked()
                         {
-                            self.playback_source = PlaybackSource::Both;
-                            self.send_command(AudioCommand::SetPlaybackSource(PlaybackSource::Both));
+                            self.playback_source = PlaybackSource::All;
+                            self.send_command(AudioCommand::SetPlaybackSource(PlaybackSource::All));
                         }
                     });
 
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
+                    ui.add_space(3.0);
+
+                    // Waveform Selection
+                    ui.horizontal(|ui| {
+                        ui.label("Waveform:");
                         for wf in Waveform::ALL {
-                            if ui.selectable_label(self.waveform == wf, wf.name()).clicked() {
-                                self.waveform = wf;
-                                self.send_command(AudioCommand::SetWaveform(wf));
+                            if ui
+                                .selectable_label(self.synth_waveform == wf, wf.name())
+                                .clicked()
+                            {
+                                self.synth_waveform = wf;
+                                self.sync_synth_params();
                             }
                         }
                     });
 
-                    ui.add_space(6.0);
-                    ui.label(format!("Frequency: {:.1} Hz", self.frequency));
-                    if ui
-                        .add(egui::Slider::new(&mut self.frequency, 20.0..=2000.0).logarithmic(true))
-                        .changed()
-                    {
-                        self.send_command(AudioCommand::SetFrequency(self.frequency));
-                    }
+                    ui.add_space(3.0);
 
+                    // Lowpass Filter Cutoff Slider
                     ui.horizontal(|ui| {
-                        if ui.button("440 Hz").clicked() {
-                            self.frequency = 440.0;
-                            self.send_command(AudioCommand::SetFrequency(440.0));
+                        ui.label(format!("Cutoff: {:.0} Hz", self.synth_cutoff));
+                        let cutoff_slider =
+                            egui::Slider::new(&mut self.synth_cutoff, 100.0..=18000.0)
+                                .logarithmic(true)
+                                .show_value(false);
+                        if ui.add(cutoff_slider).changed() {
+                            self.sync_synth_params();
                         }
-                        if ui.button("261.6 Hz").clicked() {
-                            self.frequency = 261.63;
-                            self.send_command(AudioCommand::SetFrequency(261.63));
+                    });
+
+                    ui.add_space(3.0);
+
+                    // ADSR Envelopes
+                    ui.label("ADSR Envelope:");
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(format!("A: {:.3}s", self.synth_attack));
+                            let s = egui::Slider::new(&mut self.synth_attack, 0.001..=2.0)
+                                .show_value(false);
+                            if ui.add(s).changed() {
+                                self.sync_synth_params();
+                            }
+                        });
+                        ui.vertical(|ui| {
+                            ui.label(format!("D: {:.3}s", self.synth_decay));
+                            let s = egui::Slider::new(&mut self.synth_decay, 0.01..=2.0)
+                                .show_value(false);
+                            if ui.add(s).changed() {
+                                self.sync_synth_params();
+                            }
+                        });
+                        ui.vertical(|ui| {
+                            ui.label(format!("S: {:.2}", self.synth_sustain));
+                            let s = egui::Slider::new(&mut self.synth_sustain, 0.0..=1.0)
+                                .show_value(false);
+                            if ui.add(s).changed() {
+                                self.sync_synth_params();
+                            }
+                        });
+                        ui.vertical(|ui| {
+                            ui.label(format!("R: {:.3}s", self.synth_release));
+                            let s = egui::Slider::new(&mut self.synth_release, 0.01..=3.0)
+                                .show_value(false);
+                            if ui.add(s).changed() {
+                                self.sync_synth_params();
+                            }
+                        });
+                    });
+
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Reset Default ADSR").clicked() {
+                            self.synth_attack = 0.01;
+                            self.synth_decay = 0.15;
+                            self.synth_sustain = 0.6;
+                            self.synth_release = 0.25;
+                            self.synth_cutoff = 4500.0;
+                            self.sync_synth_params();
                         }
-                        if ui.button("-1 Oct").clicked() {
-                            self.frequency = (self.frequency * 0.5).max(20.0);
-                            self.send_command(AudioCommand::SetFrequency(self.frequency));
+                        if ui.button("Pluck Preset").clicked() {
+                            self.synth_attack = 0.005;
+                            self.synth_decay = 0.20;
+                            self.synth_sustain = 0.1;
+                            self.synth_release = 0.15;
+                            self.synth_cutoff = 3500.0;
+                            self.synth_waveform = Waveform::Saw;
+                            self.sync_synth_params();
                         }
-                        if ui.button("+1 Oct").clicked() {
-                            self.frequency = (self.frequency * 2.0).min(20_000.0);
-                            self.send_command(AudioCommand::SetFrequency(self.frequency));
+                        if ui.button("Pad Preset").clicked() {
+                            self.synth_attack = 0.35;
+                            self.synth_decay = 0.8;
+                            self.synth_sustain = 0.75;
+                            self.synth_release = 1.2;
+                            self.synth_cutoff = 2200.0;
+                            self.synth_waveform = Waveform::Triangle;
+                            self.sync_synth_params();
                         }
                     });
                 });
@@ -592,11 +1143,13 @@ impl eframe::App for DawApp {
 
                             if ui.add_sized([28.0, 95.0], fader).changed() {
                                 self.send_command(AudioCommand::SetVolume(self.volume));
+                                self.sync_synth_params();
                             }
 
                             if ui.button("Reset (0dB)").clicked() {
                                 self.volume = 0.5;
                                 self.send_command(AudioCommand::SetVolume(0.5));
+                                self.sync_synth_params();
                             }
                         });
 
@@ -605,12 +1158,31 @@ impl eframe::App for DawApp {
                         // Metronome volume fader
                         ui.vertical(|ui| {
                             ui.label("Click Vol");
-                            let click_fader = egui::Slider::new(&mut self.metronome_volume, 0.0..=1.0)
-                                .vertical()
-                                .show_value(false);
+                            let click_fader =
+                                egui::Slider::new(&mut self.metronome_volume, 0.0..=1.0)
+                                    .vertical()
+                                    .show_value(false);
                             if ui.add_sized([28.0, 95.0], click_fader).changed() {
-                                self.send_command(AudioCommand::SetMetronomeVolume(self.metronome_volume));
+                                self.send_command(AudioCommand::SetMetronomeVolume(
+                                    self.metronome_volume,
+                                ));
                             }
+                        });
+
+                        ui.add_space(16.0);
+
+                        // Tone generator test frequency
+                        ui.vertical(|ui| {
+                            ui.label("Test Tone");
+                            let freq_slider =
+                                egui::Slider::new(&mut self.frequency, 40.0..=2000.0)
+                                    .vertical()
+                                    .logarithmic(true)
+                                    .show_value(false);
+                            if ui.add_sized([28.0, 95.0], freq_slider).changed() {
+                                self.send_command(AudioCommand::SetFrequency(self.frequency));
+                            }
+                            ui.label(format!("{:.0}Hz", self.frequency));
                         });
                     });
                 });

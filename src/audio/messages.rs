@@ -39,6 +39,7 @@ pub enum PlaybackSource {
 }
 
 /// Commands sent from UI (Producer) to the real-time Audio Thread (Consumer).
+#[allow(dead_code)]
 #[derive(Clone)]
 pub enum AudioCommand {
     Play,
@@ -76,6 +77,24 @@ pub enum AudioCommand {
         release: f32,
         cutoff: f32,
     },
+
+    // Multi-Track Mixer
+    SetTrackVolume {
+        track_idx: usize,
+        volume: f32,
+    },
+    SetTrackPan {
+        track_idx: usize,
+        pan: f32,
+    },
+    SetTrackMute {
+        track_idx: usize,
+        muted: bool,
+    },
+    SetTrackSolo {
+        track_idx: usize,
+        soloed: bool,
+    },
 }
 
 /// Telemetry metrics sent from the real-time Audio Thread (Producer) to the UI (Consumer).
@@ -101,4 +120,7 @@ pub struct AudioTelemetry {
 
     // MIDI info
     pub active_voices: usize,
+
+    // Multi-Track Metering
+    pub track_peaks: [(f32, f32); 4],
 }
