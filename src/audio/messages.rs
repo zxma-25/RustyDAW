@@ -1,3 +1,4 @@
+use super::arrangement::Arrangement;
 use super::midi::MidiClip;
 use std::sync::Arc;
 
@@ -95,6 +96,10 @@ pub enum AudioCommand {
         track_idx: usize,
         soloed: bool,
     },
+
+    // Multi-Lane Arrangement (Phase 8)
+    UpdateArrangement(Arc<Arrangement>),
+    SetArrangementActive(bool),
 }
 
 /// Telemetry metrics sent from the real-time Audio Thread (Producer) to the UI (Consumer).

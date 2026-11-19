@@ -2,6 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 #[allow(dead_code)]
+#[derive(Debug, Clone)]
 pub struct AudioClip {
     pub name: String,
     pub sample_rate: u32,

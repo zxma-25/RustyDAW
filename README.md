@@ -4,6 +4,23 @@
 
 ## Features & Implementation
 
+- **Multi-Lane Horizontal Arrangement Timeline (Phase 8)**:
+  - Full multi-track song arrangement across 4 discrete track lanes (Drums & Audio, Synth Lead, Synth Bass, Tone Gen).
+  - Arrangement clip management:
+    - Position and drag Audio Clips and MIDI Clips across musical time.
+    - Drag right-edge handle to resize/trim clip lengths.
+    - Move clips between tracks vertically with snap alignment.
+    - One-click clip duplication (`⎘ Duplicate`) and deletion (`🗑 Delete` / right-click).
+    - Bi-directional integration with Piano Roll: double-click any MIDI clip to open and edit its notes in the Piano Roll editor, syncing edits immediately back to the arrangement.
+  - Multi-lane interactive time ruler:
+    - Musical bar lines, beat subdivisions, and time ruler seeking on click or drag.
+    - Draggable loop region bracket (yellow bracket) with customizable loop start and loop end bars.
+  - In-clip visualizations:
+    - Audio clips render miniature waveform envelopes.
+    - MIDI clips render miniature horizontal piano roll note previews.
+  - Sticky track lane headers with live Mute (`M`) and Solo (`S`) toggles, color identifiers, and dB volume readouts.
+  - Lock-free, allocation-free real-time audio playback: the audio thread sums all active arrangement audio and MIDI clips simultaneously at sample-accurate musical time.
+
 - **Transport & Tempo Handling**:
   - Sample-accurate `TransportClock` mapping sample frames to musical time (bars, beats, 16ths).
   - High-precision BPM adjustment with interactive Tap-Tempo calculator.
@@ -69,6 +86,7 @@ src/
 ├── main.rs                   # Application entry point and eframe runner
 ├── audio/
 │   ├── mod.rs                # Audio module exports
+│   ├── arrangement.rs        # Arrangement, ArrangementClip, SnapGrid (Phase 8)
 │   ├── callback.rs           # Real-time lock-free multi-track audio summing & DSP
 │   ├── clip.rs               # AudioClip, WAV decoding, peak generation
 │   ├── clock.rs              # TransportClock, MusicalTime & PPQ conversion
@@ -83,6 +101,7 @@ src/
     ├── app.rs                # DawApp main layout, transport, view routing
     └── widgets/
         ├── mod.rs            # Widget exports
+        ├── arrangement.rs    # Multi-Lane ArrangementWidget & timeline lanes (Phase 8)
         ├── meter.rs          # Stereo PeakMeter widget with dB scale
         ├── mixer.rs          # Multi-Track MixerConsole widget with channel strips
         ├── piano_roll.rs     # PianoRollWidget, 88-key keyboard, note interaction
@@ -99,9 +118,9 @@ cargo run --release
 cargo test
 ```
 
-## What's Next (Phase 8+)
+## What's Next (Phase 9+)
 
-- Multi-lane horizontal arrangement view (positioning and trimming clips on the timeline).
 - Track DSP effects insert chain (Parametric EQ, Stereo Delay, Reverb, Compressor).
 - Standard MIDI file (.mid) import and export.
 - Offline WAV bouncing/exporting.
+- Project file serialization (.efame).

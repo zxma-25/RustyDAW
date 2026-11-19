@@ -1,3 +1,4 @@
+pub mod arrangement;
 pub mod callback;
 pub mod clip;
 pub mod clock;
@@ -8,6 +9,8 @@ pub mod settings;
 pub mod synth;
 pub mod track;
 
+#[allow(unused_imports)]
+pub use arrangement::{Arrangement, ArrangementClip, ArrangementClipKind, SnapGrid};
 pub use clip::AudioClip;
 #[allow(unused_imports)]
 pub use clock::{MusicalTime, TransportClock};

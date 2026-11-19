@@ -1,8 +1,12 @@
 use crate::audio::{
-    AudioClip, AudioCommand, AudioEngine, AudioEngineHandle, AudioTelemetry, DawSettings, MidiClip,
-    PlaybackSource, TrackChannelStrip, TrackMetadata, TransportClock, Waveform, MAX_TRACKS,
+    Arrangement, ArrangementClip, ArrangementClipKind, AudioClip, AudioCommand, AudioEngine,
+    AudioEngineHandle, AudioTelemetry, DawSettings, MidiClip, PlaybackSource, SnapGrid,
+    TrackChannelStrip, TrackMetadata, TransportClock, Waveform, MAX_TRACKS,
 };
-use crate::ui::widgets::{MixerConsole, PeakMeter, PianoRollState, PianoRollWidget, TimelineView};
+use crate::ui::widgets::{
+    ArrangementState, ArrangementWidget, MixerConsole, PeakMeter, PianoRollState, PianoRollWidget,
+    TimelineView,
+};
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
@@ -11,6 +15,7 @@ use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveView {
+    Arrangement,
     PianoRoll,
     Timeline,
     Mixer,
@@ -66,6 +71,12 @@ pub struct DawApp {
     piano_roll_state: PianoRollState,
     midi_status_message: Option<String>,
 
+    // Multi-Lane Arrangement (Phase 8)
+    arrangement: Arrangement,
+    arrangement_state: ArrangementState,
+    editing_arrangement_clip_id: Option<u64>,
+    arrangement_status_message: Option<String>,
+
     // Musical Typing & Host Keyboard Input
     keyboard_octave: i8,
     held_musical_keys: [bool; 128],
@@ -89,6 +100,7 @@ impl DawApp {
         let clock = TransportClock::new(sample_rate as f64, settings.bpm, 4, 4);
         let demo_clip = AudioClip::generate_demo_loop(sample_rate);
         let demo_midi = MidiClip::generate_demo_arpeggio();
+        let arrangement = Arrangement::create_demo_project(sample_rate);
 
         let tracks = TrackMetadata::default_tracks();
         let track_strips = [
@@ -113,7 +125,7 @@ impl DawApp {
             metronome_enabled: false,
             metronome_volume: 0.6,
             tap_tempo_times: Vec::new(),
-            active_view: ActiveView::PianoRoll,
+            active_view: ActiveView::Arrangement,
             tracks,
             track_strips,
             synth_waveform: settings.waveform,
@@ -132,6 +144,12 @@ impl DawApp {
             midi_status_message: Some(
                 "Phase 7 Multi-Track Mixer active. 4 Tracks: Drums, Lead, Bass, Tone.".to_string(),
             ),
+            arrangement,
+            arrangement_state: ArrangementState::default(),
+            editing_arrangement_clip_id: None,
+            arrangement_status_message: Some(
+                "Phase 8 Multi-Lane Arrangement ready. 16-bar demo song loaded across 4 tracks.".to_string(),
+            ),
             keyboard_octave: 4,
             held_musical_keys: [false; 128],
             meter_l: 0.0,
@@ -143,6 +161,7 @@ impl DawApp {
         // Send initial state to audio thread
         app.load_current_clip_into_engine();
         app.load_current_midi_clip_into_engine();
+        app.sync_arrangement_with_engine();
         app.sync_synth_params();
         app.send_command(AudioCommand::SetVolume(app.volume));
         app.send_command(AudioCommand::SetLooping(app.looping));
@@ -187,6 +206,11 @@ impl DawApp {
         self.send_command(AudioCommand::LoadMidiClip(Arc::new(
             self.active_midi_clip.clone(),
         )));
+    }
+
+    fn sync_arrangement_with_engine(&mut self) {
+        let arr = Arc::new(self.arrangement.clone());
+        self.send_command(AudioCommand::UpdateArrangement(arr));
     }
 
     fn sync_synth_params(&mut self) {
@@ -615,8 +639,17 @@ impl eframe::App for DawApp {
 
             ui.add_space(4.0);
 
-            // 2. VIEW SELECTOR TABS (Phase 7: Added 🎛 Mixer Console)
+            // 2. VIEW SELECTOR TABS (Phase 8: Added 🎼 Arrangement View)
             ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(
+                        self.active_view == ActiveView::Arrangement,
+                        "🎼 Arrangement (Phase 8)",
+                    )
+                    .clicked()
+                {
+                    self.active_view = ActiveView::Arrangement;
+                }
                 if ui
                     .selectable_label(
                         self.active_view == ActiveView::PianoRoll,
@@ -629,7 +662,7 @@ impl eframe::App for DawApp {
                 if ui
                     .selectable_label(
                         self.active_view == ActiveView::Mixer,
-                        "🎛 Mixer Console (Phase 7)",
+                        "🎛 Mixer Console",
                     )
                     .clicked()
                 {
@@ -661,8 +694,241 @@ impl eframe::App for DawApp {
 
             ui.add_space(3.0);
 
+            // 2.5 ARRANGEMENT SECTION (Phase 8: Multi-Lane Horizontal Timeline)
+            if self.active_view == ActiveView::Arrangement || self.active_view == ActiveView::Split {
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.heading("🎼 Multi-Lane Arrangement");
+                        ui.separator();
+
+                        // Snap Grid Dropdown
+                        ui.label("Snap:");
+                        egui::ComboBox::from_id_salt("arrangement_snap_combo")
+                            .selected_text(self.arrangement_state.snap_grid.label())
+                            .width(105.0)
+                            .show_ui(ui, |ui| {
+                                for snap in SnapGrid::ALL {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.arrangement_state.snap_grid,
+                                            snap,
+                                            snap.label(),
+                                        )
+                                        .clicked()
+                                    {}
+                                }
+                            });
+
+                        // Zoom Controls
+                        ui.separator();
+                        ui.label("Zoom:");
+                        if ui.button("➖").clicked() {
+                            self.arrangement_state.beat_width =
+                                (self.arrangement_state.beat_width - 4.0).max(12.0);
+                        }
+                        if ui.button("➕").clicked() {
+                            self.arrangement_state.beat_width =
+                                (self.arrangement_state.beat_width + 4.0).min(80.0);
+                        }
+                        if ui.button("Reset").clicked() {
+                            self.arrangement_state.beat_width = 26.0;
+                        }
+
+                        // Total Bars Selection
+                        ui.separator();
+                        ui.label("Bars:");
+                        for &bars in &[8, 16, 32] {
+                            if ui
+                                .selectable_label(self.arrangement.total_bars == bars, format!("{bars}b"))
+                                .clicked()
+                            {
+                                self.arrangement.total_bars = bars;
+                                self.sync_arrangement_with_engine();
+                            }
+                        }
+
+                        // Loop Region Toggle
+                        ui.separator();
+                        let mut loop_en = self.arrangement.loop_enabled;
+                        if ui.checkbox(&mut loop_en, "Loop:").changed() {
+                            self.arrangement.loop_enabled = loop_en;
+                            self.sync_arrangement_with_engine();
+                        }
+                        if loop_en {
+                            ui.label(format!(
+                                "Bars {}-{}",
+                                self.arrangement.loop_start_bar,
+                                self.arrangement.loop_end_bar
+                            ));
+                        }
+
+                        // Action Buttons
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("✨ Load Demo Song").clicked() {
+                                let sr = self.engine.as_ref().map(|e| e.sample_rate).unwrap_or(44100);
+                                self.arrangement = Arrangement::create_demo_project(sr);
+                                self.sync_arrangement_with_engine();
+                                self.arrangement_status_message =
+                                    Some("Loaded 16-bar multi-track demo arrangement.".to_string());
+                            }
+
+                            if let Some(clip_id) = self.arrangement_state.selected_clip_id {
+                                if ui.button("🗑 Delete").clicked() {
+                                    self.arrangement.remove_clip(clip_id);
+                                    self.arrangement_state.selected_clip_id = None;
+                                    self.sync_arrangement_with_engine();
+                                    self.arrangement_status_message = Some("Clip deleted.".to_string());
+                                }
+                                if ui.button("⎘ Duplicate").clicked() {
+                                    if let Some(new_id) = self.arrangement.duplicate_clip(clip_id) {
+                                        self.arrangement_state.selected_clip_id = Some(new_id);
+                                        self.sync_arrangement_with_engine();
+                                        self.arrangement_status_message =
+                                            Some("Clip duplicated.".to_string());
+                                    }
+                                }
+                                if let Some(clip) = self.arrangement.find_clip(clip_id) {
+                                    if clip.kind == ArrangementClipKind::Midi {
+                                        if ui.button("✏ Edit in Piano Roll").clicked() {
+                                            if let Some(midi) = &clip.midi_clip {
+                                                self.active_midi_clip = midi.clone();
+                                                self.editing_arrangement_clip_id = Some(clip.id);
+                                                self.active_view = ActiveView::PianoRoll;
+                                                self.load_current_midi_clip_into_engine();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if ui.button("➕ Add MIDI Clip").clicked() {
+                                let new_midi = MidiClip::new("New Synth Pattern", 16.0);
+                                let cur_beat = (self.telemetry.playhead_frame as f64
+                                    / self.clock.frames_per_beat())
+                                .floor();
+                                let snapped_beat = self.arrangement_state.snap_grid.snap(cur_beat);
+                                let new_id = self.arrangement.add_clip(ArrangementClip::new_midi(
+                                    0,
+                                    "Synth Pattern",
+                                    1, // Track 1: Synth Lead
+                                    snapped_beat,
+                                    new_midi,
+                                    (0, 210, 220),
+                                ));
+                                self.arrangement_state.selected_clip_id = Some(new_id);
+                                self.sync_arrangement_with_engine();
+                                self.arrangement_status_message =
+                                    Some("Added new MIDI clip to Track 1.".to_string());
+                            }
+
+                            if ui.button("➕ Add Beat Loop").clicked() {
+                                let sr = self.engine.as_ref().map(|e| e.sample_rate).unwrap_or(44100);
+                                let demo_audio = Arc::new(AudioClip::generate_demo_loop(sr));
+                                let cur_beat = (self.telemetry.playhead_frame as f64
+                                    / self.clock.frames_per_beat())
+                                .floor();
+                                let snapped_beat = self.arrangement_state.snap_grid.snap(cur_beat);
+                                let new_id = self.arrangement.add_clip(ArrangementClip::new_audio(
+                                    0,
+                                    "Drum Loop",
+                                    0, // Track 0: Drums & Audio
+                                    snapped_beat,
+                                    16.0,
+                                    demo_audio,
+                                    (240, 140, 40),
+                                ));
+                                self.arrangement_state.selected_clip_id = Some(new_id);
+                                self.sync_arrangement_with_engine();
+                                self.arrangement_status_message =
+                                    Some("Added Drum Loop to Track 0.".to_string());
+                            }
+                        });
+                    });
+
+                    if let Some(msg) = &self.arrangement_status_message {
+                        ui.label(
+                            egui::RichText::new(msg)
+                                .small()
+                                .color(egui::Color32::from_rgb(175, 205, 235)),
+                        );
+                    }
+
+                    ui.add_space(2.0);
+
+                    // Render Arrangement Scrollable Grid
+                    egui::ScrollArea::horizontal()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let out = ArrangementWidget::new(
+                                &mut self.arrangement,
+                                &mut self.arrangement_state,
+                                &self.clock,
+                                &self.tracks,
+                                &mut self.track_strips,
+                                self.telemetry.playhead_frame,
+                            )
+                            .show(ui);
+
+                            if let Some(seek_frame) = out.seek_target_frame {
+                                self.send_command(AudioCommand::Seek(seek_frame));
+                            }
+                            if let Some(clip_id) = out.selected_clip_id {
+                                self.arrangement_state.selected_clip_id = Some(clip_id);
+                            }
+                            if let Some(clip_id) = out.open_editor_clip_id {
+                                let clip_info = self.arrangement.find_clip(clip_id).map(|c| {
+                                    (
+                                        c.kind,
+                                        c.name.clone(),
+                                        c.midi_clip.clone(),
+                                        c.audio_clip.clone(),
+                                    )
+                                });
+                                if let Some((kind, name, midi_opt, audio_opt)) = clip_info {
+                                    match kind {
+                                        ArrangementClipKind::Midi => {
+                                            if let Some(midi) = midi_opt {
+                                                self.active_midi_clip = midi;
+                                                self.editing_arrangement_clip_id = Some(clip_id);
+                                                self.active_view = ActiveView::PianoRoll;
+                                                self.load_current_midi_clip_into_engine();
+                                                self.arrangement_status_message = Some(format!(
+                                                    "Opened '{name}' in Piano Roll."
+                                                ));
+                                            }
+                                        }
+                                        ArrangementClipKind::Audio => {
+                                            if let Some(audio) = audio_opt {
+                                                self.active_clip = Some((*audio).clone());
+                                                self.active_view = ActiveView::Timeline;
+                                                self.load_current_clip_into_engine();
+                                                self.arrangement_status_message = Some(format!(
+                                                    "Inspecting '{name}' in Waveform Timeline."
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(clip_id) = out.delete_clip_id {
+                                self.arrangement.remove_clip(clip_id);
+                                if self.arrangement_state.selected_clip_id == Some(clip_id) {
+                                    self.arrangement_state.selected_clip_id = None;
+                                }
+                                self.sync_arrangement_with_engine();
+                                self.arrangement_status_message = Some("Clip deleted.".to_string());
+                            }
+                            if out.modified {
+                                self.sync_arrangement_with_engine();
+                            }
+                        });
+                });
+
+                ui.add_space(4.0);
+            }
+
             // 3. PIANO ROLL SECTION
-            if self.active_view == ActiveView::PianoRoll || self.active_view == ActiveView::Split {
+            if self.active_view == ActiveView::PianoRoll {
                 ui.group(|ui| {
                     // MIDI Toolbar
                     ui.horizontal(|ui| {
@@ -806,6 +1072,12 @@ impl eframe::App for DawApp {
                     }
                     if out.clip_modified {
                         self.load_current_midi_clip_into_engine();
+                        if let Some(clip_id) = self.editing_arrangement_clip_id {
+                            if let Some(arr_clip) = self.arrangement.find_clip_mut(clip_id) {
+                                arr_clip.midi_clip = Some(self.active_midi_clip.clone());
+                                self.sync_arrangement_with_engine();
+                            }
+                        }
                     }
                 });
 

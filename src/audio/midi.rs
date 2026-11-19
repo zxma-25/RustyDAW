@@ -171,6 +171,26 @@ impl MidiClip {
 
         clip
     }
+
+    /// Generates a driving bassline progression (Cm -> Ab -> Fm -> G)
+    pub fn generate_demo_bassline() -> Self {
+        let mut clip = Self::new("Synth Bass Groove", 16.0); // 4 bars = 16 beats
+        let root_notes = [36, 32, 29, 31]; // C2, Ab1, F1, G1
+
+        for (bar_idx, &root) in root_notes.iter().enumerate() {
+            let bar_start = bar_idx as f64 * 4.0;
+            // Rhythmic pattern: Root on 1, octave bounce on 2.5, root on 3, 3.5, octave on 4
+            clip.add_note(root, bar_start + 0.0, 0.75, 115);
+            clip.add_note(root, bar_start + 1.0, 0.45, 95);
+            clip.add_note(root + 12, bar_start + 1.5, 0.45, 110);
+            clip.add_note(root, bar_start + 2.0, 0.45, 105);
+            clip.add_note(root, bar_start + 2.5, 0.45, 100);
+            clip.add_note(root + 12, bar_start + 3.0, 0.45, 110);
+            clip.add_note(root + 7, bar_start + 3.5, 0.45, 100); // 5th passing tone
+        }
+
+        clip
+    }
 }
 
 #[cfg(test)]

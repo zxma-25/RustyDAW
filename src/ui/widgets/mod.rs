@@ -1,8 +1,11 @@
+pub mod arrangement;
 pub mod meter;
 pub mod mixer;
 pub mod piano_roll;
 pub mod timeline;
 
+#[allow(unused_imports)]
+pub use arrangement::{ArrangementOutput, ArrangementState, ArrangementWidget};
 pub use meter::PeakMeter;
 #[allow(unused_imports)]
 pub use mixer::{MixerAction, MixerConsole};

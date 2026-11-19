@@ -1,3 +1,4 @@
+use super::arrangement::{Arrangement, ArrangementClipKind};
 use super::clock::TransportClock;
 use super::messages::{AudioCommand, AudioTelemetry, PlaybackSource, Waveform};
 use super::midi::MidiClip;
@@ -52,6 +53,10 @@ pub struct AudioProcessor {
     midi_clip: Option<Arc<MidiClip>>,
     sounding_notes: [bool; 128],
     sounding_notes_bass: [bool; 128],
+
+    // Multi-Lane Arrangement State (Phase 8)
+    arrangement: Option<Arc<Arrangement>>,
+    arrangement_active: bool,
 
     cmd_consumer: Consumer<AudioCommand>,
     telemetry_producer: Producer<AudioTelemetry>,
@@ -117,6 +122,9 @@ impl AudioProcessor {
             midi_clip: None,
             sounding_notes: [false; 128],
             sounding_notes_bass: [false; 128],
+
+            arrangement: None,
+            arrangement_active: true,
 
             cmd_consumer,
             telemetry_producer,
@@ -282,6 +290,18 @@ impl AudioProcessor {
                         self.track_strips[track_idx].soloed = soloed;
                     }
                 }
+
+                // Arrangement Commands (Phase 8)
+                AudioCommand::UpdateArrangement(arr) => {
+                    self.arrangement = Some(arr);
+                    self.synth.all_notes_off();
+                    self.bass_synth.all_notes_off();
+                    self.sounding_notes.fill(false);
+                    self.sounding_notes_bass.fill(false);
+                }
+                AudioCommand::SetArrangementActive(active) => {
+                    self.arrangement_active = active;
+                }
             }
         }
     }
@@ -371,16 +391,86 @@ impl AudioProcessor {
                     self.prev_bar_index = current_bar_idx;
                 }
 
-                // 2. MIDI Sequence Playback
-                if play_synth {
+                // 2. Arrangement & Clip Playback (Phase 8 Multi-Lane Summing)
+                let total_beats = self.playhead_frame as f64 / frames_per_beat;
+                let mut desired_lead = [false; 128];
+                let mut desired_bass = [false; 128];
+                let mut raw_clip_l = 0.0f32;
+                let mut raw_clip_r = 0.0f32;
+                let mut has_arr_audio = false;
+                let mut has_arr_midi = false;
+
+                if self.arrangement_active {
+                    if let Some(arr) = &self.arrangement {
+                        for clip in &arr.clips {
+                            if total_beats >= clip.start_beat && total_beats < clip.end_beat() {
+                                let beat_in_clip = total_beats - clip.start_beat;
+                                match clip.kind {
+                                    ArrangementClipKind::Audio => {
+                                        if clip.track_idx == 0 && play_clip {
+                                            if let Some(audio) = &clip.audio_clip {
+                                                if audio.frames > 0 {
+                                                    has_arr_audio = true;
+                                                    let sample_offset = ((beat_in_clip * frames_per_beat) as usize) % audio.frames;
+                                                    let idx = sample_offset * 2;
+                                                    if idx + 1 < audio.samples.len() {
+                                                        raw_clip_l += audio.samples[idx];
+                                                        raw_clip_r += audio.samples[idx + 1];
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ArrangementClipKind::Midi => {
+                                        if play_synth {
+                                            if let Some(midi) = &clip.midi_clip {
+                                                has_arr_midi = true;
+                                                let clip_len = midi.length_beats.max(1.0);
+                                                let beat_in_midi = beat_in_clip % clip_len;
+                                                for note in &midi.notes {
+                                                    if beat_in_midi >= note.start_beat && beat_in_midi < note.end_beat() {
+                                                        if clip.track_idx == 2 || (clip.track_idx == 1 && note.pitch < 48) {
+                                                            desired_bass[note.pitch as usize] = true;
+                                                            if !self.sounding_notes_bass[note.pitch as usize] {
+                                                                self.bass_synth.note_on(note.pitch, note.velocity);
+                                                                self.sounding_notes_bass[note.pitch as usize] = true;
+                                                            }
+                                                        } else if clip.track_idx == 1 {
+                                                            desired_lead[note.pitch as usize] = true;
+                                                            if !self.sounding_notes[note.pitch as usize] {
+                                                                self.synth.note_on(note.pitch, note.velocity);
+                                                                self.sounding_notes[note.pitch as usize] = true;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Standalone Track 0 Audio Clip Fallback
+                if !has_arr_audio && play_clip {
+                    if let Some(clip) = &self.current_clip {
+                        if self.playhead_frame < self.clip_frames {
+                            let idx = self.playhead_frame * 2;
+                            if idx + 1 < clip.len() {
+                                raw_clip_l = clip[idx];
+                                raw_clip_r = clip[idx + 1];
+                            }
+                        }
+                    }
+                }
+
+                // Standalone MIDI Sequence Playback Fallback
+                if !has_arr_midi && play_synth {
                     if let Some(midi) = &self.midi_clip {
-                        let total_beats = self.playhead_frame as f64 / frames_per_beat;
                         let clip_length = midi.length_beats.max(1.0);
                         let beat_in_clip = total_beats % clip_length;
-
-                        // Check which notes should be playing at this beat
-                        let mut desired_lead = [false; 128];
-                        let mut desired_bass = [false; 128];
 
                         for note in &midi.notes {
                             if beat_in_clip >= note.start_beat && beat_in_clip < note.end_beat() {
@@ -399,33 +489,18 @@ impl AudioProcessor {
                                 }
                             }
                         }
-
-                        // Stop lead notes that finished
-                        for pitch in 0..128 {
-                            if self.sounding_notes[pitch] && !desired_lead[pitch] {
-                                self.synth.note_off(pitch as u8);
-                                self.sounding_notes[pitch] = false;
-                            }
-                            if self.sounding_notes_bass[pitch] && !desired_bass[pitch] {
-                                self.bass_synth.note_off(pitch as u8);
-                                self.sounding_notes_bass[pitch] = false;
-                            }
-                        }
                     }
                 }
 
-                // Track 0: Audio Clip Playback
-                let mut raw_clip_l = 0.0f32;
-                let mut raw_clip_r = 0.0f32;
-                if play_clip {
-                    if let Some(clip) = &self.current_clip {
-                        if self.playhead_frame < self.clip_frames {
-                            let idx = self.playhead_frame * 2;
-                            if idx + 1 < clip.len() {
-                                raw_clip_l = clip[idx];
-                                raw_clip_r = clip[idx + 1];
-                            }
-                        }
+                // Stop lead & bass notes that finished
+                for pitch in 0..128 {
+                    if self.sounding_notes[pitch] && !desired_lead[pitch] {
+                        self.synth.note_off(pitch as u8);
+                        self.sounding_notes[pitch] = false;
+                    }
+                    if self.sounding_notes_bass[pitch] && !desired_bass[pitch] {
+                        self.bass_synth.note_off(pitch as u8);
+                        self.sounding_notes_bass[pitch] = false;
                     }
                 }
                 let (t0_l, t0_r) = self.track_strips[0].process_sample(raw_clip_l, raw_clip_r, SMOOTHING);
@@ -502,21 +577,36 @@ impl AudioProcessor {
                     master_r += click_val;
                 }
 
-                // Advance playhead
+                // Advance playhead & check looping (Phase 8 arrangement support)
                 self.playhead_frame += 1;
-                let max_frames = if self.clip_frames > 0 {
-                    self.clip_frames
+
+                let (loop_start_frame, loop_end_frame) = if self.arrangement_active && self.arrangement.is_some() {
+                    let arr = self.arrangement.as_ref().unwrap();
+                    if arr.loop_enabled {
+                        let start_f = ((arr.loop_start_bar.saturating_sub(1)) as f64 * frames_per_bar).round() as usize;
+                        let end_f = (arr.loop_end_bar as f64 * frames_per_bar).round() as usize;
+                        (start_f, end_f.max(start_f + 100))
+                    } else {
+                        let total_f = (arr.total_bars as f64 * frames_per_bar).round() as usize;
+                        (0, total_f.max(100))
+                    }
+                } else if self.clip_frames > 0 {
+                    (0, self.clip_frames)
                 } else if let Some(m) = &self.midi_clip {
-                    (m.length_beats * frames_per_beat).round() as usize
+                    (0, (m.length_beats * frames_per_beat).round() as usize)
                 } else {
-                    usize::MAX
+                    (0, usize::MAX)
                 };
 
-                if self.playhead_frame >= max_frames {
+                if self.playhead_frame >= loop_end_frame {
                     if self.is_looping {
-                        self.playhead_frame = 0;
+                        self.playhead_frame = loop_start_frame;
                         self.prev_beat_index = usize::MAX;
                         self.prev_bar_index = usize::MAX;
+                        self.synth.all_notes_off();
+                        self.bass_synth.all_notes_off();
+                        self.sounding_notes.fill(false);
+                        self.sounding_notes_bass.fill(false);
                     } else {
                         self.is_playing = false;
                         self.playhead_frame = 0;
