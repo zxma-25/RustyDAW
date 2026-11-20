@@ -40,10 +40,16 @@
   - Dedicated **Mixer Console view** (`[🎛 Mixer Console]`) and **Split View** (`[◫ Split View]`).
   - Persistent track volumes and pan settings in `settings.toml`.
 
+- **Per-Track Effects Inserts (Phase 9)**:
+  - Independent parametric EQ, stereo delay, reverb, and compressor on each track.
+  - Per-effect enable switches and live controls in the mixer's **Track Insert Effects** panel.
+  - Effect parameters are bounded and applied on the audio thread through the existing lock-free command queue.
+  - DSP buffers are allocated before audio processing begins; the callback performs no effect-related allocations or locking.
+
 - **Piano-Roll & MIDI Clip Editor (Phase 6)**:
   - 88-key interactive vertical keyboard (A0 to C8) with pitch auditioning on click.
   - Interactive grid editing:
-    - Click and drag on empty grid to create notes with configurable snap grid (`1/32`, `1/16`, `1/8`, `1/4`, `1 Bar`).
+    - Click and drag on empty grid to create notes with configurable snap grid (`1/32`, `1/16`, `1/8`, `1/4`,Thinking `1 Bar`).
     - Drag note body to move in time and pitch with live pitch auditioning.
     - Drag note right-edge handle to resize duration.
     - Right-click note to delete.
@@ -91,6 +97,7 @@ src/
 │   ├── clip.rs               # AudioClip, WAV decoding, peak generation
 │   ├── clock.rs              # TransportClock, MusicalTime & PPQ conversion
 │   ├── engine.rs             # CPAL audio stream lifecycle & ringbuffer setup
+│   ├── effects.rs            # Real-time per-track EQ, delay, reverb, and compressor
 │   ├── messages.rs           # AudioCommand & AudioTelemetry lock-free messages
 │   ├── midi.rs               # MidiNote, MidiClip, quantize, transpose
 │   ├── settings.rs           # DawSettings persistence (settings.toml)
@@ -119,9 +126,8 @@ cargo run --release
 cargo test
 ```
 
-## What's Next (Phase 9+)
+## What's Next (Phase 10+)
 
-- Track DSP effects insert chain (Parametric EQ, Stereo Delay, Reverb, Compressor).
 - Standard MIDI file (.mid) import and export.
 - Offline WAV bouncing/exporting.
 - Project file serialization (.efame).

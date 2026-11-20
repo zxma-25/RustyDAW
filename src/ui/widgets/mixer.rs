@@ -1,4 +1,4 @@
-use crate::audio::{TrackChannelStrip, TrackMetadata, MAX_TRACKS};
+use crate::audio::{TrackChannelStrip, TrackEffectsConfig, TrackMetadata, MAX_TRACKS};
 use crate::ui::widgets::PeakMeter;
 use egui::{vec2, Color32, Rect, Stroke, Ui};
 
@@ -9,11 +9,13 @@ pub struct MixerAction {
     pub solo_toggled: Option<(usize, bool)>,
     pub master_volume_changed: Option<f32>,
     pub master_mute_toggled: Option<bool>,
+    pub effects_changed: [Option<TrackEffectsConfig>; MAX_TRACKS],
 }
 
 pub struct MixerConsole<'a> {
     tracks: &'a [TrackMetadata; MAX_TRACKS],
     strips: &'a mut [TrackChannelStrip; MAX_TRACKS],
+    effects: &'a mut [TrackEffectsConfig; MAX_TRACKS],
     master_volume: &'a mut f32,
     master_meter_l: f32,
     master_meter_r: f32,
@@ -24,6 +26,7 @@ impl<'a> MixerConsole<'a> {
     pub fn new(
         tracks: &'a [TrackMetadata; MAX_TRACKS],
         strips: &'a mut [TrackChannelStrip; MAX_TRACKS],
+        effects: &'a mut [TrackEffectsConfig; MAX_TRACKS],
         master_volume: &'a mut f32,
         master_meter_l: f32,
         master_meter_r: f32,
@@ -32,6 +35,7 @@ impl<'a> MixerConsole<'a> {
         Self {
             tracks,
             strips,
+            effects,
             master_volume,
             master_meter_l,
             master_meter_r,
@@ -47,6 +51,7 @@ impl<'a> MixerConsole<'a> {
             solo_toggled: None,
             master_volume_changed: None,
             master_mute_toggled: None,
+            effects_changed: [None; MAX_TRACKS],
         };
 
         let any_soloed = self.strips.iter().any(|s| s.soloed);
@@ -348,6 +353,119 @@ impl<'a> MixerConsole<'a> {
                     action.master_volume_changed = Some(0.5);
                 }
             });
+        });
+
+        ui.collapsing("Track Insert Effects", |ui| {
+            for i in 0..MAX_TRACKS {
+                let meta = &self.tracks[i];
+                ui.collapsing(format!("#{} {}", meta.id + 1, meta.name), |ui| {
+                    let config = &mut self.effects[i];
+                    let changed = ui.columns(4, |columns| {
+                        let mut changed = false;
+
+                        columns[0].strong("Parametric EQ");
+                        changed |= columns[0]
+                            .checkbox(&mut config.eq.enabled, "Enabled")
+                            .changed();
+                        changed |= columns[0]
+                            .add(
+                                egui::Slider::new(&mut config.eq.frequency_hz, 20.0..=20_000.0)
+                                    .logarithmic(true)
+                                    .text("Frequency")
+                                    .suffix(" Hz"),
+                            )
+                            .changed();
+                        changed |= columns[0]
+                            .add(
+                                egui::Slider::new(&mut config.eq.gain_db, -18.0..=18.0)
+                                    .text("Gain")
+                                    .suffix(" dB"),
+                            )
+                            .changed();
+                        changed |= columns[0]
+                            .add(egui::Slider::new(&mut config.eq.q, 0.1..=10.0).text("Q"))
+                            .changed();
+
+                        columns[1].strong("Stereo Delay");
+                        changed |= columns[1]
+                            .checkbox(&mut config.delay.enabled, "Enabled")
+                            .changed();
+                        changed |= columns[1]
+                            .add(
+                                egui::Slider::new(&mut config.delay.time_ms, 1.0..=2000.0)
+                                    .text("Time")
+                                    .suffix(" ms"),
+                            )
+                            .changed();
+                        changed |= columns[1]
+                            .add(
+                                egui::Slider::new(&mut config.delay.feedback, 0.0..=0.92)
+                                    .text("Feedback"),
+                            )
+                            .changed();
+                        changed |= columns[1]
+                            .add(egui::Slider::new(&mut config.delay.mix, 0.0..=1.0).text("Mix"))
+                            .changed();
+
+                        columns[2].strong("Reverb");
+                        changed |= columns[2]
+                            .checkbox(&mut config.reverb.enabled, "Enabled")
+                            .changed();
+                        changed |= columns[2]
+                            .add(
+                                egui::Slider::new(&mut config.reverb.room_size, 0.1..=0.95)
+                                    .text("Room"),
+                            )
+                            .changed();
+                        changed |= columns[2]
+                            .add(egui::Slider::new(&mut config.reverb.mix, 0.0..=1.0).text("Mix"))
+                            .changed();
+
+                        columns[3].strong("Compressor");
+                        changed |= columns[3]
+                            .checkbox(&mut config.compressor.enabled, "Enabled")
+                            .changed();
+                        changed |= columns[3]
+                            .add(
+                                egui::Slider::new(&mut config.compressor.threshold_db, -60.0..=0.0)
+                                    .text("Threshold")
+                                    .suffix(" dB"),
+                            )
+                            .changed();
+                        changed |= columns[3]
+                            .add(
+                                egui::Slider::new(&mut config.compressor.ratio, 1.0..=20.0)
+                                    .text("Ratio"),
+                            )
+                            .changed();
+                        changed |= columns[3]
+                            .add(
+                                egui::Slider::new(&mut config.compressor.attack_ms, 0.1..=200.0)
+                                    .text("Attack")
+                                    .suffix(" ms"),
+                            )
+                            .changed();
+                        changed |= columns[3]
+                            .add(
+                                egui::Slider::new(&mut config.compressor.release_ms, 5.0..=2000.0)
+                                    .text("Release")
+                                    .suffix(" ms"),
+                            )
+                            .changed();
+                        changed |= columns[3]
+                            .add(
+                                egui::Slider::new(&mut config.compressor.makeup_db, 0.0..=24.0)
+                                    .text("Makeup")
+                                    .suffix(" dB"),
+                            )
+                            .changed();
+                        changed
+                    });
+                    if changed {
+                        action.effects_changed[i] = Some(*config);
+                    }
+                });
+            }
         });
 
         action

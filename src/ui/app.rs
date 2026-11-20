@@ -1,7 +1,7 @@
 use crate::audio::{
     Arrangement, ArrangementClip, ArrangementClipKind, AudioClip, AudioCommand, AudioEngine,
     AudioEngineHandle, AudioTelemetry, DawSettings, MidiClip, PlaybackSource, SnapGrid,
-    TrackChannelStrip, TrackMetadata, TransportClock, Waveform, MAX_TRACKS,
+    TrackChannelStrip, TrackEffectsConfig, TrackMetadata, TransportClock, Waveform, MAX_TRACKS,
 };
 use crate::ui::widgets::{
     ArrangementState, ArrangementWidget, MixerConsole, PeakMeter, PianoRollState, PianoRollWidget,
@@ -49,6 +49,7 @@ pub struct DawApp {
     // Multi-Track Architecture & Mixer (Phase 7)
     tracks: [TrackMetadata; MAX_TRACKS],
     track_strips: [TrackChannelStrip; MAX_TRACKS],
+    track_effects: [TrackEffectsConfig; MAX_TRACKS],
 
     // Polyphonic Synthesizer Parameters & Persistence
     synth_waveform: Waveform,
@@ -131,6 +132,7 @@ impl DawApp {
             active_view: ActiveView::Arrangement,
             tracks,
             track_strips,
+            track_effects: [TrackEffectsConfig::default(); MAX_TRACKS],
             synth_waveform: settings.waveform,
             synth_attack: settings.attack,
             synth_decay: settings.decay,
@@ -1109,6 +1111,7 @@ impl eframe::App for DawApp {
                     let action = MixerConsole::new(
                         &self.tracks,
                         &mut self.track_strips,
+                        &mut self.track_effects,
                         &mut self.volume,
                         self.meter_l,
                         self.meter_r,
@@ -1142,6 +1145,14 @@ impl eframe::App for DawApp {
                             track_idx: idx,
                             soloed,
                         });
+                    }
+                    for (track_idx, config) in action.effects_changed.into_iter().enumerate() {
+                        if let Some(config) = config {
+                            self.send_command(AudioCommand::SetTrackEffects {
+                                track_idx,
+                                config,
+                            });
+                        }
                     }
                     if let Some(m_vol) = action.master_volume_changed {
                         self.send_command(AudioCommand::SetVolume(m_vol));

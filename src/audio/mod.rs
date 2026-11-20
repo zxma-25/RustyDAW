@@ -2,6 +2,7 @@ pub mod arrangement;
 pub mod callback;
 pub mod clip;
 pub mod clock;
+pub mod effects;
 pub mod engine;
 pub mod messages;
 pub mod midi;
@@ -14,6 +15,7 @@ pub use arrangement::{Arrangement, ArrangementClip, ArrangementClipKind, SnapGri
 pub use clip::AudioClip;
 #[allow(unused_imports)]
 pub use clock::{MusicalTime, TransportClock};
+pub use effects::TrackEffectsConfig;
 pub use engine::{AudioEngine, AudioEngineHandle};
 pub use messages::{AudioCommand, AudioTelemetry, PlaybackSource, Waveform};
 pub use midi::{MidiClip, MidiNote};

@@ -1,4 +1,5 @@
 use super::arrangement::Arrangement;
+use super::effects::TrackEffectsConfig;
 use super::midi::MidiClip;
 use std::sync::Arc;
 
@@ -95,6 +96,10 @@ pub enum AudioCommand {
     SetTrackSolo {
         track_idx: usize,
         soloed: bool,
+    },
+    SetTrackEffects {
+        track_idx: usize,
+        config: TrackEffectsConfig,
     },
 
     // Multi-Lane Arrangement (Phase 8)

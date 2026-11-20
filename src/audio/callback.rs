@@ -1,5 +1,6 @@
 use super::arrangement::{Arrangement, ArrangementClipKind};
 use super::clock::TransportClock;
+use super::effects::TrackEffects;
 use super::messages::{AudioCommand, AudioTelemetry, PlaybackSource, Waveform};
 use super::midi::MidiClip;
 use super::synth::PolySynth;
@@ -46,6 +47,7 @@ pub struct AudioProcessor {
 
     // Multi-Track Mixer Channel Strips
     pub track_strips: [TrackChannelStrip; MAX_TRACKS],
+    track_effects: [TrackEffects; MAX_TRACKS],
 
     // Polyphonic Synthesizers (Track 1: Lead, Track 2: Bass)
     pub synth: PolySynth,
@@ -116,6 +118,7 @@ impl AudioProcessor {
                 TrackChannelStrip::new(0.85, 0.15),  // Track 2: Synth Bass (slightly right)
                 TrackChannelStrip::new(0.50, 0.0),  // Track 3: Tone Generator
             ],
+            track_effects: std::array::from_fn(|_| TrackEffects::new(sample_rate)),
 
             synth: PolySynth::new(),
             bass_synth,
@@ -290,6 +293,11 @@ impl AudioProcessor {
                         self.track_strips[track_idx].soloed = soloed;
                     }
                 }
+                AudioCommand::SetTrackEffects { track_idx, config } => {
+                    if track_idx < MAX_TRACKS {
+                        self.track_effects[track_idx].set_config(config, self.sample_rate);
+                    }
+                }
 
                 // Arrangement Commands (Phase 8)
                 AudioCommand::UpdateArrangement(arr) => {
@@ -326,12 +334,22 @@ impl AudioProcessor {
             for frame in output.chunks_exact_mut(self.channels) {
                 let (sl, sr) = self.synth.process_sample(self.sample_rate);
                 let (bl, br) = self.bass_synth.process_sample(self.sample_rate);
+                let (sl, sr) = self.track_effects[1].process_sample(sl, sr);
+                let (bl, br) = self.track_effects[2].process_sample(bl, br);
 
                 let (t1_l, t1_r) = self.track_strips[1].process_sample(sl, sr, SMOOTHING);
                 let (t2_l, t2_r) = self.track_strips[2].process_sample(bl, br, SMOOTHING);
+                let (t0_l, t0_r) = self.track_effects[0].process_sample(0.0, 0.0);
+                let (t0_l, t0_r) = self.track_strips[0].process_sample(t0_l, t0_r, SMOOTHING);
+                let (t3_l, t3_r) = self.track_effects[3].process_sample(0.0, 0.0);
+                let (t3_l, t3_r) = self.track_strips[3].process_sample(t3_l, t3_r, SMOOTHING);
 
                 let mut master_l = 0.0f32;
                 let mut master_r = 0.0f32;
+                if active_0 {
+                    master_l += t0_l;
+                    master_r += t0_r;
+                }
                 if active_1 {
                     master_l += t1_l;
                     master_r += t1_r;
@@ -339,6 +357,10 @@ impl AudioProcessor {
                 if active_2 {
                     master_l += t2_l;
                     master_r += t2_r;
+                }
+                if active_3 {
+                    master_l += t3_l;
+                    master_r += t3_r;
                 }
 
                 let out_l = if self.muted { 0.0 } else { master_l * self.volume };
@@ -503,14 +525,20 @@ impl AudioProcessor {
                         self.sounding_notes_bass[pitch] = false;
                     }
                 }
+                let (raw_clip_l, raw_clip_r) =
+                    self.track_effects[0].process_sample(raw_clip_l, raw_clip_r);
                 let (t0_l, t0_r) = self.track_strips[0].process_sample(raw_clip_l, raw_clip_r, SMOOTHING);
 
                 // Track 1: Synth Lead
                 let (raw_synth_l, raw_synth_r) = self.synth.process_sample(self.sample_rate);
+                let (raw_synth_l, raw_synth_r) =
+                    self.track_effects[1].process_sample(raw_synth_l, raw_synth_r);
                 let (t1_l, t1_r) = self.track_strips[1].process_sample(raw_synth_l, raw_synth_r, SMOOTHING);
 
                 // Track 2: Synth Bass
                 let (raw_bass_l, raw_bass_r) = self.bass_synth.process_sample(self.sample_rate);
+                let (raw_bass_l, raw_bass_r) =
+                    self.track_effects[2].process_sample(raw_bass_l, raw_bass_r);
                 let (t2_l, t2_r) = self.track_strips[2].process_sample(raw_bass_l, raw_bass_r, SMOOTHING);
 
                 // Track 3: Tone Generator
@@ -536,6 +564,8 @@ impl AudioProcessor {
                     raw_gen_l = raw_sample * 0.4;
                     raw_gen_r = raw_sample * 0.4;
                 }
+                let (raw_gen_l, raw_gen_r) =
+                    self.track_effects[3].process_sample(raw_gen_l, raw_gen_r);
                 let (t3_l, t3_r) = self.track_strips[3].process_sample(raw_gen_l, raw_gen_r, SMOOTHING);
 
                 // Sum active tracks onto Master Bus
