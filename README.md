@@ -1,6 +1,6 @@
-# efame – A Rust Audio DAW Prototype
+# Oxide – A Rust Audio DAW Prototype
 
-**efame** (short for *E*frame **F**rame Audio **M**usic **E**ngine) is a learning‑oriented digital audio workstation built from scratch in Rust. It uses the **eframe/egui** immediate‑mode GUI library for the front‑end and **cpal** for lock‑free, real‑time audio output.
+**Oxide** is a learning‑oriented digital audio workstation built from scratch in Rust. It uses the **eframe/egui** immediate‑mode GUI library for the front-end and **cpal** for lock-free, real-time audio output.
 
 ## Features & Implementation
 
@@ -99,6 +99,7 @@ src/
 └── ui/
     ├── mod.rs                # UI module exports
     ├── app.rs                # DawApp main layout, transport, view routing
+    ├── logo.rs               # Oxide logo rendering, lockup, and native window icon
     └── widgets/
         ├── mod.rs            # Widget exports
         ├── arrangement.rs    # Multi-Lane ArrangementWidget & timeline lanes (Phase 8)

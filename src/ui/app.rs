@@ -23,6 +23,7 @@ pub enum ActiveView {
 }
 
 pub struct DawApp {
+    oxide_lockup: egui::TextureHandle,
     engine: Option<AudioEngineHandle>,
     engine_error: Option<String>,
 
@@ -89,7 +90,8 @@ pub struct DawApp {
 }
 
 impl DawApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let oxide_lockup = crate::ui::logo::load_oxide_lockup(&cc.egui_ctx);
         let (engine, engine_error) = match AudioEngine::init() {
             Ok(handle) => (Some(handle), None),
             Err(e) => (None, Some(e.to_string())),
@@ -111,6 +113,7 @@ impl DawApp {
         ];
 
         let mut app = Self {
+            oxide_lockup,
             engine,
             engine_error,
             playing: false,
@@ -473,8 +476,10 @@ impl eframe::App for DawApp {
         // --- TOP PANEL: Audio Device Status & Master Summary ---
         egui::Panel::top("top_bar").show(ui, |ui| {
             ui.add_space(3.0);
-            ui.horizontal(|ui| {
-                ui.heading("⚡ Rust DAW Engine");
+            ui.horizontal_centered(|ui| {
+                ui.add(
+                    egui::Image::new(&self.oxide_lockup).fit_to_exact_size(egui::vec2(128.0, 64.0)),
+                );
                 ui.separator();
 
                 if let Some(engine) = &self.engine {

@@ -14,4 +14,4 @@ cpal = "0.15"
 rtrb = "0.3"
 hound = "3.5"
 rfd = "0.15"
-
+image = { version = "0.25", default-features = false, features = ["png"] }
