@@ -2,7 +2,7 @@ use super::arrangement::{Arrangement, ArrangementClipKind};
 use super::clock::TransportClock;
 use super::effects::TrackEffects;
 use super::messages::{AudioCommand, AudioTelemetry, PlaybackSource};
-use super::track::{MAX_TRACKS, TrackChannelStrip, is_track_active};
+use super::track::{is_track_active, TrackChannelStrip, MAX_TRACKS};
 use rtrb::{Consumer, Producer};
 use std::f32::consts::PI;
 use std::sync::Arc;
@@ -88,12 +88,13 @@ impl AudioProcessor {
             click_freq: 1200.0,
             click_amp: 0.7,
 
-            track_strips: [
-                TrackChannelStrip::new(0.85, 0.0), // Track 0: Drums & Audio
-                TrackChannelStrip::new(0.80, -0.15),
-                TrackChannelStrip::new(0.85, 0.15),
-                TrackChannelStrip::new(0.50, 0.0),
-            ],
+            track_strips: std::array::from_fn(|index| match index {
+                0 => TrackChannelStrip::new(0.85, 0.0),
+                1 => TrackChannelStrip::new(0.80, -0.15),
+                2 => TrackChannelStrip::new(0.85, 0.15),
+                3 => TrackChannelStrip::new(0.50, 0.0),
+                _ => TrackChannelStrip::default(),
+            }),
             track_effects: std::array::from_fn(|_| TrackEffects::new(sample_rate)),
 
             playlist_arrangement: None,
@@ -271,7 +272,7 @@ impl AudioProcessor {
                             let beat_in_clip = total_beats - clip.start_beat;
                             if clip.kind == ArrangementClipKind::Audio
                                 && play_clip
-                                && clip.track_idx < MAX_TRACKS
+                                && clip.mixer_track_idx < MAX_TRACKS
                             {
                                 if let Some(audio) = &clip.audio_clip {
                                     if audio.frames > 0 {
@@ -282,8 +283,9 @@ impl AudioProcessor {
                                                 % audio.frames;
                                         let idx = sample_offset * 2;
                                         if idx + 1 < audio.samples.len() {
-                                            raw_track_l[clip.track_idx] += audio.samples[idx];
-                                            raw_track_r[clip.track_idx] += audio.samples[idx + 1];
+                                            raw_track_l[clip.mixer_track_idx] += audio.samples[idx];
+                                            raw_track_r[clip.mixer_track_idx] +=
+                                                audio.samples[idx + 1];
                                         }
                                     }
                                 }
@@ -407,12 +409,12 @@ impl AudioProcessor {
             sixteenth: musical_time.sixteenth,
             total_beats: musical_time.total_beats,
             is_downbeat: musical_time.beat == 1 && musical_time.sixteenth == 1,
-            track_peaks: [
-                (self.track_strips[0].peak_l, self.track_strips[0].peak_r),
-                (self.track_strips[1].peak_l, self.track_strips[1].peak_r),
-                (self.track_strips[2].peak_l, self.track_strips[2].peak_r),
-                (self.track_strips[3].peak_l, self.track_strips[3].peak_r),
-            ],
+            track_peaks: std::array::from_fn(|index| {
+                (
+                    self.track_strips[index].peak_l,
+                    self.track_strips[index].peak_r,
+                )
+            }),
         };
 
         // Reset per-track peak accumulators for next buffer
@@ -431,8 +433,8 @@ mod tests {
     use rtrb::RingBuffer;
 
     #[test]
-    fn playback_source_switches_between_playlist_and_pattern() {
-        let (mut commands, command_consumer) = RingBuffer::<AudioCommand>::new(8);
+    fn playlist_audio_routes_to_mixer_independently_of_its_lane() {
+        let (mut commands, command_consumer) = RingBuffer::<AudioCommand>::new(64);
         let (telemetry_producer, _telemetry_consumer) = RingBuffer::<AudioTelemetry>::new(8);
         let (disposal_producer, _disposal_consumer) = RingBuffer::<Arc<[f32]>>::new(8);
         let mut processor = AudioProcessor::new(
@@ -446,36 +448,39 @@ mod tests {
             AudioClip::from_stereo_samples("Playlist audio", 44_100, vec![0.5, -0.5].repeat(4096))
                 .unwrap();
         let mut arrangement = Arrangement::new(4);
-        arrangement.add_clip(super::super::arrangement::ArrangementClip::new_audio(
+        let clip_id = arrangement.add_clip(super::super::arrangement::ArrangementClip::new_audio(
             0,
             "Audio",
-            0,
+            3,
             0.0,
             4.0,
             Arc::new(clip),
             (240, 140, 40),
         ));
-        assert!(
-            commands
-                .push(AudioCommand::UpdateArrangement(Arc::new(arrangement)))
-                .is_ok()
-        );
-        assert!(
-            commands
-                .push(AudioCommand::SetPlaybackSource(PlaybackSource::Pattern))
-                .is_ok()
-        );
+        arrangement.find_clip_mut(clip_id).unwrap().mixer_track_idx = 2;
+        for track_idx in 0..MAX_TRACKS {
+            assert!(commands
+                .push(AudioCommand::SetTrackMute {
+                    track_idx,
+                    muted: track_idx != 2,
+                })
+                .is_ok());
+        }
+        assert!(commands
+            .push(AudioCommand::UpdateArrangement(Arc::new(arrangement)))
+            .is_ok());
+        assert!(commands
+            .push(AudioCommand::SetPlaybackSource(PlaybackSource::Pattern))
+            .is_ok());
         assert!(commands.push(AudioCommand::Play).is_ok());
 
         let mut output = [0.0; 512];
         processor.process_buffer(&mut output);
         assert!(output.iter().all(|sample| *sample == 0.0));
 
-        assert!(
-            commands
-                .push(AudioCommand::SetPlaybackSource(PlaybackSource::Playlist))
-                .is_ok()
-        );
+        assert!(commands
+            .push(AudioCommand::SetPlaybackSource(PlaybackSource::Playlist))
+            .is_ok());
         processor.process_buffer(&mut output);
         assert!(output.iter().any(|sample| sample.abs() > 0.0));
     }

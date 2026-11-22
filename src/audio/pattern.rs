@@ -28,10 +28,9 @@ impl MidiPattern {
     }
 
     pub fn add_part(&mut self, track_idx: usize, midi_clip: MidiClip) -> Result<(), String> {
-        if track_idx == 0 || track_idx >= MAX_TRACKS {
+        if track_idx >= MAX_TRACKS {
             return Err(format!(
-                "MIDI patterns must use Playlist MIDI lanes 1 through {}.",
-                MAX_TRACKS - 1
+                "MIDI patterns must use a mixer track from 1 through {MAX_TRACKS}."
             ));
         }
         if !self.length_beats.is_finite()
@@ -56,11 +55,12 @@ impl MidiPattern {
         arrangement.total_bars = bars;
         arrangement.loop_enabled = false;
         arrangement.loop_end_bar = bars.saturating_add(1);
-        for part in &self.parts {
+        for (index, part) in self.parts.iter().enumerate() {
+            let lane_idx = (index + 1).min(arrangement.lane_count - 1);
             arrangement.add_clip(ArrangementClip::new_midi(
                 0,
                 format!("{} · {}", self.name, part.midi_clip.name),
-                part.track_idx,
+                lane_idx,
                 0.0,
                 part.midi_clip.clone(),
                 (35, 185, 210),
@@ -86,7 +86,7 @@ impl MidiPattern {
             0,
             self.id,
             self.name.clone(),
-            self.parts[0].track_idx,
+            if arrangement.lane_count > 1 { 1 } else { 0 },
             pattern_start,
             self.length_beats,
             (35, 185, 210),
@@ -134,7 +134,7 @@ mod tests {
         assert_eq!(clip_id, playlist.clips[0].id);
         assert_eq!(playlist.clips.len(), 1);
         assert_eq!(playlist.clips[0].start_beat, 8.0);
-        assert_eq!(playlist.clips[0].track_idx, 1);
+        assert_eq!(playlist.clips[0].lane_idx, 1);
         assert_eq!(
             playlist.clips[0].kind,
             super::super::arrangement::ArrangementClipKind::Pattern
@@ -155,8 +155,12 @@ mod tests {
     }
 
     #[test]
-    fn pattern_rejects_audio_playlist_lane() {
-        let mut pattern = MidiPattern::new(1, "Invalid lane");
-        assert!(pattern.add_part(0, MidiClip::new("MIDI", 4.0)).is_err());
+    fn pattern_parts_can_route_to_any_mixer_track() {
+        let mut pattern = MidiPattern::new(1, "Mixer routing");
+        pattern.add_part(0, MidiClip::new("MIDI", 4.0)).unwrap();
+        assert_eq!(pattern.parts[0].track_idx, 0);
+        assert!(pattern
+            .add_part(MAX_TRACKS, MidiClip::new("Out of range", 4.0))
+            .is_err());
     }
 }

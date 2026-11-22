@@ -1,5 +1,5 @@
 use crate::audio::{MidiClip, MidiNote};
-use egui::{Color32, CursorIcon, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{pos2, vec2, Color32, CursorIcon, Rect, Sense, Stroke, Ui};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DragMode {
@@ -60,6 +60,7 @@ impl<'a> PianoRollWidget<'a> {
     pub const KEYBOARD_WIDTH: f32 = 62.0;
     pub const RULER_HEIGHT: f32 = 24.0;
     pub const RESIZE_BORDER: f32 = 7.0;
+    const BEATS_PER_BAR: f64 = 4.0;
 
     pub fn new(
         clip: &'a mut MidiClip,
@@ -86,13 +87,20 @@ impl<'a> PianoRollWidget<'a> {
         let snap = self.state.snap_grid;
 
         let total_grid_height = num_keys as f32 * key_height;
-        let total_grid_width = (self.clip.length_beats as f32 * beat_width).max(400.0);
+        let clip_end_bar =
+            (self.clip.length_beats / Self::BEATS_PER_BAR).ceil() * Self::BEATS_PER_BAR;
+        let extension_end = clip_end_bar + Self::BEATS_PER_BAR;
+        let viewport_width = ui.available_width().max(Self::KEYBOARD_WIDTH + 1.0);
+        let visible_beats = ((viewport_width - Self::KEYBOARD_WIDTH) / beat_width).max(0.0) as f64;
+        let display_beats = extension_end.max(visible_beats);
+        let total_grid_width = (display_beats as f32 * beat_width).max(1.0);
         let canvas_width = Self::KEYBOARD_WIDTH + total_grid_width;
         let canvas_height = Self::RULER_HEIGHT + total_grid_height;
 
         // Scrollable container for the piano roll
         let scroll_area = egui::ScrollArea::both()
             .auto_shrink([false, false])
+            .max_width(viewport_width)
             .max_height(ui.available_height().max(200.0));
 
         scroll_area.show(ui, |ui| {
@@ -223,7 +231,7 @@ impl<'a> PianoRollWidget<'a> {
             }
 
             // 2. Timeline Grid: Vertical Bar & Beat Lines
-            let total_beats = self.clip.length_beats;
+            let total_beats = display_beats;
             let mut beat = 0.0;
             while beat <= total_beats {
                 let x = beat_to_x(beat);
@@ -258,6 +266,32 @@ impl<'a> PianoRollWidget<'a> {
                 }
 
                 beat += 1.0;
+            }
+
+            let extension_rect = Rect::from_min_max(
+                pos2(beat_to_x(clip_end_bar), rect.min.y + Self::RULER_HEIGHT),
+                pos2(beat_to_x(extension_end.min(display_beats)), rect.max.y),
+            );
+            painter.rect_filled(
+                extension_rect,
+                0.0,
+                Color32::from_rgba_unmultiplied(35, 115, 135, 32),
+            );
+            painter.line_segment(
+                [
+                    pos2(beat_to_x(clip_end_bar), rect.min.y + Self::RULER_HEIGHT),
+                    pos2(beat_to_x(clip_end_bar), rect.max.y),
+                ],
+                Stroke::new(1.5, Color32::from_rgb(50, 180, 195)),
+            );
+            if extension_rect.width() > 90.0 {
+                painter.text(
+                    pos2(extension_rect.center().x, extension_rect.min.y + 8.0),
+                    egui::Align2::CENTER_TOP,
+                    "Drag or add notes to extend",
+                    egui::FontId::proportional(10.0),
+                    Color32::from_rgb(115, 195, 205),
+                );
             }
 
             // 3. Top Musical Timeline Ruler
@@ -483,6 +517,10 @@ impl<'a> PianoRollWidget<'a> {
                 }
             }
 
+            if extend_clip_to_fit_notes(self.clip) {
+                output.clip_modified = true;
+            }
+
             // 6. Visual Playhead Tracking Line
             if let Some(p_beat) = self.playhead_beat {
                 let bounded_beat = p_beat % self.clip.length_beats;
@@ -511,5 +549,36 @@ impl<'a> PianoRollWidget<'a> {
         });
 
         output
+    }
+}
+
+fn extend_clip_to_fit_notes(clip: &mut MidiClip) -> bool {
+    let latest_note_end = clip
+        .notes
+        .iter()
+        .map(MidiNote::end_beat)
+        .fold(0.0_f64, f64::max);
+    if latest_note_end <= clip.length_beats + 1e-4 {
+        return false;
+    }
+
+    let expanded_length =
+        (latest_note_end / PianoRollWidget::BEATS_PER_BAR).ceil() * PianoRollWidget::BEATS_PER_BAR;
+    clip.set_length_beats(expanded_length);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notes_past_clip_end_extend_the_clip_to_a_full_bar() {
+        let mut clip = MidiClip::new("Growing", 4.0);
+        clip.add_note(60, 4.5, 0.5, 100);
+
+        assert!(extend_clip_to_fit_notes(&mut clip));
+        assert_eq!(clip.length_beats, 8.0);
+        assert!(!extend_clip_to_fit_notes(&mut clip));
     }
 }

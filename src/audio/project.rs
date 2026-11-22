@@ -1,10 +1,13 @@
-use super::arrangement::{Arrangement, ArrangementClip, ArrangementClipKind};
+use super::arrangement::{
+    Arrangement, ArrangementClip, ArrangementClipKind, DEFAULT_ARRANGEMENT_LANES,
+    MAX_ARRANGEMENT_LANES,
+};
 use super::clip::AudioClip;
 use super::effects::TrackEffectsConfig;
 use super::messages::PlaybackSource;
 use super::midi::MidiClip;
 use super::pattern::MidiPattern;
-use super::track::{MAX_TRACKS, TrackChannelStrip};
+use super::track::{TrackChannelStrip, MAX_TRACKS};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -13,7 +16,7 @@ use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"OXIDEPRJ";
 const FORMAT_IDENTIFIER: &str = "com.oxide.daw.project";
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 3;
 const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 const SAMPLE_BUFFER_SIZE: usize = 4096;
 
@@ -24,6 +27,22 @@ pub struct TrackProject {
     pub muted: bool,
     pub soloed: bool,
     pub effects: TrackEffectsConfig,
+}
+
+impl Default for TrackProject {
+    fn default() -> Self {
+        Self {
+            volume: 0.8,
+            pan: 0.0,
+            muted: false,
+            soloed: false,
+            effects: TrackEffectsConfig::default(),
+        }
+    }
+}
+
+fn default_track_count() -> usize {
+    4
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,7 +136,10 @@ pub enum ClipContentProject {
 pub struct ArrangementClipProject {
     pub id: u64,
     pub name: String,
-    pub track_idx: usize,
+    #[serde(alias = "track_idx")]
+    pub lane_idx: usize,
+    #[serde(default)]
+    pub mixer_track_idx: Option<usize>,
     pub start_beat: f64,
     pub length_beats: f64,
     pub color_rgb: (u8, u8, u8),
@@ -126,11 +148,30 @@ pub struct ArrangementClipProject {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArrangementProject {
+    #[serde(default = "default_arrangement_lane_count")]
+    pub lane_count: usize,
     pub total_bars: usize,
     pub loop_enabled: bool,
     pub loop_start_bar: usize,
     pub loop_end_bar: usize,
     pub clips: Vec<ArrangementClipProject>,
+}
+
+fn default_arrangement_lane_count() -> usize {
+    DEFAULT_ARRANGEMENT_LANES
+}
+
+impl ArrangementProject {
+    fn resolved_lane_count(&self, minimum: usize) -> usize {
+        self.clips
+            .iter()
+            .map(|clip| clip.lane_idx.saturating_add(1))
+            .max()
+            .unwrap_or(0)
+            .max(self.lane_count)
+            .max(minimum)
+            .max(DEFAULT_ARRANGEMENT_LANES)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,8 +220,7 @@ impl MidiPatternProject {
         }
         let mut pattern = MidiPattern::new(self.id, &self.name);
         for part in &self.parts {
-            if part.track_idx == 0
-                || part.track_idx >= MAX_TRACKS
+            if part.track_idx >= MAX_TRACKS
                 || !part.volume.is_finite()
                 || !(0.0..=2.0).contains(&part.volume)
             {
@@ -212,7 +252,9 @@ pub struct ProjectDocument {
     pub active_midi_clip: MidiClipProject,
     pub active_audio_asset: Option<usize>,
     pub audio_assets: Vec<AudioAssetProject>,
-    pub tracks: [TrackProject; MAX_TRACKS],
+    pub tracks: Vec<TrackProject>,
+    #[serde(default = "default_track_count")]
+    pub track_count: usize,
     pub arrangement: ArrangementProject,
     #[serde(default)]
     pub patterns: Vec<MidiPatternProject>,
@@ -234,6 +276,7 @@ pub struct ProjectCapture<'a> {
     pub active_audio_clip: Option<&'a AudioClip>,
     pub tracks: &'a [TrackChannelStrip; MAX_TRACKS],
     pub effects: &'a [TrackEffectsConfig; MAX_TRACKS],
+    pub track_count: usize,
     pub arrangement: &'a Arrangement,
     pub patterns: &'a [MidiPattern],
     pub selected_pattern_id: Option<u64>,
@@ -257,6 +300,7 @@ pub struct LoadedProject {
     pub active_midi_clip: MidiClip,
     pub active_audio_clip: Option<AudioClip>,
     pub tracks: [TrackProject; MAX_TRACKS],
+    pub track_count: usize,
     pub arrangement: Arrangement,
     pub patterns: Vec<MidiPattern>,
     pub selected_pattern_id: Option<u64>,
@@ -297,7 +341,9 @@ impl ProjectSnapshot {
             clips.push(ArrangementClipProject {
                 id: clip.id,
                 name: clip.name.clone(),
-                track_idx: clip.track_idx,
+                lane_idx: clip.lane_idx,
+                mixer_track_idx: (clip.kind == ArrangementClipKind::Audio)
+                    .then_some(clip.mixer_track_idx),
                 start_beat: clip.start_beat,
                 length_beats: clip.length_beats,
                 color_rgb: clip.color_rgb,
@@ -305,13 +351,18 @@ impl ProjectSnapshot {
             });
         }
 
-        let tracks = std::array::from_fn(|index| TrackProject {
-            volume: capture.tracks[index].volume,
-            pan: capture.tracks[index].pan,
-            muted: capture.tracks[index].muted,
-            soloed: capture.tracks[index].soloed,
-            effects: capture.effects[index],
-        });
+        if !(4..=MAX_TRACKS).contains(&capture.track_count) {
+            return Err("Project mixer track count is invalid.".into());
+        }
+        let tracks = (0..capture.track_count)
+            .map(|index| TrackProject {
+                volume: capture.tracks[index].volume,
+                pan: capture.tracks[index].pan,
+                muted: capture.tracks[index].muted,
+                soloed: capture.tracks[index].soloed,
+                effects: capture.effects[index],
+            })
+            .collect();
 
         Ok(Self {
             document: ProjectDocument {
@@ -330,7 +381,9 @@ impl ProjectSnapshot {
                 active_audio_asset,
                 audio_assets: assets,
                 tracks,
+                track_count: capture.track_count,
                 arrangement: ArrangementProject {
+                    lane_count: capture.arrangement.lane_count,
                     total_bars: capture.arrangement.total_bars,
                     loop_enabled: capture.arrangement.loop_enabled,
                     loop_start_bar: capture.arrangement.loop_start_bar,
@@ -478,6 +531,12 @@ impl ProjectSnapshot {
             .active_audio_asset
             .map(|index| audio_assets[index].clone());
         let mut arrangement = Arrangement::new(document.arrangement.total_bars);
+        let legacy_lane_count = if document.schema_version < 3 {
+            document.track_count
+        } else {
+            DEFAULT_ARRANGEMENT_LANES
+        };
+        arrangement.lane_count = document.arrangement.resolved_lane_count(legacy_lane_count);
         arrangement.loop_enabled = document.arrangement.loop_enabled;
         arrangement.loop_start_bar = document.arrangement.loop_start_bar;
         arrangement.loop_end_bar = document.arrangement.loop_end_bar;
@@ -486,7 +545,7 @@ impl ProjectSnapshot {
                 ClipContentProject::Midi { clip: midi } => ArrangementClip::new_midi(
                     clip.id,
                     &clip.name,
-                    clip.track_idx,
+                    clip.lane_idx,
                     clip.start_beat,
                     midi.restore()?,
                     clip.color_rgb,
@@ -495,20 +554,27 @@ impl ProjectSnapshot {
                     clip.id,
                     *pattern_id,
                     &clip.name,
-                    clip.track_idx,
+                    clip.lane_idx,
                     clip.start_beat,
                     clip.length_beats,
                     clip.color_rgb,
                 ),
-                ClipContentProject::Audio { asset_index } => ArrangementClip::new_audio(
-                    clip.id,
-                    &clip.name,
-                    clip.track_idx,
-                    clip.start_beat,
-                    clip.length_beats,
-                    Arc::new(audio_assets[*asset_index].clone()),
-                    clip.color_rgb,
-                ),
+                ClipContentProject::Audio { asset_index } => {
+                    let mut restored = ArrangementClip::new_audio(
+                        clip.id,
+                        &clip.name,
+                        clip.lane_idx,
+                        clip.start_beat,
+                        clip.length_beats,
+                        Arc::new(audio_assets[*asset_index].clone()),
+                        clip.color_rgb,
+                    );
+                    restored.mixer_track_idx = clip
+                        .mixer_track_idx
+                        .unwrap_or(clip.lane_idx)
+                        .min(document.track_count - 1);
+                    restored
+                }
             };
             arrangement.add_clip(restored);
         }
@@ -530,7 +596,10 @@ impl ProjectSnapshot {
             metronome_volume: document.metronome_volume,
             active_midi_clip: document.active_midi_clip.restore()?,
             active_audio_clip,
-            tracks: document.tracks,
+            tracks: std::array::from_fn(|index| {
+                document.tracks.get(index).cloned().unwrap_or_default()
+            }),
+            track_count: document.track_count,
             arrangement,
             patterns,
             selected_pattern_id: document.selected_pattern_id,
@@ -565,7 +634,7 @@ fn validate_document(document: &ProjectDocument) -> Result<(), String> {
     if document.format_identifier != FORMAT_IDENTIFIER {
         return Err("This Oxide project uses an unknown format identifier.".into());
     }
-    if document.schema_version != SCHEMA_VERSION {
+    if !matches!(document.schema_version, 1 | 2 | SCHEMA_VERSION) {
         return Err(format!(
             "Unsupported Oxide project schema version {} (supported version: {}).",
             document.schema_version, SCHEMA_VERSION
@@ -580,6 +649,11 @@ fn validate_document(document: &ProjectDocument) -> Result<(), String> {
     }
     validate_unit_interval("master volume", document.master_volume)?;
     validate_unit_interval("metronome volume", document.metronome_volume)?;
+    if !(4..=MAX_TRACKS).contains(&document.track_count)
+        || document.tracks.len() != document.track_count
+    {
+        return Err("Project mixer track count is invalid.".into());
+    }
     let mut pattern_ids = std::collections::HashSet::with_capacity(document.patterns.len());
     for pattern in &document.patterns {
         if pattern.id == 0
@@ -588,6 +662,13 @@ fn validate_document(document: &ProjectDocument) -> Result<(), String> {
             || pattern.length_beats <= 0.0
         {
             return Err("Project contains invalid MIDI pattern data.".into());
+        }
+        if pattern
+            .parts
+            .iter()
+            .any(|part| part.track_idx >= document.track_count)
+        {
+            return Err("Project pattern references a mixer track that is not available.".into());
         }
         pattern.clone().restore()?;
     }
@@ -612,6 +693,15 @@ fn validate_document(document: &ProjectDocument) -> Result<(), String> {
         }
     }
     let arrangement = &document.arrangement;
+    if !(DEFAULT_ARRANGEMENT_LANES..=MAX_ARRANGEMENT_LANES).contains(&arrangement.lane_count)
+        || arrangement.resolved_lane_count(if document.schema_version < 3 {
+            document.track_count
+        } else {
+            DEFAULT_ARRANGEMENT_LANES
+        }) > MAX_ARRANGEMENT_LANES
+    {
+        return Err("Project Playlist lane count is invalid.".into());
+    }
     if arrangement.total_bars < 4
         || arrangement.loop_start_bar == 0
         || arrangement.loop_end_bar < arrangement.loop_start_bar
@@ -628,7 +718,13 @@ fn validate_document(document: &ProjectDocument) -> Result<(), String> {
         if clip.id == 0
             || clip.id == u64::MAX
             || !clip_ids.insert(clip.id)
-            || clip.track_idx >= MAX_TRACKS
+            || clip.lane_idx
+                >= if document.schema_version < 3 {
+                    arrangement.resolved_lane_count(document.track_count)
+                } else {
+                    arrangement.lane_count
+                }
+            || clip.lane_idx >= MAX_ARRANGEMENT_LANES
             || !clip.start_beat.is_finite()
             || clip.start_beat < 0.0
             || !clip.length_beats.is_finite()
@@ -650,6 +746,14 @@ fn validate_document(document: &ProjectDocument) -> Result<(), String> {
                 return Err("Project Playlist clip references a missing MIDI pattern.".into());
             }
             ClipContentProject::Pattern { .. } => {}
+        }
+        if matches!(&clip.content, ClipContentProject::Audio { .. }) {
+            let mixer_track_idx = clip
+                .mixer_track_idx
+                .or_else(|| (document.schema_version < 3).then_some(clip.lane_idx));
+            if mixer_track_idx.is_none_or(|track_idx| track_idx >= document.track_count) {
+                return Err("Playlist audio clip references an unavailable mixer track.".into());
+            }
         }
     }
     document.active_midi_clip.restore()?;
@@ -719,7 +823,7 @@ mod tests {
         let active_audio_clip =
             AudioClip::from_stereo_samples("Test audio", 8_000, vec![0.25, -0.25].repeat(128))
                 .unwrap();
-        arrangement.add_clip(ArrangementClip::new_audio(
+        let audio_clip_id = arrangement.add_clip(ArrangementClip::new_audio(
             0,
             "Playlist audio",
             0,
@@ -728,21 +832,23 @@ mod tests {
             Arc::new(active_audio_clip.clone()),
             (240, 140, 40),
         ));
+        arrangement
+            .find_clip_mut(audio_clip_id)
+            .unwrap()
+            .mixer_track_idx = 3;
         let mut pattern = MidiPattern::new(1, "Verse");
         let mut kick = active_midi_clip.clone();
         kick.name = "Kick".into();
         pattern.add_part(1, kick).unwrap();
         pattern.parts[0].volume = 0.75;
-        pattern
-            .add_part(2, MidiClip::new("Snare", 4.0))
-            .unwrap();
+        pattern.add_part(2, MidiClip::new("Snare", 4.0)).unwrap();
         pattern.parts[1].volume = 1.25;
         pattern.add_part(3, MidiClip::new("Hats", 4.0)).unwrap();
         pattern.parts[2].volume = 0.5;
-        pattern
-            .add_to_playlist(&mut arrangement, 32.0, 4)
-            .unwrap();
+        pattern.add_to_playlist(&mut arrangement, 32.0, 4).unwrap();
         let patterns = vec![pattern];
+        arrangement.add_lane().unwrap();
+        arrangement.add_lane().unwrap();
         let mut tracks =
             std::array::from_fn(|index| TrackChannelStrip::new(0.5 + index as f32 * 0.1, 0.0));
         tracks[1].muted = true;
@@ -764,6 +870,7 @@ mod tests {
             active_audio_clip: Some(&active_audio_clip),
             tracks: &tracks,
             effects: &effects,
+            track_count: 6,
             arrangement: &arrangement,
             patterns: &patterns,
             selected_pattern_id: Some(1),
@@ -790,6 +897,8 @@ mod tests {
         assert!(loaded.tracks[2].soloed);
         assert!(loaded.tracks[2].effects.eq.enabled);
         assert_eq!(loaded.tracks[2].effects.eq.gain_db, 6.0);
+        assert_eq!(loaded.track_count, 6);
+        assert_eq!(loaded.arrangement.lane_count, 6);
         assert_eq!(loaded.arrangement.clips.len(), 6);
         assert_eq!(loaded.active_midi_clip.notes.len(), 36);
         assert_eq!(loaded.patterns.len(), 1);
@@ -805,19 +914,59 @@ mod tests {
         assert!(loaded.arrangement.clips.iter().any(|clip| {
             clip.kind == ArrangementClipKind::Pattern && clip.pattern_id == Some(1)
         }));
-        assert!(
-            loaded
-                .active_audio_clip
-                .as_ref()
-                .is_some_and(|audio| audio.frames > 0)
-        );
+        assert!(loaded
+            .active_audio_clip
+            .as_ref()
+            .is_some_and(|audio| audio.frames > 0));
         assert!(loaded.arrangement.clips.iter().any(|clip| {
             clip.kind == ArrangementClipKind::Audio
                 && clip
                     .audio_clip
                     .as_ref()
                     .is_some_and(|audio| audio.frames > 0)
+                && clip.mixer_track_idx == 3
         }));
+    }
+
+    #[test]
+    fn playlist_lane_count_round_trips_independently_of_mixer_track_count() {
+        let mut snapshot = demo_snapshot();
+        snapshot.document.arrangement.lane_count = 4;
+        let path = std::env::temp_dir().join(format!(
+            "oxide-project-independent-lanes-{}.oxide",
+            std::process::id()
+        ));
+        snapshot.save(&path).unwrap();
+        let loaded = ProjectSnapshot::load(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+
+        assert_eq!(loaded.track_count, 6);
+        assert_eq!(loaded.arrangement.lane_count, 4);
+    }
+
+    #[test]
+    fn legacy_four_track_projects_still_load() {
+        let snapshot = demo_snapshot();
+        let mut legacy = serde_json::to_value(snapshot.document).unwrap();
+        legacy["schema_version"] = 1.into();
+        legacy.as_object_mut().unwrap().remove("track_count");
+        legacy["arrangement"]
+            .as_object_mut()
+            .unwrap()
+            .remove("lane_count");
+        legacy["tracks"].as_array_mut().unwrap().truncate(4);
+        for clip in legacy["arrangement"]["clips"].as_array_mut().unwrap() {
+            let object = clip.as_object_mut().unwrap();
+            let lane = object.remove("lane_idx").unwrap();
+            object.insert("track_idx".into(), lane);
+            object.remove("mixer_track_idx");
+        }
+        let document: ProjectDocument = serde_json::from_value(legacy).unwrap();
+
+        validate_document(&document).unwrap();
+        assert_eq!(document.track_count, 4);
+        assert_eq!(document.tracks.len(), 4);
+        assert_eq!(document.arrangement.resolved_lane_count(4), 4);
     }
 
     #[test]

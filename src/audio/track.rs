@@ -1,6 +1,6 @@
 use std::f32::consts::PI;
 
-pub const MAX_TRACKS: usize = 4;
+pub const MAX_TRACKS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackType {
@@ -118,32 +118,34 @@ pub struct TrackMetadata {
 
 impl TrackMetadata {
     pub fn default_tracks() -> [TrackMetadata; MAX_TRACKS] {
-        [
+        std::array::from_fn(Self::for_index)
+    }
+
+    pub fn for_index(index: usize) -> TrackMetadata {
+        const COLORS: [(u8, u8, u8); 7] = [
+            (240, 140, 40),
+            (0, 210, 220),
+            (170, 100, 240),
+            (60, 210, 110),
+            (235, 90, 130),
+            (90, 155, 245),
+            (220, 190, 75),
+        ];
+        if index == 0 {
             TrackMetadata {
-                id: 0,
+                id: index,
                 name: "Audio".to_string(),
                 track_type: TrackType::Audio,
-                color_rgb: (240, 140, 40), // Amber
-            },
+                color_rgb: COLORS[0],
+            }
+        } else {
             TrackMetadata {
-                id: 1,
-                name: "MIDI 1".to_string(),
+                id: index,
+                name: format!("MIDI {index}"),
                 track_type: TrackType::Midi,
-                color_rgb: (0, 210, 220), // Cyan
-            },
-            TrackMetadata {
-                id: 2,
-                name: "MIDI 2".to_string(),
-                track_type: TrackType::Midi,
-                color_rgb: (170, 100, 240), // Purple
-            },
-            TrackMetadata {
-                id: 3,
-                name: "MIDI 3".to_string(),
-                track_type: TrackType::Midi,
-                color_rgb: (60, 210, 110), // Green
-            },
-        ]
+                color_rgb: COLORS[index % COLORS.len()],
+            }
+        }
     }
 }
 
