@@ -272,7 +272,7 @@ impl AudioProcessor {
                             let beat_in_clip = total_beats - clip.start_beat;
                             if clip.kind == ArrangementClipKind::Audio
                                 && play_clip
-                                && clip.track_idx < MAX_TRACKS
+                                && clip.mixer_track_idx < MAX_TRACKS
                             {
                                 if let Some(audio) = &clip.audio_clip {
                                     if audio.frames > 0 {
@@ -283,8 +283,9 @@ impl AudioProcessor {
                                                 % audio.frames;
                                         let idx = sample_offset * 2;
                                         if idx + 1 < audio.samples.len() {
-                                            raw_track_l[clip.track_idx] += audio.samples[idx];
-                                            raw_track_r[clip.track_idx] += audio.samples[idx + 1];
+                                            raw_track_l[clip.mixer_track_idx] += audio.samples[idx];
+                                            raw_track_r[clip.mixer_track_idx] +=
+                                                audio.samples[idx + 1];
                                         }
                                     }
                                 }
@@ -432,8 +433,8 @@ mod tests {
     use rtrb::RingBuffer;
 
     #[test]
-    fn playback_source_switches_between_playlist_and_pattern() {
-        let (mut commands, command_consumer) = RingBuffer::<AudioCommand>::new(8);
+    fn playlist_audio_routes_to_mixer_independently_of_its_lane() {
+        let (mut commands, command_consumer) = RingBuffer::<AudioCommand>::new(64);
         let (telemetry_producer, _telemetry_consumer) = RingBuffer::<AudioTelemetry>::new(8);
         let (disposal_producer, _disposal_consumer) = RingBuffer::<Arc<[f32]>>::new(8);
         let mut processor = AudioProcessor::new(
@@ -447,15 +448,24 @@ mod tests {
             AudioClip::from_stereo_samples("Playlist audio", 44_100, vec![0.5, -0.5].repeat(4096))
                 .unwrap();
         let mut arrangement = Arrangement::new(4);
-        arrangement.add_clip(super::super::arrangement::ArrangementClip::new_audio(
+        let clip_id = arrangement.add_clip(super::super::arrangement::ArrangementClip::new_audio(
             0,
             "Audio",
-            0,
+            3,
             0.0,
             4.0,
             Arc::new(clip),
             (240, 140, 40),
         ));
+        arrangement.find_clip_mut(clip_id).unwrap().mixer_track_idx = 2;
+        for track_idx in 0..MAX_TRACKS {
+            assert!(commands
+                .push(AudioCommand::SetTrackMute {
+                    track_idx,
+                    muted: track_idx != 2,
+                })
+                .is_ok());
+        }
         assert!(commands
             .push(AudioCommand::UpdateArrangement(Arc::new(arrangement)))
             .is_ok());

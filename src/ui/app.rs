@@ -182,15 +182,8 @@ impl DawApp {
         let sample_rate = engine.as_ref().map(|e| e.sample_rate).unwrap_or(44100);
         let settings = DawSettings::load_from_file(DawSettings::DEFAULT_FILENAME);
         let clock = TransportClock::new(sample_rate as f64, settings.bpm, 4, 4);
-        let demo_midi = MidiClip::generate_demo_arpeggio();
-        let mut arrangement = Arrangement::new(16);
-        let mut demo_pattern = MidiPattern::new(1, "Pattern 1");
-        demo_pattern
-            .add_part(1, demo_midi.clone())
-            .expect("demo MIDI pattern is valid");
-        demo_pattern
-            .add_to_playlist(&mut arrangement, 0.0, 4)
-            .expect("demo MIDI pattern can be placed");
+        let initial_midi = MidiClip::new("MIDI Pattern 1", 4.0);
+        let arrangement = Arrangement::new(16);
 
         let tracks = TrackMetadata::default_tracks();
         let track_strips = std::array::from_fn(|index| {
@@ -223,10 +216,12 @@ impl DawApp {
             mixer_track_count: 4,
             selected_mixer_track_idx: 0,
             active_clip: None,
-            clip_status_message: Some("Load a WAV or MP3 file to add audio to the Playlist.".to_string()),
+            clip_status_message: Some(
+                "Load a WAV or MP3 file to add audio to the Playlist.".to_string(),
+            ),
             path_input: String::new(),
             file_dialog_rx: None,
-            active_midi_clip: demo_midi,
+            active_midi_clip: initial_midi,
             piano_roll_state: PianoRollState::default(),
             midi_status_message: Some(
                 "MIDI editor ready. MIDI clips remain silent until an instrument is available."
@@ -255,13 +250,13 @@ impl DawApp {
             editing_pattern_id: None,
             editing_pattern_part_idx: 0,
             arrangement_status_message: Some(
-                "Playlist ready. Add patterns and audio clips, then double-click a pattern to edit it."
+                "Empty Playlist ready with 4 lanes. Add more lanes as your song structure grows."
                     .to_string(),
             ),
-            patterns: vec![demo_pattern],
-            selected_pattern_id: Some(1),
-            next_pattern_id: 2,
-            pattern_name_input: "Pattern 2".to_string(),
+            patterns: Vec::new(),
+            selected_pattern_id: None,
+            next_pattern_id: 1,
+            pattern_name_input: "Pattern 1".to_string(),
             pattern_part_name_input: "MIDI Pattern 1".to_string(),
             pattern_track_idx: 1,
             pattern_status_message: None,
@@ -601,7 +596,7 @@ impl DawApp {
             .snap(self.telemetry.total_beats);
         let length_beats = clip.duration_seconds() as f64 * self.bpm / 60.0;
         let name = clip.name.clone();
-        self.arrangement.add_clip(ArrangementClip::new_audio(
+        let clip_id = self.arrangement.add_clip(ArrangementClip::new_audio(
             0,
             name,
             0,
@@ -610,6 +605,7 @@ impl DawApp {
             Arc::new(clip),
             (240, 140, 40),
         ));
+        self.arrangement_state.selected_clip_id = Some(clip_id);
         self.sync_arrangement_with_engine();
         self.active_view = ActiveView::Arrangement;
         self.clip_status_message = Some("Placed audio clip in the Playlist.".into());
@@ -1910,8 +1906,68 @@ impl eframe::App for DawApp {
                                 self.create_pattern_in_playlist();
                             }
 
+                            let add_lane = ui
+                                .add_enabled(
+                                    self.arrangement.lane_count
+                                        < crate::audio::arrangement::MAX_ARRANGEMENT_LANES,
+                                    egui::Button::new("＋ Add Lane"),
+                                )
+                                .on_hover_text("Add a structural Playlist lane");
+                            if add_lane.clicked() {
+                                match self.arrangement.add_lane() {
+                                    Ok(lane_idx) => {
+                                        self.mark_project_modified();
+                                        self.arrangement_status_message =
+                                            Some(format!("Added Playlist lane {}.", lane_idx + 1));
+                                    }
+                                    Err(error) => {
+                                        self.arrangement_status_message = Some(error);
+                                    }
+                                }
+                            }
                         });
                     });
+
+                    if let Some((clip_id, mixer_track_idx)) = self
+                        .arrangement_state
+                        .selected_clip_id
+                        .and_then(|clip_id| {
+                            self.arrangement
+                                .find_clip(clip_id)
+                                .filter(|clip| clip.kind == ArrangementClipKind::Audio)
+                                .map(|clip| (clip_id, clip.mixer_track_idx))
+                        })
+                    {
+                        ui.horizontal(|ui| {
+                            ui.label("Selected audio mixer track:");
+                            let mut selected_track = mixer_track_idx;
+                            egui::ComboBox::from_id_salt(("playlist_audio_mixer", clip_id))
+                                .selected_text(&self.tracks[selected_track].name)
+                                .show_ui(ui, |ui| {
+                                    for (track_idx, track) in self
+                                        .tracks
+                                        .iter()
+                                        .take(self.mixer_track_count)
+                                        .enumerate()
+                                    {
+                                        ui.selectable_value(
+                                            &mut selected_track,
+                                            track_idx,
+                                            &track.name,
+                                        );
+                                    }
+                                });
+                            if selected_track != mixer_track_idx {
+                                if let Some(clip) =
+                                    self.arrangement.find_clip_mut(clip_id)
+                                {
+                                    clip.mixer_track_idx = selected_track;
+                                }
+                                self.sync_arrangement_with_engine();
+                                self.mark_project_modified();
+                            }
+                        });
+                    }
 
                     if let Some(msg) = &self.arrangement_status_message {
                         ui.label(
@@ -1933,7 +1989,6 @@ impl eframe::App for DawApp {
                                 &self.clock,
                                 &self.tracks,
                                 &self.patterns,
-                                &mut self.track_strips,
                                 self.mixer_track_count,
                                 self.telemetry.playhead_frame,
                             )
@@ -2208,7 +2263,6 @@ impl eframe::App for DawApp {
                                                     .iter()
                                                     .take(self.mixer_track_count)
                                                     .enumerate()
-                                                    .skip(1)
                                             {
                                                 ui.selectable_value(
                                                     &mut part_track,
@@ -2265,7 +2319,6 @@ impl eframe::App for DawApp {
                                         .iter()
                                         .take(self.mixer_track_count)
                                         .enumerate()
-                                        .skip(1)
                                     {
                                         ui.selectable_value(
                                             &mut self.pattern_track_idx,

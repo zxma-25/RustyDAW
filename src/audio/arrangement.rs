@@ -1,7 +1,9 @@
 use super::clip::AudioClip;
 use super::midi::MidiClip;
-use super::track::MAX_TRACKS;
 use std::sync::Arc;
+
+pub const DEFAULT_ARRANGEMENT_LANES: usize = 4;
+pub const MAX_ARRANGEMENT_LANES: usize = 64;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,7 +86,8 @@ impl SnapGrid {
 pub struct ArrangementClip {
     pub id: u64,
     pub name: String,
-    pub track_idx: usize,
+    pub lane_idx: usize,
+    pub mixer_track_idx: usize,
     pub start_beat: f64,
     pub length_beats: f64,
     pub kind: ArrangementClipKind,
@@ -99,7 +102,7 @@ impl ArrangementClip {
     pub fn new_midi(
         id: u64,
         name: impl Into<String>,
-        track_idx: usize,
+        lane_idx: usize,
         start_beat: f64,
         midi_clip: MidiClip,
         color_rgb: (u8, u8, u8),
@@ -108,7 +111,8 @@ impl ArrangementClip {
         Self {
             id,
             name: name.into(),
-            track_idx: track_idx.min(MAX_TRACKS.saturating_sub(1)),
+            lane_idx,
+            mixer_track_idx: 0,
             start_beat: start_beat.max(0.0),
             length_beats,
             kind: ArrangementClipKind::Midi,
@@ -123,7 +127,7 @@ impl ArrangementClip {
         id: u64,
         pattern_id: u64,
         name: impl Into<String>,
-        track_idx: usize,
+        lane_idx: usize,
         start_beat: f64,
         length_beats: f64,
         color_rgb: (u8, u8, u8),
@@ -131,7 +135,8 @@ impl ArrangementClip {
         Self {
             id,
             name: name.into(),
-            track_idx: track_idx.min(MAX_TRACKS.saturating_sub(1)),
+            lane_idx,
+            mixer_track_idx: 0,
             start_beat: start_beat.max(0.0),
             length_beats: length_beats.max(1.0),
             kind: ArrangementClipKind::Pattern,
@@ -145,7 +150,7 @@ impl ArrangementClip {
     pub fn new_audio(
         id: u64,
         name: impl Into<String>,
-        track_idx: usize,
+        lane_idx: usize,
         start_beat: f64,
         length_beats: f64,
         audio_clip: Arc<AudioClip>,
@@ -154,7 +159,8 @@ impl ArrangementClip {
         Self {
             id,
             name: name.into(),
-            track_idx: track_idx.min(MAX_TRACKS.saturating_sub(1)),
+            lane_idx,
+            mixer_track_idx: 0,
             start_beat: start_beat.max(0.0),
             length_beats: length_beats.max(0.5),
             kind: ArrangementClipKind::Audio,
@@ -176,9 +182,10 @@ impl ArrangementClip {
     }
 }
 
-/// Multi-lane horizontal arrangement state (Tracks 0..MAX_TRACKS)
+/// Multi-lane horizontal arrangement state.
 #[derive(Debug, Clone)]
 pub struct Arrangement {
+    pub lane_count: usize,
     pub total_bars: usize,
     pub loop_enabled: bool,
     pub loop_start_bar: usize, // 1-indexed
@@ -190,6 +197,7 @@ pub struct Arrangement {
 impl Arrangement {
     pub fn new(total_bars: usize) -> Self {
         Self {
+            lane_count: DEFAULT_ARRANGEMENT_LANES,
             total_bars: total_bars.max(4),
             loop_enabled: true,
             loop_start_bar: 1,
@@ -199,6 +207,17 @@ impl Arrangement {
         }
     }
 
+    pub fn add_lane(&mut self) -> Result<usize, String> {
+        if self.lane_count >= MAX_ARRANGEMENT_LANES {
+            return Err(format!(
+                "The Playlist supports up to {MAX_ARRANGEMENT_LANES} lanes."
+            ));
+        }
+        let lane_idx = self.lane_count;
+        self.lane_count += 1;
+        Ok(lane_idx)
+    }
+
     pub fn next_id(&mut self) -> u64 {
         let id = self.next_clip_id;
         self.next_clip_id += 1;
@@ -206,6 +225,10 @@ impl Arrangement {
     }
 
     pub fn add_clip(&mut self, mut clip: ArrangementClip) -> u64 {
+        self.lane_count = self
+            .lane_count
+            .max(clip.lane_idx.saturating_add(1).min(MAX_ARRANGEMENT_LANES));
+        clip.lane_idx = clip.lane_idx.min(self.lane_count.saturating_sub(1));
         if clip.id == 0 {
             clip.id = self.next_id();
         } else if clip.id >= self.next_clip_id {
@@ -340,6 +363,7 @@ mod tests {
         let mut arr = Arrangement::new(8);
         assert_eq!(arr.total_bars, 8);
         assert_eq!(arr.clips.len(), 0);
+        assert_eq!(arr.lane_count, DEFAULT_ARRANGEMENT_LANES);
 
         let midi = MidiClip::new("Test Clip", 4.0);
         let clip_id = arr.add_clip(ArrangementClip::new_midi(
@@ -371,6 +395,40 @@ mod tests {
         let removed = arr.remove_clip(clip_id);
         assert!(removed.is_some());
         assert_eq!(arr.clips.len(), 0);
+    }
+
+    #[test]
+    fn playlist_lanes_are_independent_from_mixer_routing() {
+        let mut arrangement = Arrangement::new(4);
+        assert_eq!(arrangement.lane_count, 4);
+        assert_eq!(arrangement.add_lane().unwrap(), 4);
+        assert_eq!(arrangement.lane_count, 5);
+
+        let audio = AudioClip::from_stereo_samples("Audio", 44_100, vec![0.1, -0.1]).unwrap();
+        let audio_id = arrangement.add_clip(ArrangementClip::new_audio(
+            0,
+            "Audio",
+            2,
+            0.0,
+            4.0,
+            Arc::new(audio),
+            (240, 140, 40),
+        ));
+        arrangement.find_clip_mut(audio_id).unwrap().mixer_track_idx = 3;
+        let pattern_id = arrangement.add_clip(ArrangementClip::new_pattern(
+            0,
+            1,
+            "Pattern",
+            2,
+            0.0,
+            4.0,
+            (0, 210, 220),
+        ));
+
+        assert_eq!(arrangement.find_clip(audio_id).unwrap().lane_idx, 2);
+        assert_eq!(arrangement.find_clip(audio_id).unwrap().mixer_track_idx, 3);
+        assert_eq!(arrangement.find_clip(pattern_id).unwrap().lane_idx, 2);
+        assert_eq!(arrangement.lane_count, 5);
     }
 
     #[test]
@@ -407,11 +465,11 @@ mod tests {
         let has_track1_midi = arr
             .clips
             .iter()
-            .any(|c| c.track_idx == 1 && c.kind == ArrangementClipKind::Midi);
+            .any(|c| c.lane_idx == 1 && c.kind == ArrangementClipKind::Midi);
         let has_track2_midi = arr
             .clips
             .iter()
-            .any(|c| c.track_idx == 2 && c.kind == ArrangementClipKind::Midi);
+            .any(|c| c.lane_idx == 2 && c.kind == ArrangementClipKind::Midi);
 
         assert!(!has_audio);
         assert!(has_track1_midi);

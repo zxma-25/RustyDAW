@@ -5,11 +5,12 @@
 ## Features & Implementation
 
 - **Playlist and MIDI Patterns**:
-  - Compose songs in the Playlist from audio clips and reusable pattern clips.
-  - Each pattern is a named container of independent MIDI patterns. For example, a **Drums** pattern can contain separate **Kick**, **Snare**, and **Hats** MIDI patterns, each with its own notes and output lane.
+  - Start with 4 structural Playlist lanes and add lanes independently of mixer tracks.
+  - Compose songs from audio clips and reusable patterns; both types can share any lane.
+  - Each pattern is a named container of independent MIDI patterns. For example, a **Drums** pattern can contain separate **Kick**, **Snare**, and **Hats** MIDI patterns, each with its own notes and mixer-track route.
   - A Playlist pattern stays a single movable/duplicable clip and keeps its MIDI patterns linked. Double-click the clip or choose **Edit Pattern** to open its Pattern view, which shows aligned rows with each MIDI pattern's name, note preview, volume control, and mixer-track assignment.
   - MIDI pattern volume and mixer routing are saved with the project. MIDI is currently silent until instrument/VST playback is implemented.
-  - Place WAV or MP3 audio in the Playlist; audio clip duration is mapped to the current tempo.
+  - Place WAV or MP3 audio in the Playlist, then route each audio clip to a mixer track independently of its lane; audio clip duration is mapped to the current tempo.
   - Arrangement clip management:
     - Position and drag Audio Clips, MIDI Clips, and Patterns across musical time.
     - Drag right-edge handle to resize/trim clip lengths.
@@ -22,7 +23,7 @@
   - In-clip visualizations:
     - Audio clips render miniature waveform envelopes.
     - MIDI clips render miniature horizontal piano roll note previews; pattern clips show a row preview for each MIDI part.
-  - Sticky track lane headers with live Mute (`M`) and Solo (`S`) toggles, color identifiers, and dB volume readouts.
+  - Playlist lanes are structural only; mixer routing and Mute/Solo controls live on mixer tracks.
   - Lock-free real-time playback targets either the Playlist or the selected pattern. MIDI remains editable and exportable but is silent until instrument/VST support is added.
 
 - **Transport & Tempo Handling**:
@@ -32,8 +33,8 @@
   - Master output volume is placed beside (and visually separated from) the metronome; project mute remains a separate control.
 
 - **Multi-Track Engine & Mixer Console (Phase 7)**:
-  - Starts with 4 tracks (one audio lane and three MIDI lanes); add MIDI mixer tracks up to a total of 16.
-  - Mixer tracks map directly to Playlist lanes and MIDI pattern output assignments.
+  - Starts with 4 mixer tracks; add tracks up to a total of 16.
+  - Mixer tracks are independent from Playlist lanes and receive routing from audio clips and individual MIDI patterns.
   - **Full Channel Strip DSP**:
     - Constant-power stereo panning law (`compute_pan_gains`) with 3 dB center attenuation.
     - Track Gain / Volume fader (0.0 to +3.5 dB) with dB readout and 0 dB reset button.
@@ -58,7 +59,7 @@
   - Open and save versioned `.oxide` projects from the **File** menu (`Ctrl+O`, `Ctrl+S`, `Ctrl+Shift+S`).
   - Direct project paths are available in the **File** menu when the desktop chooser is unavailable.
   - Project files use the `com.oxide.daw.project` format identifier and a schema version.
-  - Playlist clips, MIDI notes and patterns, tempo/time signature, mixer/effects state, and playhead position are restored on open.
+  - Playlist lanes and clips, audio-to-mixer routing, MIDI notes and patterns, tempo/time signature, mixer/effects state, and playhead position are restored on open.
   - Audio assets are embedded as stereo float samples, so projects do not depend on external audio-file paths.
   - Opening a project with unsaved changes asks before replacing the current session.
 
