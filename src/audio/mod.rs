@@ -6,9 +6,10 @@ pub mod effects;
 pub mod engine;
 pub mod messages;
 pub mod midi;
+pub mod pattern;
 pub mod project;
+pub mod render;
 pub mod settings;
-pub mod synth;
 pub mod track;
 
 #[allow(unused_imports)]
@@ -18,10 +19,8 @@ pub use clip::AudioClip;
 pub use clock::{MusicalTime, TransportClock};
 pub use effects::TrackEffectsConfig;
 pub use engine::{AudioEngine, AudioEngineHandle};
-pub use messages::{AudioCommand, AudioTelemetry, PlaybackSource, Waveform};
+pub use messages::{AudioCommand, AudioTelemetry, PlaybackSource};
 pub use midi::{MidiClip, MidiNote};
 pub use settings::DawSettings;
 #[allow(unused_imports)]
-pub use synth::{AdsrEnvelope, PolySynth};
-#[allow(unused_imports)]
-pub use track::{is_track_active, TrackChannelStrip, TrackMetadata, TrackType, MAX_TRACKS};
+pub use track::{MAX_TRACKS, TrackChannelStrip, TrackMetadata, TrackType, is_track_active};

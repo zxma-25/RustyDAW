@@ -1,0 +1,162 @@
+use super::arrangement::{Arrangement, ArrangementClip};
+use super::midi::MidiClip;
+use super::track::MAX_TRACKS;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MidiPatternPart {
+    pub track_idx: usize,
+    pub volume: f32,
+    pub midi_clip: MidiClip,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MidiPattern {
+    pub id: u64,
+    pub name: String,
+    pub length_beats: f64,
+    pub parts: Vec<MidiPatternPart>,
+}
+
+impl MidiPattern {
+    pub fn new(id: u64, name: impl Into<String>) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            length_beats: 4.0,
+            parts: Vec::new(),
+        }
+    }
+
+    pub fn add_part(&mut self, track_idx: usize, midi_clip: MidiClip) -> Result<(), String> {
+        if track_idx == 0 || track_idx >= MAX_TRACKS {
+            return Err(format!(
+                "MIDI patterns must use Playlist MIDI lanes 1 through {}.",
+                MAX_TRACKS - 1
+            ));
+        }
+        if !self.length_beats.is_finite()
+            || !midi_clip.length_beats.is_finite()
+            || midi_clip.length_beats <= 0.0
+        {
+            return Err("Pattern length must be a positive finite value.".into());
+        }
+        self.length_beats = self.length_beats.max(midi_clip.length_beats);
+        self.parts.push(MidiPatternPart {
+            track_idx,
+            volume: 1.0,
+            midi_clip,
+        });
+        Ok(())
+    }
+
+    pub fn to_arrangement(&self, beats_per_bar: u32) -> Arrangement {
+        let beats_per_bar = beats_per_bar.max(1) as f64;
+        let bars = (self.length_beats / beats_per_bar).ceil().max(1.0) as usize;
+        let mut arrangement = Arrangement::new(bars);
+        arrangement.total_bars = bars;
+        arrangement.loop_enabled = false;
+        arrangement.loop_end_bar = bars.saturating_add(1);
+        for part in &self.parts {
+            arrangement.add_clip(ArrangementClip::new_midi(
+                0,
+                format!("{} · {}", self.name, part.midi_clip.name),
+                part.track_idx,
+                0.0,
+                part.midi_clip.clone(),
+                (35, 185, 210),
+            ));
+        }
+        arrangement
+    }
+
+    pub fn add_to_playlist(
+        &self,
+        arrangement: &mut Arrangement,
+        start_beat: f64,
+        beats_per_bar: u32,
+    ) -> Result<u64, String> {
+        if self.parts.is_empty() {
+            return Err("Add at least one MIDI pattern to this pattern before placing it.".into());
+        }
+        if !start_beat.is_finite() || start_beat < 0.0 {
+            return Err("Pattern placement must be at a non-negative beat.".into());
+        }
+        let pattern_start = start_beat;
+        let clip_id = arrangement.add_clip(ArrangementClip::new_pattern(
+            0,
+            self.id,
+            self.name.clone(),
+            self.parts[0].track_idx,
+            pattern_start,
+            self.length_beats,
+            (35, 185, 210),
+        ));
+        let end_beat = pattern_start + self.length_beats;
+        let bars_needed = (end_beat / beats_per_bar.max(1) as f64).ceil() as usize;
+        if bars_needed > arrangement.total_bars {
+            arrangement.total_bars = bars_needed;
+            arrangement.loop_end_bar = arrangement.loop_end_bar.min(bars_needed + 1);
+        }
+        Ok(clip_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pattern_composes_multiple_midi_parts_in_one_playlist_clip() {
+        let mut pattern = MidiPattern::new(1, "Verse");
+        let mut kick = MidiClip::new("Kick", 8.0);
+        kick.add_note(36, 0.0, 0.5, 110);
+        let mut snare = MidiClip::new("Snare", 4.0);
+        snare.add_note(38, 1.0, 0.5, 100);
+        let mut hats = MidiClip::new("Hats", 4.0);
+        hats.add_note(42, 0.5, 0.25, 80);
+        pattern.add_part(1, kick).unwrap();
+        pattern.add_part(2, snare).unwrap();
+        pattern.add_part(3, hats).unwrap();
+        assert_eq!(
+            pattern
+                .parts
+                .iter()
+                .map(|part| part.midi_clip.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Kick", "Snare", "Hats"]
+        );
+        assert_eq!(pattern.parts[0].midi_clip.notes[0].pitch, 36);
+        assert_eq!(pattern.parts[1].midi_clip.notes[0].pitch, 38);
+        assert_eq!(pattern.parts[2].midi_clip.notes[0].pitch, 42);
+
+        let mut playlist = Arrangement::new(4);
+        let clip_id = pattern.add_to_playlist(&mut playlist, 8.0, 4).unwrap();
+        assert_eq!(clip_id, playlist.clips[0].id);
+        assert_eq!(playlist.clips.len(), 1);
+        assert_eq!(playlist.clips[0].start_beat, 8.0);
+        assert_eq!(playlist.clips[0].track_idx, 1);
+        assert_eq!(
+            playlist.clips[0].kind,
+            super::super::arrangement::ArrangementClipKind::Pattern
+        );
+        assert_eq!(playlist.clips[0].pattern_id, Some(pattern.id));
+        assert_eq!(playlist.total_bars, 4);
+    }
+
+    #[test]
+    fn pattern_playback_arrangement_starts_parts_at_zero() {
+        let mut pattern = MidiPattern::new(1, "Chorus");
+        pattern.add_part(1, MidiClip::new("Arp", 8.0)).unwrap();
+        let arrangement = pattern.to_arrangement(4);
+        assert_eq!(arrangement.clips.len(), 1);
+        assert_eq!(arrangement.clips[0].start_beat, 0.0);
+        assert_eq!(arrangement.total_bars, 2);
+        assert!(!arrangement.loop_enabled);
+    }
+
+    #[test]
+    fn pattern_rejects_audio_playlist_lane() {
+        let mut pattern = MidiPattern::new(1, "Invalid lane");
+        assert!(pattern.add_part(0, MidiClip::new("MIDI", 4.0)).is_err());
+    }
+}

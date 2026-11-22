@@ -28,12 +28,6 @@ impl MidiNote {
         self.start_beat + self.duration_beats
     }
 
-    /// Converts MIDI note pitch (0-127) to frequency in Hz (A4 440 Hz = 69)
-    #[inline]
-    pub fn pitch_to_freq(pitch: u8) -> f32 {
-        440.0 * 2.0f32.powf((pitch as f32 - 69.0) / 12.0)
-    }
-
     /// Pitch name e.g. "C4", "F#3"
     pub fn pitch_name(pitch: u8) -> String {
         const NOTE_NAMES: [&str; 12] = [
@@ -346,7 +340,7 @@ impl MidiClip {
 
     /// Generates a pleasant melodic demo chord progression & arpeggio
     pub fn generate_demo_arpeggio() -> Self {
-        let mut clip = Self::new("Synth Arp (C Minor)", 16.0); // 4 bars in 4/4
+        let mut clip = Self::new("Demo Arpeggio (C Minor)", 16.0); // 4 bars in 4/4
 
         // Cm -> Ab -> Fm -> G
         let bar_chords: [[u8; 3]; 4] = [
@@ -376,7 +370,7 @@ impl MidiClip {
 
     /// Generates a driving bassline progression (Cm -> Ab -> Fm -> G)
     pub fn generate_demo_bassline() -> Self {
-        let mut clip = Self::new("Synth Bass Groove", 16.0); // 4 bars = 16 beats
+        let mut clip = Self::new("Demo Bass Groove", 16.0); // 4 bars = 16 beats
         let root_notes = [36, 32, 29, 31]; // C2, Ab1, F1, G1
 
         for (bar_idx, &root) in root_notes.iter().enumerate() {
@@ -473,9 +467,6 @@ mod tests {
         assert_eq!(MidiNote::pitch_name(61), "C#4");
         assert!(!MidiNote::is_black_key(60));
         assert!(MidiNote::is_black_key(61));
-
-        let freq_a4 = MidiNote::pitch_to_freq(69);
-        assert!((freq_a4 - 440.0).abs() < 0.01);
     }
 
     #[test]

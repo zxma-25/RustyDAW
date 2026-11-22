@@ -1,44 +1,15 @@
 use super::arrangement::Arrangement;
 use super::effects::TrackEffectsConfig;
-use super::midi::MidiClip;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Waveform {
-    Sine,
-    Saw,
-    Square,
-    Triangle,
-    Noise,
-}
-
-impl Waveform {
-    pub const ALL: [Waveform; 5] = [
-        Waveform::Sine,
-        Waveform::Saw,
-        Waveform::Square,
-        Waveform::Triangle,
-        Waveform::Noise,
-    ];
-
-    pub fn name(&self) -> &'static str {
-        match self {
-            Waveform::Sine => "Sine",
-            Waveform::Saw => "Sawtooth",
-            Waveform::Square => "Square",
-            Waveform::Triangle => "Triangle",
-            Waveform::Noise => "White Noise",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlaybackSource {
-    ToneGenerator,
-    Clip,
-    MidiSynth,
-    All,
+    #[default]
+    #[serde(alias = "ToneGenerator", alias = "Clip", alias = "All")]
+    Playlist,
+    #[serde(alias = "MidiSynth")]
+    Pattern,
 }
 
 /// Commands sent from UI (Producer) to the real-time Audio Thread (Consumer).
@@ -50,8 +21,6 @@ pub enum AudioCommand {
     Stop,
     Seek(usize),
     SetVolume(f32),
-    SetFrequency(f32),
-    SetWaveform(Waveform),
     SetPlaybackSource(PlaybackSource),
     SetLooping(bool),
     Mute(bool),
@@ -69,25 +38,6 @@ pub enum AudioCommand {
         frames: usize,
     },
     UnloadClip,
-
-    // MIDI & Synthesizer
-    LiveNoteOn {
-        pitch: u8,
-        velocity: u8,
-    },
-    LiveNoteOff {
-        pitch: u8,
-    },
-    LoadMidiClip(Arc<MidiClip>),
-    UnloadMidiClip,
-    SetSynthParams {
-        waveform: Waveform,
-        attack: f32,
-        decay: f32,
-        sustain: f32,
-        release: f32,
-        cutoff: f32,
-    },
 
     // Multi-Track Mixer
     SetTrackVolume {
@@ -113,7 +63,7 @@ pub enum AudioCommand {
 
     // Multi-Lane Arrangement (Phase 8)
     UpdateArrangement(Arc<Arrangement>),
-    SetArrangementActive(bool),
+    UpdatePatternArrangement(Arc<Arrangement>),
 }
 
 /// Telemetry metrics sent from the real-time Audio Thread (Producer) to the UI (Consumer).
@@ -137,9 +87,23 @@ pub struct AudioTelemetry {
     pub total_beats: f64,
     pub is_downbeat: bool,
 
-    // MIDI info
-    pub active_voices: usize,
-
     // Multi-Track Metering
     pub track_peaks: [(f32, f32); 4],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PlaybackSource;
+
+    #[test]
+    fn legacy_project_playback_sources_migrate_to_supported_targets() {
+        assert_eq!(
+            serde_json::from_str::<PlaybackSource>("\"All\"").unwrap(),
+            PlaybackSource::Playlist
+        );
+        assert_eq!(
+            serde_json::from_str::<PlaybackSource>("\"MidiSynth\"").unwrap(),
+            PlaybackSource::Pattern
+        );
+    }
 }

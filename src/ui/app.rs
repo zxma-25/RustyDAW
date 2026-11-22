@@ -1,12 +1,13 @@
 use crate::audio::{
     Arrangement, ArrangementClip, ArrangementClipKind, AudioClip, AudioCommand, AudioEngine,
     AudioEngineHandle, AudioTelemetry, DawSettings, MAX_TRACKS, MidiClip, PlaybackSource, SnapGrid,
-    TrackChannelStrip, TrackEffectsConfig, TrackMetadata, TransportClock, Waveform,
-    project::{LoadedProject, ProjectCapture, ProjectSnapshot, SynthProject},
+    TrackChannelStrip, TrackEffectsConfig, TrackMetadata, TransportClock,
+    pattern::MidiPattern,
+    project::{LoadedProject, ProjectCapture, ProjectSnapshot},
+    render::{OfflineRenderConfig, render_to_wav},
 };
 use crate::ui::widgets::{
-    ArrangementState, ArrangementWidget, MixerConsole, PeakMeter, PianoRollState, PianoRollWidget,
-    TimelineView,
+    ArrangementState, ArrangementWidget, MixerConsole, PianoRollState, PianoRollWidget, TimelineView,
 };
 use eframe::egui;
 use std::path::PathBuf;
@@ -17,6 +18,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveView {
     Arrangement,
+    Pattern,
     PianoRoll,
     Timeline,
     Mixer,
@@ -27,6 +29,67 @@ pub enum ActiveView {
 enum PendingProjectOpen {
     FileDialog,
     DirectPath,
+}
+
+fn pattern_volume_knob(ui: &mut egui::Ui, value: &mut f32) -> bool {
+    let original_value = *value;
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(42.0, 42.0), egui::Sense::click_and_drag());
+    if response.dragged() {
+        let delta_y = ui.input(|input| input.pointer.delta().y);
+        *value = (*value - delta_y * 0.015).clamp(0.0, 2.0);
+    }
+
+    let painter = ui.painter_at(rect);
+    let center = rect.center();
+    let radius = 15.0;
+    let start_angle = std::f32::consts::PI * 0.75;
+    let sweep = std::f32::consts::PI * 1.5;
+    let active_sweep = sweep * (*value / 2.0);
+    for step in 0..30 {
+        let start = step as f32 / 30.0;
+        let end = (step + 1) as f32 / 30.0;
+        let angle_a = start_angle + sweep * start;
+        let angle_b = start_angle + sweep * end;
+        let point = |angle: f32| {
+            egui::pos2(
+                center.x + radius * angle.cos(),
+                center.y + radius * angle.sin(),
+            )
+        };
+        painter.line_segment(
+            [point(angle_a), point(angle_b)],
+            egui::Stroke::new(
+                2.5,
+                if sweep * end <= active_sweep {
+                    egui::Color32::from_rgb(35, 185, 210)
+                } else {
+                    egui::Color32::from_rgb(65, 72, 82)
+                },
+            ),
+        );
+    }
+    let indicator_angle = start_angle + active_sweep;
+    painter.circle_filled(center, 10.0, egui::Color32::from_rgb(37, 42, 50));
+    painter.line_segment(
+        [
+            center,
+            egui::pos2(
+                center.x + 8.0 * indicator_angle.cos(),
+                center.y + 8.0 * indicator_angle.sin(),
+            ),
+        ],
+        egui::Stroke::new(2.0, egui::Color32::WHITE),
+    );
+    painter.text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        format!("{:.0}%", *value * 100.0),
+        egui::FontId::proportional(8.0),
+        egui::Color32::WHITE,
+    );
+    response.on_hover_text(format!("MIDI pattern volume: {:.0}%", *value * 100.0));
+    *value != original_value
 }
 
 pub struct DawApp {
@@ -58,17 +121,6 @@ pub struct DawApp {
     track_strips: [TrackChannelStrip; MAX_TRACKS],
     track_effects: [TrackEffectsConfig; MAX_TRACKS],
 
-    // Polyphonic Synthesizer Parameters & Persistence
-    synth_waveform: Waveform,
-    synth_attack: f32,
-    synth_decay: f32,
-    synth_sustain: f32,
-    synth_release: f32,
-    synth_cutoff: f32,
-
-    // Simple Tone Generator
-    frequency: f32,
-
     // Audio Clip & Waveform Timeline
     active_clip: Option<AudioClip>,
     clip_status_message: Option<String>,
@@ -90,16 +142,24 @@ pub struct DawApp {
     pending_project_open: Option<PendingProjectOpen>,
     project_open_rx: Option<Receiver<Result<Option<(PathBuf, LoadedProject)>, String>>>,
     project_save_rx: Option<Receiver<Result<Option<(PathBuf, u64)>, String>>>,
+    export_path_input: String,
+    export_status_message: Option<String>,
+    export_wav_rx: Option<Receiver<Result<Option<PathBuf>, String>>>,
 
     // Multi-Lane Arrangement (Phase 8)
     arrangement: Arrangement,
     arrangement_state: ArrangementState,
     editing_arrangement_clip_id: Option<u64>,
+    editing_pattern_id: Option<u64>,
+    editing_pattern_part_idx: usize,
     arrangement_status_message: Option<String>,
-
-    // Musical Typing & Host Keyboard Input
-    keyboard_octave: i8,
-    held_musical_keys: [bool; 128],
+    patterns: Vec<MidiPattern>,
+    selected_pattern_id: Option<u64>,
+    next_pattern_id: u64,
+    pattern_name_input: String,
+    pattern_part_name_input: String,
+    pattern_track_idx: usize,
+    pattern_status_message: Option<String>,
 
     // Metering & Telemetry
     meter_l: f32,
@@ -119,9 +179,15 @@ impl DawApp {
         let sample_rate = engine.as_ref().map(|e| e.sample_rate).unwrap_or(44100);
         let settings = DawSettings::load_from_file(DawSettings::DEFAULT_FILENAME);
         let clock = TransportClock::new(sample_rate as f64, settings.bpm, 4, 4);
-        let demo_clip = AudioClip::generate_demo_loop(sample_rate);
         let demo_midi = MidiClip::generate_demo_arpeggio();
-        let arrangement = Arrangement::create_demo_project(sample_rate);
+        let mut arrangement = Arrangement::new(16);
+        let mut demo_pattern = MidiPattern::new(1, "Pattern 1");
+        demo_pattern
+            .add_part(1, demo_midi.clone())
+            .expect("demo MIDI pattern is valid");
+        demo_pattern
+            .add_to_playlist(&mut arrangement, 0.0, 4)
+            .expect("demo MIDI pattern can be placed");
 
         let tracks = TrackMetadata::default_tracks();
         let track_strips = [
@@ -139,7 +205,7 @@ impl DawApp {
             volume: settings.volume,
             muted: false,
             looping: true,
-            playback_source: PlaybackSource::All,
+            playback_source: PlaybackSource::Playlist,
             clock,
             bpm: settings.bpm,
             time_sig_num: 4,
@@ -151,21 +217,15 @@ impl DawApp {
             tracks,
             track_strips,
             track_effects: [TrackEffectsConfig::default(); MAX_TRACKS],
-            synth_waveform: settings.waveform,
-            synth_attack: settings.attack,
-            synth_decay: settings.decay,
-            synth_sustain: settings.sustain,
-            synth_release: settings.release,
-            synth_cutoff: settings.cutoff,
-            frequency: 440.0,
-            active_clip: Some(demo_clip),
-            clip_status_message: Some("Loaded demo 120 BPM drum & synth loop.".to_string()),
+            active_clip: None,
+            clip_status_message: Some("Load a WAV or MP3 file to add audio to the Playlist.".to_string()),
             path_input: String::new(),
             file_dialog_rx: None,
             active_midi_clip: demo_midi,
             piano_roll_state: PianoRollState::default(),
             midi_status_message: Some(
-                "Phase 7 Multi-Track Mixer active. 4 Tracks: Drums, Lead, Bass, Tone.".to_string(),
+                "MIDI editor ready. MIDI clips remain silent until an instrument is available."
+                    .to_string(),
             ),
             midi_import_rx: None,
             midi_export_rx: None,
@@ -181,15 +241,25 @@ impl DawApp {
             pending_project_open: None,
             project_open_rx: None,
             project_save_rx: None,
+            export_path_input: String::new(),
+            export_status_message: None,
+            export_wav_rx: None,
             arrangement,
             arrangement_state: ArrangementState::default(),
             editing_arrangement_clip_id: None,
+            editing_pattern_id: None,
+            editing_pattern_part_idx: 0,
             arrangement_status_message: Some(
-                "Phase 8 Multi-Lane Arrangement ready. 16-bar demo song loaded across 4 tracks."
+                "Playlist ready. Add patterns and audio clips, then double-click a pattern to edit it."
                     .to_string(),
             ),
-            keyboard_octave: 4,
-            held_musical_keys: [false; 128],
+            patterns: vec![demo_pattern],
+            selected_pattern_id: Some(1),
+            next_pattern_id: 2,
+            pattern_name_input: "Pattern 2".to_string(),
+            pattern_part_name_input: "MIDI Pattern 1".to_string(),
+            pattern_track_idx: 1,
+            pattern_status_message: None,
             meter_l: 0.0,
             meter_r: 0.0,
             telemetry: AudioTelemetry::default(),
@@ -198,9 +268,9 @@ impl DawApp {
 
         // Send initial state to audio thread
         app.load_current_clip_into_engine();
-        app.load_current_midi_clip_into_engine();
         app.sync_arrangement_with_engine();
-        app.sync_synth_params();
+        app.sync_pattern_arrangement_with_engine();
+        app.persist_settings();
         app.send_command(AudioCommand::SetVolume(app.volume));
         app.send_command(AudioCommand::SetLooping(app.looping));
         app.send_command(AudioCommand::SetPlaybackSource(app.playback_source));
@@ -240,37 +310,311 @@ impl DawApp {
         }
     }
 
-    fn load_current_midi_clip_into_engine(&mut self) {
-        self.send_command(AudioCommand::LoadMidiClip(Arc::new(
-            self.active_midi_clip.clone(),
-        )));
-    }
-
     fn sync_arrangement_with_engine(&mut self) {
         self.mark_project_modified();
         let arr = Arc::new(self.arrangement.clone());
         self.send_command(AudioCommand::UpdateArrangement(arr));
     }
 
-    fn sync_synth_params(&mut self) {
-        self.mark_project_modified();
-        self.send_command(AudioCommand::SetSynthParams {
-            waveform: self.synth_waveform,
-            attack: self.synth_attack,
-            decay: self.synth_decay,
-            sustain: self.synth_sustain,
-            release: self.synth_release,
-            cutoff: self.synth_cutoff,
-        });
+    fn sync_pattern_arrangement_with_engine(&mut self) {
+        let pattern_arrangement = self
+            .selected_pattern_id
+            .and_then(|id| self.patterns.iter().find(|pattern| pattern.id == id))
+            .map(|pattern| pattern.to_arrangement(self.time_sig_num))
+            .unwrap_or_else(|| Arrangement::new(4));
+        self.send_command(AudioCommand::UpdatePatternArrangement(Arc::new(
+            pattern_arrangement,
+        )));
+    }
 
-        // Persist parameters and mixer states to settings.toml
+    fn select_pattern_part(&mut self, pattern_id: u64, part_idx: usize) {
+        let Some(midi_clip) = self
+            .patterns
+            .iter()
+            .find(|pattern| pattern.id == pattern_id)
+            .and_then(|pattern| pattern.parts.get(part_idx))
+            .map(|part| part.midi_clip.clone())
+        else {
+            return;
+        };
+        self.selected_pattern_id = Some(pattern_id);
+        self.editing_pattern_id = Some(pattern_id);
+        self.editing_pattern_part_idx = part_idx;
+        self.editing_arrangement_clip_id = None;
+        self.active_midi_clip = midi_clip;
+        self.pattern_part_name_input = self.active_midi_clip.name.clone();
+        self.sync_pattern_arrangement_with_engine();
+    }
+
+    fn open_pattern_view(&mut self, pattern_id: u64) {
+        if let Some(pattern) = self.patterns.iter().find(|pattern| pattern.id == pattern_id) {
+            self.pattern_name_input = pattern.name.clone();
+            self.selected_pattern_id = Some(pattern_id);
+            self.active_view = ActiveView::Pattern;
+            self.sync_pattern_arrangement_with_engine();
+        }
+    }
+
+    fn open_pattern_part_in_piano_roll(&mut self, pattern_id: u64, part_idx: usize) {
+        self.select_pattern_part(pattern_id, part_idx);
+        self.active_view = ActiveView::PianoRoll;
+    }
+
+    fn commit_active_midi_clip(&mut self) {
+        if let Some(pattern_id) = self.editing_pattern_id {
+            if let Some(pattern) = self
+                .patterns
+                .iter_mut()
+                .find(|pattern| pattern.id == pattern_id)
+            {
+                if let Some(part) = pattern.parts.get_mut(self.editing_pattern_part_idx) {
+                    part.midi_clip = self.active_midi_clip.clone();
+                    pattern.length_beats =
+                        pattern.length_beats.max(self.active_midi_clip.length_beats);
+                    for clip in self
+                        .arrangement
+                        .clips
+                        .iter_mut()
+                        .filter(|clip| clip.pattern_id == Some(pattern_id))
+                    {
+                        clip.length_beats = clip.length_beats.max(pattern.length_beats);
+                    }
+                }
+            }
+            self.sync_pattern_arrangement_with_engine();
+            self.sync_arrangement_with_engine();
+        } else if let Some(clip_id) = self.editing_arrangement_clip_id {
+            if let Some(clip) = self.arrangement.find_clip_mut(clip_id) {
+                clip.length_beats = self.active_midi_clip.length_beats;
+                clip.midi_clip = Some(self.active_midi_clip.clone());
+            }
+            self.sync_arrangement_with_engine();
+        } else {
+            self.mark_project_modified();
+        }
+    }
+
+    fn create_pattern_from_midi_clip(&mut self) {
+        let mut pattern = MidiPattern::new(self.next_pattern_id, self.pattern_name_input.trim());
+        if pattern.name.is_empty() {
+            pattern.name = format!("Pattern {}", self.next_pattern_id);
+        }
+        match pattern.add_part(self.pattern_track_idx, self.active_midi_clip.clone()) {
+            Ok(()) => {
+                self.next_pattern_id = self.next_pattern_id.saturating_add(1);
+                self.selected_pattern_id = Some(pattern.id);
+                self.editing_pattern_id = Some(pattern.id);
+                self.editing_pattern_part_idx = 0;
+                self.pattern_name_input = format!("Pattern {}", self.next_pattern_id);
+                self.patterns.push(pattern);
+                self.pattern_part_name_input = self.active_midi_clip.name.clone();
+                self.sync_pattern_arrangement_with_engine();
+                self.mark_project_modified();
+                self.pattern_status_message =
+                    Some("Created a pattern from the active MIDI clip.".into());
+            }
+            Err(error) => self.pattern_status_message = Some(error),
+        }
+    }
+
+    fn add_midi_clip_to_selected_pattern(&mut self) {
+        let Some(pattern_id) = self.selected_pattern_id else {
+            self.pattern_status_message = Some("Create or select a pattern first.".into());
+            return;
+        };
+        let mut midi_clip = self.active_midi_clip.clone();
+        let part_name = self.pattern_part_name_input.trim();
+        if !part_name.is_empty() {
+            midi_clip.name = part_name.to_string();
+        }
+        let (part_idx, updated_length) = {
+            let Some(pattern) = self
+                .patterns
+                .iter_mut()
+                .find(|pattern| pattern.id == pattern_id)
+            else {
+                self.pattern_status_message = Some("The selected pattern no longer exists.".into());
+                return;
+            };
+            if let Err(error) = pattern.add_part(self.pattern_track_idx, midi_clip) {
+                self.pattern_status_message = Some(error);
+                return;
+            }
+            (pattern.parts.len() - 1, pattern.length_beats)
+        };
+        for clip in self
+            .arrangement
+            .clips
+            .iter_mut()
+            .filter(|clip| clip.pattern_id == Some(pattern_id))
+        {
+            clip.length_beats = clip.length_beats.max(updated_length);
+        }
+        self.sync_pattern_arrangement_with_engine();
+        self.sync_arrangement_with_engine();
+        self.select_pattern_part(pattern_id, part_idx);
+        self.mark_project_modified();
+        self.pattern_status_message =
+            Some("Added the active MIDI clip as a MIDI pattern.".into());
+    }
+
+    fn add_empty_midi_pattern_to_selected(&mut self) {
+        let Some(pattern_id) = self.selected_pattern_id else {
+            self.pattern_status_message = Some("Create or select a pattern first.".into());
+            return;
+        };
+        let track_idx = self.pattern_track_idx;
+        let Some(pattern) = self
+            .patterns
+            .iter_mut()
+            .find(|pattern| pattern.id == pattern_id)
+        else {
+            self.pattern_status_message = Some("The selected pattern no longer exists.".into());
+            return;
+        };
+        let part_idx = pattern.parts.len();
+        let fallback_name = format!("MIDI Pattern {}", part_idx + 1);
+        let part_name = if self.pattern_part_name_input.trim().is_empty() {
+            fallback_name
+        } else {
+            self.pattern_part_name_input.trim().to_string()
+        };
+        let midi_clip = MidiClip::new(&part_name, pattern.length_beats);
+        if let Err(error) = pattern.add_part(track_idx, midi_clip) {
+            self.pattern_status_message = Some(error);
+            return;
+        }
+        self.select_pattern_part(pattern_id, part_idx);
+        self.mark_project_modified();
+        self.pattern_part_name_input = format!("MIDI Pattern {}", part_idx + 2);
+        self.pattern_status_message =
+            Some(format!("Added MIDI pattern '{part_name}' to the selected pattern."));
+    }
+
+    fn rename_selected_midi_pattern(&mut self) {
+        let Some(pattern_id) = self.editing_pattern_id else {
+            self.pattern_status_message = Some("Select a MIDI pattern in the Piano Roll first.".into());
+            return;
+        };
+        let name = self.pattern_part_name_input.trim().to_string();
+        if name.is_empty() {
+            self.pattern_status_message = Some("A MIDI pattern name cannot be empty.".into());
+            return;
+        }
+        let Some(part) = self
+            .patterns
+            .iter_mut()
+            .find(|pattern| pattern.id == pattern_id)
+            .and_then(|pattern| pattern.parts.get_mut(self.editing_pattern_part_idx))
+        else {
+            self.pattern_status_message = Some("The selected MIDI pattern no longer exists.".into());
+            return;
+        };
+        part.midi_clip.name = name.clone();
+        self.active_midi_clip.name = name.clone();
+        self.sync_pattern_arrangement_with_engine();
+        self.mark_project_modified();
+        self.pattern_status_message = Some(format!("Renamed MIDI pattern to '{name}'."));
+    }
+
+    fn place_selected_pattern_in_playlist(&mut self) {
+        let Some(pattern) = self
+            .selected_pattern_id
+            .and_then(|id| self.patterns.iter().find(|pattern| pattern.id == id))
+        else {
+            self.pattern_status_message = Some("Create or select a pattern first.".into());
+            return;
+        };
+        let start_beat = self
+            .arrangement_state
+            .snap_grid
+            .snap(self.telemetry.total_beats);
+        match pattern.add_to_playlist(&mut self.arrangement, start_beat, self.time_sig_num) {
+            Ok(clip_id) => {
+                self.arrangement_state.selected_clip_id = Some(clip_id);
+                self.sync_arrangement_with_engine();
+                self.active_view = ActiveView::Arrangement;
+                self.pattern_status_message =
+                    Some("Placed pattern in the Playlist.".into());
+            }
+            Err(error) => self.pattern_status_message = Some(error),
+        }
+    }
+
+    fn create_pattern_in_playlist(&mut self) {
+        let mut pattern = MidiPattern::new(self.next_pattern_id, self.pattern_name_input.trim());
+        if pattern.name.is_empty() {
+            pattern.name = format!("Pattern {}", self.next_pattern_id);
+        }
+        let part_name = if self.pattern_part_name_input.trim().is_empty() {
+            "MIDI Pattern 1".to_string()
+        } else {
+            self.pattern_part_name_input.trim().to_string()
+        };
+        let midi_clip = MidiClip::new(part_name, 4.0);
+        if let Err(error) = pattern.add_part(self.pattern_track_idx, midi_clip) {
+            self.pattern_status_message = Some(error);
+            return;
+        }
+        let start_beat = self
+            .arrangement_state
+            .snap_grid
+            .snap(self.telemetry.total_beats);
+        let clip_id = match pattern.add_to_playlist(
+            &mut self.arrangement,
+            start_beat,
+            self.time_sig_num,
+        ) {
+            Ok(id) => id,
+            Err(error) => {
+                self.pattern_status_message = Some(error);
+                return;
+            }
+        };
+        self.next_pattern_id = self.next_pattern_id.saturating_add(1);
+        self.pattern_name_input = format!("Pattern {}", self.next_pattern_id);
+        self.selected_pattern_id = Some(pattern.id);
+        self.patterns.push(pattern);
+        self.arrangement_state.selected_clip_id = Some(clip_id);
+        self.sync_pattern_arrangement_with_engine();
+        self.sync_arrangement_with_engine();
+        self.pattern_status_message =
+            Some("Created a Playlist pattern. Double-click it to edit its MIDI.".into());
+    }
+
+    fn place_active_audio_in_playlist(&mut self) {
+        let Some(clip) = self.active_clip.clone() else {
+            self.clip_status_message =
+                Some("Load a WAV or MP3 file before placing it in the Playlist.".into());
+            return;
+        };
+        let start_beat = self
+            .arrangement_state
+            .snap_grid
+            .snap(self.telemetry.total_beats);
+        let length_beats = clip.duration_seconds() as f64 * self.bpm / 60.0;
+        let name = clip.name.clone();
+        self.arrangement.add_clip(ArrangementClip::new_audio(
+            0,
+            name,
+            0,
+            start_beat,
+            length_beats,
+            Arc::new(clip),
+            (240, 140, 40),
+        ));
+        self.sync_arrangement_with_engine();
+        self.active_view = ActiveView::Arrangement;
+        self.clip_status_message = Some("Placed audio clip in the Playlist.".into());
+    }
+
+    fn persist_settings(&mut self) {
+        self.mark_project_modified();
+        self.save_settings();
+    }
+
+    fn save_settings(&self) {
         let settings = DawSettings {
-            waveform: self.synth_waveform,
-            attack: self.synth_attack,
-            decay: self.synth_decay,
-            sustain: self.synth_sustain,
-            release: self.synth_release,
-            cutoff: self.synth_cutoff,
             volume: self.volume,
             bpm: self.bpm,
             track_volumes: [
@@ -295,8 +639,8 @@ impl DawApp {
         self.project_status_message = Some("Unsaved changes · Ctrl+S to save".to_string());
     }
 
-    fn load_wav_from_path(&mut self, path: PathBuf) {
-        match AudioClip::from_wav_file(&path) {
+    fn load_audio_from_path(&mut self, path: PathBuf) {
+        match AudioClip::from_audio_file(&path) {
             Ok(clip) => {
                 self.mark_project_modified();
                 let name = clip.name.clone();
@@ -308,7 +652,7 @@ impl DawApp {
                 self.load_current_clip_into_engine();
             }
             Err(err) => {
-                self.clip_status_message = Some(format!("Failed to load WAV: {err}"));
+                self.clip_status_message = Some(format!("Failed to load audio: {err}"));
             }
         }
     }
@@ -324,20 +668,27 @@ impl DawApp {
             playback_source: self.playback_source,
             metronome_enabled: self.metronome_enabled,
             metronome_volume: self.metronome_volume,
-            synth: SynthProject {
-                waveform: self.synth_waveform,
-                attack: self.synth_attack,
-                decay: self.synth_decay,
-                sustain: self.synth_sustain,
-                release: self.synth_release,
-                cutoff: self.synth_cutoff,
-            },
             active_midi_clip: &self.active_midi_clip,
             active_audio_clip: self.active_clip.as_ref(),
             tracks: &self.track_strips,
             effects: &self.track_effects,
             arrangement: &self.arrangement,
+            patterns: &self.patterns,
+            selected_pattern_id: self.selected_pattern_id,
         })
+    }
+
+    fn capture_render_config(&self) -> OfflineRenderConfig {
+        OfflineRenderConfig {
+            bpm: self.bpm,
+            time_signature: [self.time_sig_num, self.time_sig_den],
+            master_volume: self.volume,
+            master_muted: self.muted,
+            active_audio_clip: self.active_clip.clone(),
+            tracks: self.track_strips,
+            effects: self.track_effects,
+            arrangement: self.arrangement.clone(),
+        }
     }
 
     fn has_pending_file_operation(&self) -> bool {
@@ -346,6 +697,7 @@ impl DawApp {
             || self.midi_export_rx.is_some()
             || self.project_open_rx.is_some()
             || self.project_save_rx.is_some()
+            || self.export_wav_rx.is_some()
     }
 
     fn open_project_dialog(&mut self, frame: &eframe::Frame) {
@@ -488,6 +840,62 @@ impl DawApp {
         });
     }
 
+    fn export_wav_dialog(&mut self, frame: &eframe::Frame) {
+        if self.export_wav_rx.is_some() {
+            return;
+        }
+        let render_config = self.capture_render_config();
+        let (tx, rx) = channel();
+        self.export_wav_rx = Some(rx);
+        self.export_status_message =
+            Some("Choose a destination for the WAV mixdown...".to_string());
+        let dialog = rfd::FileDialog::new()
+            .add_filter("WAV Audio", &["wav"])
+            .set_file_name("Oxide-Mixdown.wav")
+            .set_title("Export WAV Mixdown")
+            .set_parent(frame);
+        std::thread::spawn(move || {
+            let result = dialog
+                .save_file()
+                .map(|mut path| {
+                    if path.extension().and_then(|extension| extension.to_str()) != Some("wav") {
+                        path.set_extension("wav");
+                    }
+                    render_to_wav(render_config, &path).map(|()| path)
+                })
+                .transpose();
+            let _ = tx.send(result);
+        });
+    }
+
+    fn export_wav_to_path(&mut self) {
+        if self.export_wav_rx.is_some() {
+            return;
+        }
+        let mut path = PathBuf::from(self.export_path_input.trim());
+        if path.as_os_str().is_empty() {
+            self.export_status_message = Some("Enter a WAV output path.".to_string());
+            return;
+        }
+        if path.extension().and_then(|extension| extension.to_str()) != Some("wav") {
+            path.set_extension("wav");
+            self.export_path_input = path.to_string_lossy().to_string();
+        }
+        if path.exists() {
+            self.export_status_message =
+                Some("That WAV file already exists; choose a different path or use Export WAV… to confirm overwrite.".to_string());
+            return;
+        }
+        let render_config = self.capture_render_config();
+        let (tx, rx) = channel();
+        self.export_wav_rx = Some(rx);
+        self.export_status_message = Some("Rendering WAV mixdown...".to_string());
+        std::thread::spawn(move || {
+            let result = render_to_wav(render_config, &path).map(|()| Some(path));
+            let _ = tx.send(result);
+        });
+    }
+
     fn import_midi_from_path(&mut self) {
         if self.midi_import_rx.is_some() {
             return;
@@ -567,15 +975,19 @@ impl DawApp {
         self.playback_source = project.playback_source;
         self.metronome_enabled = project.metronome_enabled;
         self.metronome_volume = project.metronome_volume;
-        self.synth_waveform = project.synth.waveform;
-        self.synth_attack = project.synth.attack;
-        self.synth_decay = project.synth.decay;
-        self.synth_sustain = project.synth.sustain;
-        self.synth_release = project.synth.release;
-        self.synth_cutoff = project.synth.cutoff;
         self.active_midi_clip = project.active_midi_clip;
         self.active_clip = project.active_audio_clip;
         self.arrangement = project.arrangement;
+        self.patterns = project.patterns;
+        self.selected_pattern_id = project.selected_pattern_id;
+        self.next_pattern_id = self
+            .patterns
+            .iter()
+            .map(|pattern| pattern.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+            .max(1);
         self.track_effects = std::array::from_fn(|index| project.tracks[index].effects);
         for (index, saved_track) in project.tracks.iter().enumerate() {
             let strip = &mut self.track_strips[index];
@@ -588,6 +1000,8 @@ impl DawApp {
         }
         self.arrangement_state.selected_clip_id = None;
         self.editing_arrangement_clip_id = None;
+        self.editing_pattern_id = None;
+        self.editing_pattern_part_idx = 0;
         self.project_path = Some(path.clone());
         self.project_path_input = path.to_string_lossy().to_string();
         self.project_revision = self.project_revision.wrapping_add(1);
@@ -598,9 +1012,9 @@ impl DawApp {
         } else {
             self.send_command(AudioCommand::UnloadClip);
         }
-        self.load_current_midi_clip_into_engine();
         self.sync_arrangement_with_engine();
-        self.sync_synth_params();
+        self.sync_pattern_arrangement_with_engine();
+        self.save_settings();
         self.send_command(AudioCommand::SetVolume(self.volume));
         self.send_command(AudioCommand::Mute(self.muted));
         self.send_command(AudioCommand::SetLooping(self.looping));
@@ -689,19 +1103,19 @@ impl DawApp {
         if let Some(rx) = &self.file_dialog_rx {
             match rx.try_recv() {
                 Ok(Some(path)) => {
-                    self.load_wav_from_path(path);
+                    self.load_audio_from_path(path);
                     self.file_dialog_rx = None;
                 }
                 Ok(None) => {
                     self.file_dialog_rx = None;
                     self.clip_status_message = Some(
-                        "No file was selected; the chooser was cancelled or unavailable. You can enter a WAV path below.".to_string(),
+                        "No file was selected; the chooser was cancelled or unavailable. You can enter an audio path below.".to_string(),
                     );
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.file_dialog_rx = None;
                     self.clip_status_message =
-                        Some("WAV file chooser stopped before it could finish.".to_string());
+                        Some("Audio file chooser stopped before it could finish.".to_string());
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -719,15 +1133,8 @@ impl DawApp {
                             self.bpm = bpm;
                             self.clock.bpm = bpm;
                             self.send_command(AudioCommand::SetBpm(bpm));
-                            self.sync_synth_params();
-                            self.load_current_midi_clip_into_engine();
-                            self.mark_project_modified();
-                            if let Some(clip_id) = self.editing_arrangement_clip_id {
-                                if let Some(arr_clip) = self.arrangement.find_clip_mut(clip_id) {
-                                    arr_clip.midi_clip = Some(self.active_midi_clip.clone());
-                                    self.sync_arrangement_with_engine();
-                                }
-                            }
+                            self.persist_settings();
+                            self.commit_active_midi_clip();
                             self.midi_status_message = Some(format!(
                                 "Imported '{name}' ({note_count} notes, {bpm:.1} BPM)."
                             ));
@@ -838,15 +1245,41 @@ impl DawApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+
+        if let Some(rx) = &self.export_wav_rx {
+            match rx.try_recv() {
+                Ok(Ok(Some(path))) => {
+                    self.export_wav_rx = None;
+                    self.export_path_input = path.to_string_lossy().to_string();
+                    self.export_status_message =
+                        Some(format!("WAV mixdown exported to {}.", path.display()));
+                }
+                Ok(Ok(None)) => {
+                    self.export_wav_rx = None;
+                    self.export_status_message =
+                        Some("No WAV destination was selected; the chooser was cancelled or unavailable.".to_string());
+                }
+                Ok(Err(error)) => {
+                    self.export_wav_rx = None;
+                    self.export_status_message = Some(format!("WAV export failed: {error}"));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.export_wav_rx = None;
+                    self.export_status_message =
+                        Some("WAV export stopped before it could finish.".to_string());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
     }
 
-    fn open_wav_dialog(&mut self, frame: &eframe::Frame) {
+    fn open_audio_dialog(&mut self, frame: &eframe::Frame) {
         let (tx, rx) = channel();
         self.file_dialog_rx = Some(rx);
         self.clip_status_message = Some("Opening file chooser...".to_string());
 
         let dialog = rfd::FileDialog::new()
-            .add_filter("WAV Audio", &["wav", "WAV", "wave"])
+            .add_filter("Audio", &["wav", "wave", "mp3"])
             .set_title("Select Audio File")
             .set_parent(frame);
 
@@ -946,81 +1379,8 @@ impl DawApp {
                 self.bpm = calculated_bpm;
                 self.clock.bpm = calculated_bpm;
                 self.send_command(AudioCommand::SetBpm(calculated_bpm));
-                self.sync_synth_params();
+                self.persist_settings();
             }
-        }
-    }
-
-    /// Captures computer keyboard keys for musical typing when not editing a text input
-    fn handle_musical_typing(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
-            return;
-        }
-
-        // Octave shifting with Z and X
-        if ctx.input(|i| i.key_pressed(egui::Key::Z)) {
-            self.keyboard_octave = (self.keyboard_octave - 1).clamp(1, 7);
-            self.midi_status_message = Some(format!(
-                "Octave shifted down to Octave {}",
-                self.keyboard_octave
-            ));
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::X)) {
-            self.keyboard_octave = (self.keyboard_octave + 1).clamp(1, 7);
-            self.midi_status_message = Some(format!(
-                "Octave shifted up to Octave {}",
-                self.keyboard_octave
-            ));
-        }
-
-        let base_pitch = ((self.keyboard_octave as i32 + 1) * 12).clamp(0, 115) as u8;
-
-        let key_map = [
-            (egui::Key::A, 0),  // C
-            (egui::Key::W, 1),  // C#
-            (egui::Key::S, 2),  // D
-            (egui::Key::E, 3),  // D#
-            (egui::Key::D, 4),  // E
-            (egui::Key::F, 5),  // F
-            (egui::Key::T, 6),  // F#
-            (egui::Key::G, 7),  // G
-            (egui::Key::Y, 8),  // G#
-            (egui::Key::H, 9),  // A
-            (egui::Key::U, 10), // A#
-            (egui::Key::J, 11), // B
-            (egui::Key::K, 12), // C +1 Oct
-            (egui::Key::O, 13), // C# +1 Oct
-            (egui::Key::L, 14), // D +1 Oct
-            (egui::Key::P, 15), // D# +1 Oct
-        ];
-
-        let mut note_on_to_send = Vec::new();
-        let mut note_off_to_send = Vec::new();
-
-        ctx.input(|i| {
-            for &(key, semitone) in &key_map {
-                let pitch = (base_pitch + semitone).clamp(0, 127);
-                let is_down = i.key_down(key);
-                let was_down = self.held_musical_keys[pitch as usize];
-
-                if is_down && !was_down {
-                    note_on_to_send.push(pitch);
-                } else if !is_down && was_down {
-                    note_off_to_send.push(pitch);
-                }
-            }
-        });
-
-        for pitch in note_on_to_send {
-            self.held_musical_keys[pitch as usize] = true;
-            self.send_command(AudioCommand::LiveNoteOn {
-                pitch,
-                velocity: 105,
-            });
-        }
-        for pitch in note_off_to_send {
-            self.held_musical_keys[pitch as usize] = false;
-            self.send_command(AudioCommand::LiveNoteOff { pitch });
         }
     }
 }
@@ -1028,7 +1388,6 @@ impl DawApp {
 impl eframe::App for DawApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.poll_telemetry();
-        self.handle_musical_typing(ui.ctx());
         let shortcuts = if ui.ctx().egui_wants_keyboard_input() {
             (false, false, false, false, false, false, false, false)
         } else {
@@ -1077,12 +1436,12 @@ impl eframe::App for DawApp {
             self.active_view = ActiveView::Timeline;
         }
 
-        // Drag & Drop WAV files
+        // Drag and drop supported audio files.
         let dropped_files = ui.ctx().input(|i| i.raw.dropped_files.clone());
         for file in dropped_files {
             let path = file.path().to_path_buf();
             if path.exists() {
-                self.load_wav_from_path(path);
+                self.load_audio_from_path(path);
                 break;
             }
         }
@@ -1110,20 +1469,6 @@ impl eframe::App for DawApp {
                 } else if let Some(err) = &self.engine_error {
                     ui.colored_label(egui::Color32::RED, format!("Audio Error: {err}"));
                 }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Active Voices: {} / 32",
-                            self.telemetry.active_voices
-                        ))
-                        .color(if self.telemetry.active_voices > 0 {
-                            egui::Color32::from_rgb(0, 240, 180)
-                        } else {
-                            egui::Color32::from_rgb(160, 170, 180)
-                        }),
-                    );
-                });
             });
             ui.horizontal(|ui| {
                 ui.menu_button("File", |ui| {
@@ -1140,7 +1485,12 @@ impl eframe::App for DawApp {
                         ui.close();
                     }
                     ui.separator();
-                    ui.label("Use a path if the system chooser is unavailable:");
+                    if ui.button("Export WAV Mixdown…").clicked() {
+                        self.export_wav_dialog(frame);
+                        ui.close();
+                    }
+                    ui.separator();
+                    ui.label("Project path (chooser fallback):");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.project_path_input)
                             .desired_width(300.0)
@@ -1156,6 +1506,17 @@ impl eframe::App for DawApp {
                             ui.close();
                         }
                     });
+                    ui.separator();
+                    ui.label("WAV output path (44.1 kHz, stereo, 16-bit PCM):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.export_path_input)
+                            .desired_width(300.0)
+                            .hint_text("/path/to/mixdown.wav"),
+                    );
+                    if ui.button("Render WAV to Path").clicked() {
+                        self.export_wav_to_path();
+                        ui.close();
+                    }
                 });
                 ui.separator();
                 ui.label(
@@ -1175,6 +1536,15 @@ impl eframe::App for DawApp {
                         ui.label(egui::RichText::new(message).small().color(color));
                     });
                 }
+                if let Some(message) = &self.export_status_message {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(message)
+                                .small()
+                                .color(egui::Color32::from_rgb(130, 205, 235)),
+                        );
+                    });
+                }
             });
             ui.add_space(3.0);
         });
@@ -1189,7 +1559,7 @@ impl eframe::App for DawApp {
                 ui.group(|ui| {
                     ui.colored_label(
                         egui::Color32::from_rgb(0, 220, 180),
-                        "📂 Drop your WAV file here to load into timeline!",
+                        "📂 Drop a WAV or MP3 file here to load into timeline!",
                     );
                 });
                 ui.add_space(3.0);
@@ -1268,7 +1638,7 @@ impl eframe::App for DawApp {
                     if ui.add(bpm_drag).changed() {
                         self.clock.bpm = self.bpm;
                         self.send_command(AudioCommand::SetBpm(self.bpm));
-                        self.sync_synth_params();
+                        self.persist_settings();
                     }
 
                     if ui.button("TAP").clicked() {
@@ -1305,6 +1675,31 @@ impl eframe::App for DawApp {
                         self.mark_project_modified();
                     }
 
+                    ui.separator();
+
+                    ui.label("Master Output");
+                    let master_db = if self.volume > 1e-4 {
+                        20.0 * self.volume.log10()
+                    } else {
+                        -60.0
+                    };
+                    if ui
+                        .add_sized(
+                            [110.0, 24.0],
+                            egui::Slider::new(&mut self.volume, 0.0..=1.0)
+                                .show_value(false),
+                        )
+                        .on_hover_text("Master output level; separate from the metronome and pattern volumes")
+                        .changed()
+                    {
+                        self.send_command(AudioCommand::SetVolume(self.volume));
+                        self.persist_settings();
+                    }
+                    ui.label(format!("{master_db:.1} dB"));
+
+                    ui.separator();
+                    ui.label("Project Mute");
+
                     // Mute
                     let mute_text = if self.muted { "🔇 Muted" } else { "🔊 Mute" };
                     if ui.selectable_label(self.muted, mute_text).clicked() {
@@ -1327,6 +1722,21 @@ impl eframe::App for DawApp {
                     .clicked()
                 {
                     self.active_view = ActiveView::Arrangement;
+                }
+                if self
+                    .selected_pattern_id
+                    .and_then(|id| self.patterns.iter().find(|pattern| pattern.id == id))
+                    .is_some()
+                    && ui
+                        .selectable_label(
+                            self.active_view == ActiveView::Pattern,
+                            "🧩 Pattern",
+                        )
+                        .clicked()
+                {
+                    if let Some(pattern_id) = self.selected_pattern_id {
+                        self.open_pattern_view(pattern_id);
+                    }
                 }
                 if ui
                     .selectable_label(
@@ -1364,9 +1774,11 @@ impl eframe::App for DawApp {
 
                 ui.separator();
                 ui.label(
-                    egui::RichText::new("⌨ Musical Typing: [A..K] = Notes, [Z/X] = Octave")
-                        .small()
-                        .color(egui::Color32::from_rgb(180, 200, 220)),
+                    egui::RichText::new(
+                        "MIDI notes can be edited and exported; playback requires an instrument.",
+                    )
+                    .small()
+                    .color(egui::Color32::from_rgb(180, 200, 220)),
                 );
             });
 
@@ -1376,7 +1788,7 @@ impl eframe::App for DawApp {
             if self.active_view == ActiveView::Arrangement || self.active_view == ActiveView::Split {
                 ui.group(|ui| {
                     ui.horizontal(|ui| {
-                        ui.heading("🎼 Multi-Lane Arrangement");
+                        ui.heading("🎼 Playlist");
                         ui.separator();
 
                         // Snap Grid Dropdown
@@ -1442,12 +1854,11 @@ impl eframe::App for DawApp {
 
                         // Action Buttons
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("✨ Load Demo Song").clicked() {
-                                let sr = self.engine.as_ref().map(|e| e.sample_rate).unwrap_or(44100);
-                                self.arrangement = Arrangement::create_demo_project(sr);
+                            if ui.button("✨ Load MIDI Demo").clicked() {
+                                self.arrangement = Arrangement::create_demo_project(44_100);
                                 self.sync_arrangement_with_engine();
                                 self.arrangement_status_message =
-                                    Some("Loaded 16-bar multi-track demo arrangement.".to_string());
+                                    Some("Loaded a 16-bar MIDI-only demo arrangement.".to_string());
                             }
 
                             if let Some(clip_id) = self.arrangement_state.selected_clip_id {
@@ -1471,55 +1882,24 @@ impl eframe::App for DawApp {
                                             if let Some(midi) = &clip.midi_clip {
                                                 self.active_midi_clip = midi.clone();
                                                 self.editing_arrangement_clip_id = Some(clip.id);
+                                                self.editing_pattern_id = None;
                                                 self.active_view = ActiveView::PianoRoll;
-                                                self.load_current_midi_clip_into_engine();
                                             }
+                                        }
+                                    } else if clip.kind == ArrangementClipKind::Pattern
+                                        && ui.button("✏ Edit Pattern").clicked()
+                                    {
+                                        if let Some(pattern_id) = clip.pattern_id {
+                                            self.open_pattern_view(pattern_id);
                                         }
                                     }
                                 }
                             }
 
-                            if ui.button("➕ Add MIDI Clip").clicked() {
-                                let new_midi = MidiClip::new("New Synth Pattern", 16.0);
-                                let cur_beat = (self.telemetry.playhead_frame as f64
-                                    / self.clock.frames_per_beat())
-                                .floor();
-                                let snapped_beat = self.arrangement_state.snap_grid.snap(cur_beat);
-                                let new_id = self.arrangement.add_clip(ArrangementClip::new_midi(
-                                    0,
-                                    "Synth Pattern",
-                                    1, // Track 1: Synth Lead
-                                    snapped_beat,
-                                    new_midi,
-                                    (0, 210, 220),
-                                ));
-                                self.arrangement_state.selected_clip_id = Some(new_id);
-                                self.sync_arrangement_with_engine();
-                                self.arrangement_status_message =
-                                    Some("Added new MIDI clip to Track 1.".to_string());
+                            if ui.button("➕ Add Pattern").clicked() {
+                                self.create_pattern_in_playlist();
                             }
 
-                            if ui.button("➕ Add Beat Loop").clicked() {
-                                let sr = self.engine.as_ref().map(|e| e.sample_rate).unwrap_or(44100);
-                                let demo_audio = Arc::new(AudioClip::generate_demo_loop(sr));
-                                let cur_beat = (self.telemetry.playhead_frame as f64
-                                    / self.clock.frames_per_beat())
-                                .floor();
-                                let snapped_beat = self.arrangement_state.snap_grid.snap(cur_beat);
-                                let new_id = self.arrangement.add_clip(ArrangementClip::new_audio(
-                                    0,
-                                    "Drum Loop",
-                                    0, // Track 0: Drums & Audio
-                                    snapped_beat,
-                                    16.0,
-                                    demo_audio,
-                                    (240, 140, 40),
-                                ));
-                                self.arrangement_state.selected_clip_id = Some(new_id);
-                                self.sync_arrangement_with_engine();
-                                self.arrangement_status_message =
-                                    Some("Added Drum Loop to Track 0.".to_string());
-                            }
                         });
                     });
 
@@ -1542,6 +1922,7 @@ impl eframe::App for DawApp {
                                 &mut self.arrangement_state,
                                 &self.clock,
                                 &self.tracks,
+                                &self.patterns,
                                 &mut self.track_strips,
                                 self.telemetry.playhead_frame,
                             )
@@ -1553,6 +1934,16 @@ impl eframe::App for DawApp {
                             }
                             if let Some(clip_id) = out.selected_clip_id {
                                 self.arrangement_state.selected_clip_id = Some(clip_id);
+                                if let Some(pattern_id) = self
+                                    .arrangement
+                                    .find_clip(clip_id)
+                                    .and_then(|clip| clip.pattern_id)
+                                {
+                                    if self.selected_pattern_id != Some(pattern_id) {
+                                        self.selected_pattern_id = Some(pattern_id);
+                                        self.sync_pattern_arrangement_with_engine();
+                                    }
+                                }
                             }
                             if let Some(clip_id) = out.open_editor_clip_id {
                                 let clip_info = self.arrangement.find_clip(clip_id).map(|c| {
@@ -1561,18 +1952,31 @@ impl eframe::App for DawApp {
                                         c.name.clone(),
                                         c.midi_clip.clone(),
                                         c.audio_clip.clone(),
+                                        c.pattern_id,
                                     )
                                 });
-                                if let Some((kind, name, midi_opt, audio_opt)) = clip_info {
+                                if let Some((kind, name, midi_opt, audio_opt, pattern_id)) = clip_info {
                                     match kind {
                                         ArrangementClipKind::Midi => {
                                             if let Some(midi) = midi_opt {
                                                 self.active_midi_clip = midi;
                                                 self.editing_arrangement_clip_id = Some(clip_id);
+                                                self.editing_pattern_id = None;
                                                 self.active_view = ActiveView::PianoRoll;
-                                                self.load_current_midi_clip_into_engine();
                                                 self.arrangement_status_message = Some(format!(
                                                     "Opened '{name}' in Piano Roll."
+                                                ));
+                                            }
+                                        }
+                                        ArrangementClipKind::Pattern => {
+                                            if let Some(pattern_id) = pattern_id {
+                                                self.select_pattern_part(
+                                                    pattern_id,
+                                                    out.open_editor_pattern_part_idx.unwrap_or(0),
+                                                );
+                                                self.active_view = ActiveView::Pattern;
+                                                self.arrangement_status_message = Some(format!(
+                                                    "Opened '{name}' pattern view."
                                                 ));
                                             }
                                         }
@@ -1606,12 +2010,346 @@ impl eframe::App for DawApp {
                 ui.add_space(4.0);
             }
 
+            if self.active_view == ActiveView::Pattern {
+                ui.group(|ui| {
+                    if let Some(pattern) = self
+                        .selected_pattern_id
+                        .and_then(|id| self.patterns.iter().find(|pattern| pattern.id == id))
+                        .cloned()
+                    {
+                        ui.horizontal(|ui| {
+                            ui.heading(format!("Pattern · {}", pattern.name));
+                            if ui.button("← Playlist").clicked() {
+                                self.active_view = ActiveView::Arrangement;
+                            }
+                            ui.separator();
+                            if ui
+                                .selectable_label(
+                                    self.playback_source == PlaybackSource::Playlist,
+                                    "Play Playlist",
+                                )
+                                .clicked()
+                            {
+                                self.playback_source = PlaybackSource::Playlist;
+                                self.send_command(AudioCommand::SetPlaybackSource(
+                                    self.playback_source,
+                                ));
+                                self.mark_project_modified();
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.playback_source == PlaybackSource::Pattern,
+                                    "Play This Pattern",
+                                )
+                                .clicked()
+                            {
+                                self.selected_pattern_id = Some(pattern.id);
+                                self.playback_source = PlaybackSource::Pattern;
+                                self.send_command(AudioCommand::SetPlaybackSource(
+                                    self.playback_source,
+                                ));
+                                self.sync_pattern_arrangement_with_engine();
+                                self.mark_project_modified();
+                            }
+                        });
+                        ui.label(format!(
+                            "{} MIDI pattern(s) · {:.0} beats",
+                            pattern.parts.len(),
+                            pattern.length_beats
+                        ));
+                        ui.horizontal(|ui| {
+                            ui.label("Pattern name:");
+                            ui.text_edit_singleline(&mut self.pattern_name_input);
+                            if ui.button("Rename Pattern").clicked() {
+                                let name = self.pattern_name_input.trim().to_string();
+                                if name.is_empty() {
+                                    self.pattern_status_message =
+                                        Some("A pattern name cannot be empty.".into());
+                                } else if let Some(selected) = self
+                                    .patterns
+                                    .iter_mut()
+                                    .find(|selected| selected.id == pattern.id)
+                                {
+                                    selected.name = name;
+                                    self.sync_pattern_arrangement_with_engine();
+                                    self.sync_arrangement_with_engine();
+                                    self.pattern_status_message =
+                                        Some("Pattern renamed.".into());
+                                }
+                            }
+                        });
+                        ui.separator();
+
+                        if pattern.parts.is_empty() {
+                            ui.label("This pattern is empty. Add a MIDI pattern below.");
+                        } else {
+                            let mut part_updates = Vec::new();
+                            let mut edit_part_idx = None;
+                            egui::Grid::new(("pattern_parts_grid", pattern.id))
+                                .num_columns(5)
+                                .spacing(egui::vec2(10.0, 4.0))
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    ui.add_sized(
+                                        [180.0, 42.0],
+                                        egui::Label::new(
+                                            egui::RichText::new("MIDI Pattern").strong(),
+                                        ),
+                                    );
+                                    ui.add_sized(
+                                        [180.0, 42.0],
+                                        egui::Label::new(
+                                            egui::RichText::new("Preview").strong(),
+                                        ),
+                                    );
+                                    ui.add_sized(
+                                        [42.0, 42.0],
+                                        egui::Label::new(egui::RichText::new("Volume").strong()),
+                                    );
+                                    ui.add_sized(
+                                        [130.0, 42.0],
+                                        egui::Label::new(
+                                            egui::RichText::new("Mixer Track").strong(),
+                                        ),
+                                    );
+                                    ui.add_sized(
+                                        [90.0, 42.0],
+                                        egui::Label::new(egui::RichText::new("Edit").strong()),
+                                    );
+                                    ui.end_row();
+
+                                    for (index, part) in pattern.parts.iter().enumerate() {
+                                        let is_selected =
+                                            self.editing_pattern_id == Some(pattern.id)
+                                                && self.editing_pattern_part_idx == index;
+                                        let mut part_volume = part.volume;
+                                        let mut part_track = part.track_idx;
+                                        let name_response = ui.add_sized(
+                                            [180.0, 42.0],
+                                            egui::Button::new(
+                                                egui::RichText::new(&part.midi_clip.name).strong(),
+                                            )
+                                            .fill(if is_selected {
+                                                egui::Color32::from_rgb(35, 115, 135)
+                                            } else {
+                                                egui::Color32::TRANSPARENT
+                                            }),
+                                        );
+                                        if name_response.clicked() {
+                                            self.select_pattern_part(pattern.id, index);
+                                        }
+                                        let (preview_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(180.0, 42.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        let preview_painter = ui.painter_at(preview_rect);
+                                        preview_painter.rect_filled(
+                                            preview_rect,
+                                            3.0,
+                                            egui::Color32::from_rgb(22, 26, 32),
+                                        );
+                                        preview_painter.rect_stroke(
+                                            preview_rect,
+                                            3.0,
+                                            egui::Stroke::new(
+                                                1.0,
+                                                egui::Color32::from_rgb(57, 65, 75),
+                                            ),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        let clip_length =
+                                            part.midi_clip.length_beats.max(f64::EPSILON);
+                                        for note in &part.midi_clip.notes {
+                                            let x = preview_rect.min.x
+                                                + (note.start_beat / clip_length) as f32
+                                                    * preview_rect.width();
+                                            if x >= preview_rect.max.x {
+                                                continue;
+                                            }
+                                            let width = ((note.duration_beats / clip_length) as f32
+                                                * preview_rect.width())
+                                            .max(2.0)
+                                            .min(preview_rect.max.x - x);
+                                            let pitch =
+                                                (note.pitch.clamp(24, 84) - 24) as f32 / 60.0;
+                                            let y = preview_rect.max.y
+                                                - pitch * preview_rect.height();
+                                            preview_painter.rect_filled(
+                                                egui::Rect::from_min_size(
+                                                    egui::pos2(x, y - 2.0),
+                                                    egui::vec2(width, 4.0),
+                                                ),
+                                                1.0,
+                                                egui::Color32::from_rgb(69, 205, 190),
+                                            );
+                                        }
+                                        pattern_volume_knob(ui, &mut part_volume);
+                                        egui::ComboBox::from_id_salt((
+                                            "pattern_part_track",
+                                            pattern.id,
+                                            index,
+                                        ))
+                                        .width(130.0)
+                                        .selected_text(&self.tracks[part_track].name)
+                                        .show_ui(ui, |ui| {
+                                            for (track_idx, track) in
+                                                self.tracks.iter().enumerate().skip(1)
+                                            {
+                                                ui.selectable_value(
+                                                    &mut part_track,
+                                                    track_idx,
+                                                    &track.name,
+                                                );
+                                            }
+                                        });
+                                        if ui
+                                            .add_sized([90.0, 24.0], egui::Button::new("Piano Roll"))
+                                            .clicked()
+                                        {
+                                            edit_part_idx = Some(index);
+                                        }
+                                        if part_volume != part.volume
+                                            || part_track != part.track_idx
+                                        {
+                                            part_updates.push((index, part_volume, part_track));
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                            let has_part_updates = !part_updates.is_empty();
+                            for (index, volume, track_idx) in part_updates {
+                                if let Some(part) = self
+                                    .patterns
+                                    .iter_mut()
+                                    .find(|item| item.id == pattern.id)
+                                    .and_then(|pattern| pattern.parts.get_mut(index))
+                                {
+                                    part.volume = volume;
+                                    part.track_idx = track_idx;
+                                }
+                                self.mark_project_modified();
+                            }
+                            if has_part_updates {
+                                self.sync_pattern_arrangement_with_engine();
+                            }
+                            if let Some(index) = edit_part_idx {
+                                self.open_pattern_part_in_piano_roll(pattern.id, index);
+                            }
+                        }
+
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label("New MIDI pattern:");
+                            ui.text_edit_singleline(&mut self.pattern_part_name_input);
+                            ui.label("Output lane:");
+                            egui::ComboBox::from_id_salt("pattern_view_track_selection")
+                                .selected_text(&self.tracks[self.pattern_track_idx].name)
+                                .show_ui(ui, |ui| {
+                                    for (index, track) in self.tracks.iter().enumerate().skip(1) {
+                                        ui.selectable_value(
+                                            &mut self.pattern_track_idx,
+                                            index,
+                                            &track.name,
+                                        );
+                                    }
+                                });
+                            if ui.button("Add Empty MIDI Pattern").clicked() {
+                                self.add_empty_midi_pattern_to_selected();
+                            }
+                            if ui.button("Add Current MIDI").clicked() {
+                                self.add_midi_clip_to_selected_pattern();
+                            }
+                            if ui.button("Create Pattern from Current MIDI").clicked() {
+                                self.create_pattern_from_midi_clip();
+                            }
+                            if ui.button("Place in Playlist").clicked() {
+                                self.place_selected_pattern_in_playlist();
+                            }
+                        });
+                        if let Some(message) = &self.pattern_status_message {
+                            ui.label(message);
+                        }
+                    } else {
+                        ui.heading("Pattern");
+                        ui.label("Select a pattern in the Playlist to view its MIDI patterns.");
+                        if ui.button("Playlist").clicked() {
+                            self.active_view = ActiveView::Arrangement;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+            }
+
             // 3. PIANO ROLL SECTION
             if self.active_view == ActiveView::PianoRoll {
                 ui.group(|ui| {
+                    let mut active_clip_changed = false;
                     // MIDI Toolbar
                     ui.horizontal(|ui| {
-                        ui.heading("MIDI Clip Editor");
+                        let editor_title = self
+                            .editing_pattern_id
+                            .and_then(|id| self.patterns.iter().find(|pattern| pattern.id == id))
+                            .and_then(|pattern| {
+                                pattern.parts.get(self.editing_pattern_part_idx).map(|part| {
+                                    format!("Piano Roll · {} / {}", pattern.name, part.midi_clip.name)
+                                })
+                            })
+                            .unwrap_or_else(|| "MIDI Clip Editor".to_string());
+                        ui.heading(editor_title);
+                        if self.editing_pattern_id.is_some()
+                            && ui.button("Playlist").clicked()
+                        {
+                            self.active_view = ActiveView::Arrangement;
+                        }
+                        if let Some(pattern_id) = self.editing_pattern_id {
+                            let parts = self
+                                .patterns
+                                .iter()
+                                .find(|pattern| pattern.id == pattern_id)
+                                .map(|pattern| {
+                                    pattern
+                                        .parts
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(index, part)| {
+                                            (
+                                                index,
+                                                format!("{} · {}", part.midi_clip.name, self.tracks[part.track_idx].name),
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default();
+                            let mut selected_part_idx = self.editing_pattern_part_idx;
+                            egui::ComboBox::from_id_salt("piano_roll_pattern_part")
+                                .selected_text(
+                                    parts
+                                        .iter()
+                                        .find(|(index, _)| *index == selected_part_idx)
+                                        .map(|(_, label)| label.as_str())
+                                        .unwrap_or("MIDI pattern"),
+                                )
+                                .show_ui(ui, |ui| {
+                                    for (index, label) in &parts {
+                                        ui.selectable_value(
+                                            &mut selected_part_idx,
+                                            *index,
+                                            label,
+                                        );
+                                    }
+                                });
+                            if selected_part_idx != self.editing_pattern_part_idx {
+                                self.select_pattern_part(pattern_id, selected_part_idx);
+                            }
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.pattern_part_name_input)
+                                    .desired_width(100.0)
+                                    .hint_text("MIDI pattern name"),
+                            );
+                            if ui.button("Rename").clicked() {
+                                self.rename_selected_midi_pattern();
+                            }
+                        }
                         ui.separator();
                         if ui.button("Import MIDI...").clicked() {
                             self.open_midi_dialog(frame);
@@ -1653,8 +2391,7 @@ impl eframe::App for DawApp {
                                 (self.active_midi_clip.length_beats - len_beats).abs() < 1e-4;
                             if ui.selectable_label(selected, lbl).clicked() {
                                 self.active_midi_clip.set_length_beats(len_beats);
-                                self.mark_project_modified();
-                                self.load_current_midi_clip_into_engine();
+                                active_clip_changed = true;
                             }
                         }
 
@@ -1664,8 +2401,7 @@ impl eframe::App for DawApp {
                         if ui.button("⏱ Quantize").clicked() {
                             let grid = self.piano_roll_state.snap_grid;
                             self.active_midi_clip.quantize(grid);
-                            self.mark_project_modified();
-                            self.load_current_midi_clip_into_engine();
+                            active_clip_changed = true;
                             self.midi_status_message =
                                 Some(format!("Quantized notes to {} beat grid.", grid));
                         }
@@ -1673,25 +2409,21 @@ impl eframe::App for DawApp {
                         // Transpose Buttons
                         if ui.button("▼ -1 Oct").clicked() {
                             self.active_midi_clip.transpose(-12);
-                            self.mark_project_modified();
-                            self.load_current_midi_clip_into_engine();
+                            active_clip_changed = true;
                             self.midi_status_message =
                                 Some("Transposed -1 Octave (-12 st).".to_string());
                         }
                         if ui.button("▽ -1 St").clicked() {
                             self.active_midi_clip.transpose(-1);
-                            self.mark_project_modified();
-                            self.load_current_midi_clip_into_engine();
+                            active_clip_changed = true;
                         }
                         if ui.button("△ +1 St").clicked() {
                             self.active_midi_clip.transpose(1);
-                            self.mark_project_modified();
-                            self.load_current_midi_clip_into_engine();
+                            active_clip_changed = true;
                         }
                         if ui.button("▲ +1 Oct").clicked() {
                             self.active_midi_clip.transpose(12);
-                            self.mark_project_modified();
-                            self.load_current_midi_clip_into_engine();
+                            active_clip_changed = true;
                             self.midi_status_message =
                                 Some("Transposed +1 Octave (+12 st).".to_string());
                         }
@@ -1700,36 +2432,24 @@ impl eframe::App for DawApp {
                         ui.separator();
                         if ui.button("⎘ 2x Loop").clicked() {
                             self.active_midi_clip.duplicate_loop();
-                            self.mark_project_modified();
-                            self.load_current_midi_clip_into_engine();
+                            active_clip_changed = true;
                             self.midi_status_message = Some("Duplicated loop length.".to_string());
                         }
                         if ui.button("✨ Demo Arp").clicked() {
                             self.active_midi_clip = MidiClip::generate_demo_arpeggio();
-                            self.mark_project_modified();
-                            self.load_current_midi_clip_into_engine();
+                            active_clip_changed = true;
                             self.midi_status_message =
                                 Some("Loaded demo C-Minor arpeggio.".to_string());
                         }
                         if ui.button("🗑 Clear").clicked() {
                             self.active_midi_clip.clear();
-                            self.mark_project_modified();
-                            self.load_current_midi_clip_into_engine();
+                            active_clip_changed = true;
                             self.midi_status_message = Some("Cleared all notes.".to_string());
                         }
 
                         ui.separator();
                         ui.label(format!("Notes: {}", self.active_midi_clip.notes.len()));
 
-                        // Keyboard octave readout & selector
-                        ui.separator();
-                        ui.label(format!("Typing Octave: {}", self.keyboard_octave));
-                        if ui.small_button("-").clicked() {
-                            self.keyboard_octave = (self.keyboard_octave - 1).clamp(1, 7);
-                        }
-                        if ui.small_button("+").clicked() {
-                            self.keyboard_octave = (self.keyboard_octave + 1).clamp(1, 7);
-                        }
                     });
 
                     ui.horizontal(|ui| {
@@ -1771,24 +2491,11 @@ impl eframe::App for DawApp {
                     )
                     .show(ui);
 
-                    if let Some(pitch) = out.audition_note_on {
-                        self.send_command(AudioCommand::LiveNoteOn {
-                            pitch,
-                            velocity: 105,
-                        });
-                    }
-                    if let Some(pitch) = out.audition_note_off {
-                        self.send_command(AudioCommand::LiveNoteOff { pitch });
-                    }
                     if out.clip_modified {
-                        self.mark_project_modified();
-                        self.load_current_midi_clip_into_engine();
-                        if let Some(clip_id) = self.editing_arrangement_clip_id {
-                            if let Some(arr_clip) = self.arrangement.find_clip_mut(clip_id) {
-                                arr_clip.midi_clip = Some(self.active_midi_clip.clone());
-                                self.sync_arrangement_with_engine();
-                            }
-                        }
+                        active_clip_changed = true;
+                    }
+                    if active_clip_changed {
+                        self.commit_active_midi_clip();
                     }
                 });
 
@@ -1829,14 +2536,14 @@ impl eframe::App for DawApp {
                             track_idx: idx,
                             volume: vol,
                         });
-                        self.sync_synth_params();
+                        self.persist_settings();
                     }
                     if let Some((idx, pan)) = action.pan_changed {
                         self.send_command(AudioCommand::SetTrackPan {
                             track_idx: idx,
                             pan,
                         });
-                        self.sync_synth_params();
+                        self.persist_settings();
                     }
                     if let Some((idx, muted)) = action.mute_toggled {
                         self.send_command(AudioCommand::SetTrackMute {
@@ -1863,7 +2570,7 @@ impl eframe::App for DawApp {
                     }
                     if let Some(m_vol) = action.master_volume_changed {
                         self.send_command(AudioCommand::SetVolume(m_vol));
-                        self.sync_synth_params();
+                        self.persist_settings();
                     }
                     if let Some(m_muted) = action.master_mute_toggled {
                         self.send_command(AudioCommand::Mute(m_muted));
@@ -1880,17 +2587,8 @@ impl eframe::App for DawApp {
                     ui.horizontal(|ui| {
                         ui.heading("Audio Clip Timeline");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("📂 Open WAV File...").clicked() {
-                                self.open_wav_dialog(frame);
-                            }
-                            if ui.button("⚡ Reload Demo Loop").clicked() {
-                                let sr =
-                                    self.engine.as_ref().map(|e| e.sample_rate).unwrap_or(44100);
-                                self.active_clip = Some(AudioClip::generate_demo_loop(sr));
-                                self.mark_project_modified();
-                                self.clip_status_message =
-                                    Some("Loaded demo 120 BPM drum & synth loop.".to_string());
-                                self.load_current_clip_into_engine();
+                            if ui.button("📂 Open Audio File...").clicked() {
+                                self.open_audio_dialog(frame);
                             }
                             if ui.button("✖ Clear Clip").clicked() {
                                 self.active_clip = None;
@@ -1905,7 +2603,7 @@ impl eframe::App for DawApp {
                     ui.horizontal(|ui| {
                         ui.label("Path / Drag & Drop:");
                         let text_edit = egui::TextEdit::singleline(&mut self.path_input)
-                            .hint_text("/path/to/audio.wav (or drag file here)")
+                            .hint_text("/path/to/audio.wav or .mp3 (or drag file here)")
                             .desired_width(320.0);
                         let res = ui.add(text_edit);
 
@@ -1923,7 +2621,7 @@ impl eframe::App for DawApp {
                                 } else {
                                     trimmed.to_string()
                                 };
-                                self.load_wav_from_path(PathBuf::from(expanded));
+                                self.load_audio_from_path(PathBuf::from(expanded));
                             }
                         }
                     });
@@ -1937,6 +2635,11 @@ impl eframe::App for DawApp {
                     }
 
                     ui.add_space(2.0);
+                    if self.active_clip.is_some()
+                        && ui.button("Add Loaded Audio to Playlist at Playhead").clicked()
+                    {
+                        self.place_active_audio_in_playlist();
+                    }
 
                     // Render Timeline Waveform with Musical Clock Grid
                     if let Some(clip) = &self.active_clip {
@@ -1953,7 +2656,7 @@ impl eframe::App for DawApp {
                     } else {
                         ui.vertical_centered(|ui| {
                             ui.add_space(25.0);
-                            ui.label("No audio clip loaded. Click 'Open WAV File...', drag a WAV into the window, or enter a path.");
+                            ui.label("No audio clip loaded. Open or drop a WAV/MP3 file, or enter its path.");
                             ui.add_space(25.0);
                         });
                     }
@@ -1962,236 +2665,8 @@ impl eframe::App for DawApp {
                 ui.add_space(4.0);
             }
 
-            // 6. LOWER WORKSPACE: SYNTH / TONE GENERATOR & MASTER STRIP
-            ui.columns(2, |cols| {
-                // Column 1: Polyphonic Synthesizer & ADSR Envelope
-                cols[0].group(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.heading("PolySynth & Envelope");
-                        ui.separator();
-                        ui.label("Playback Source:");
-                        if ui
-                            .selectable_label(
-                                self.playback_source == PlaybackSource::MidiSynth,
-                                "MIDI Synth",
-                            )
-                            .clicked()
-                        {
-                            self.playback_source = PlaybackSource::MidiSynth;
-                            self.send_command(AudioCommand::SetPlaybackSource(
-                                PlaybackSource::MidiSynth,
-                            ));
-                            self.mark_project_modified();
-                        }
-                        if ui
-                            .selectable_label(self.playback_source == PlaybackSource::Clip, "Clip")
-                            .clicked()
-                        {
-                            self.playback_source = PlaybackSource::Clip;
-                            self.send_command(AudioCommand::SetPlaybackSource(PlaybackSource::Clip));
-                            self.mark_project_modified();
-                        }
-                        if ui
-                            .selectable_label(
-                                self.playback_source == PlaybackSource::ToneGenerator,
-                                "Test Tone",
-                            )
-                            .clicked()
-                        {
-                            self.playback_source = PlaybackSource::ToneGenerator;
-                            self.send_command(AudioCommand::SetPlaybackSource(
-                                PlaybackSource::ToneGenerator,
-                            ));
-                            self.mark_project_modified();
-                        }
-                        if ui
-                            .selectable_label(
-                                self.playback_source == PlaybackSource::All,
-                                "All Sources",
-                            )
-                            .clicked()
-                        {
-                            self.playback_source = PlaybackSource::All;
-                            self.send_command(AudioCommand::SetPlaybackSource(PlaybackSource::All));
-                            self.mark_project_modified();
-                        }
-                    });
 
-                    ui.add_space(3.0);
-
-                    // Waveform Selection
-                    ui.horizontal(|ui| {
-                        ui.label("Waveform:");
-                        for wf in Waveform::ALL {
-                            if ui
-                                .selectable_label(self.synth_waveform == wf, wf.name())
-                                .clicked()
-                            {
-                                self.synth_waveform = wf;
-                                self.sync_synth_params();
-                            }
-                        }
-                    });
-
-                    ui.add_space(3.0);
-
-                    // Lowpass Filter Cutoff Slider
-                    ui.horizontal(|ui| {
-                        ui.label(format!("Cutoff: {:.0} Hz", self.synth_cutoff));
-                        let cutoff_slider =
-                            egui::Slider::new(&mut self.synth_cutoff, 100.0..=18000.0)
-                                .logarithmic(true)
-                                .show_value(false);
-                        if ui.add(cutoff_slider).changed() {
-                            self.sync_synth_params();
-                        }
-                    });
-
-                    ui.add_space(3.0);
-
-                    // ADSR Envelopes
-                    ui.label("ADSR Envelope:");
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(format!("A: {:.3}s", self.synth_attack));
-                            let s = egui::Slider::new(&mut self.synth_attack, 0.001..=2.0)
-                                .show_value(false);
-                            if ui.add(s).changed() {
-                                self.sync_synth_params();
-                            }
-                        });
-                        ui.vertical(|ui| {
-                            ui.label(format!("D: {:.3}s", self.synth_decay));
-                            let s = egui::Slider::new(&mut self.synth_decay, 0.01..=2.0)
-                                .show_value(false);
-                            if ui.add(s).changed() {
-                                self.sync_synth_params();
-                            }
-                        });
-                        ui.vertical(|ui| {
-                            ui.label(format!("S: {:.2}", self.synth_sustain));
-                            let s = egui::Slider::new(&mut self.synth_sustain, 0.0..=1.0)
-                                .show_value(false);
-                            if ui.add(s).changed() {
-                                self.sync_synth_params();
-                            }
-                        });
-                        ui.vertical(|ui| {
-                            ui.label(format!("R: {:.3}s", self.synth_release));
-                            let s = egui::Slider::new(&mut self.synth_release, 0.01..=3.0)
-                                .show_value(false);
-                            if ui.add(s).changed() {
-                                self.sync_synth_params();
-                            }
-                        });
-                    });
-
-                    ui.add_space(3.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Reset Default ADSR").clicked() {
-                            self.synth_attack = 0.01;
-                            self.synth_decay = 0.15;
-                            self.synth_sustain = 0.6;
-                            self.synth_release = 0.25;
-                            self.synth_cutoff = 4500.0;
-                            self.sync_synth_params();
-                        }
-                        if ui.button("Pluck Preset").clicked() {
-                            self.synth_attack = 0.005;
-                            self.synth_decay = 0.20;
-                            self.synth_sustain = 0.1;
-                            self.synth_release = 0.15;
-                            self.synth_cutoff = 3500.0;
-                            self.synth_waveform = Waveform::Saw;
-                            self.sync_synth_params();
-                        }
-                        if ui.button("Pad Preset").clicked() {
-                            self.synth_attack = 0.35;
-                            self.synth_decay = 0.8;
-                            self.synth_sustain = 0.75;
-                            self.synth_release = 1.2;
-                            self.synth_cutoff = 2200.0;
-                            self.synth_waveform = Waveform::Triangle;
-                            self.sync_synth_params();
-                        }
-                    });
                 });
-
-                // Column 2: Master Output Strip with Peak Meter
-                cols[1].group(|ui| {
-                    ui.heading("Master Output");
-                    ui.add_space(4.0);
-
-                    ui.horizontal(|ui| {
-                        // Peak Meter
-                        ui.add(
-                            PeakMeter::new(self.meter_l, self.meter_r)
-                                .size(egui::vec2(36.0, 140.0)),
-                        );
-
-                        ui.add_space(16.0);
-
-                        // Vertical Master Volume Fader
-                        ui.vertical(|ui| {
-                            let db = if self.volume > 1e-4 {
-                                20.0 * self.volume.log10()
-                            } else {
-                                -60.0
-                            };
-                            ui.label(format!("Gain: {:.1} dB", db));
-
-                            let fader = egui::Slider::new(&mut self.volume, 0.0..=1.0)
-                                .vertical()
-                                .show_value(false);
-
-                            if ui.add_sized([28.0, 95.0], fader).changed() {
-                                self.send_command(AudioCommand::SetVolume(self.volume));
-                                self.sync_synth_params();
-                            }
-
-                            if ui.button("Reset (0dB)").clicked() {
-                                self.volume = 0.5;
-                                self.send_command(AudioCommand::SetVolume(0.5));
-                                self.sync_synth_params();
-                            }
-                        });
-
-                        ui.add_space(16.0);
-
-                        // Metronome volume fader
-                        ui.vertical(|ui| {
-                            ui.label("Click Vol");
-                            let click_fader =
-                                egui::Slider::new(&mut self.metronome_volume, 0.0..=1.0)
-                                    .vertical()
-                                    .show_value(false);
-                            if ui.add_sized([28.0, 95.0], click_fader).changed() {
-                                self.send_command(AudioCommand::SetMetronomeVolume(
-                                    self.metronome_volume,
-                                ));
-                                self.mark_project_modified();
-                            }
-                        });
-
-                        ui.add_space(16.0);
-
-                        // Tone generator test frequency
-                        ui.vertical(|ui| {
-                            ui.label("Test Tone");
-                            let freq_slider =
-                                egui::Slider::new(&mut self.frequency, 40.0..=2000.0)
-                                    .vertical()
-                                    .logarithmic(true)
-                                    .show_value(false);
-                            if ui.add_sized([28.0, 95.0], freq_slider).changed() {
-                                self.send_command(AudioCommand::SetFrequency(self.frequency));
-                            }
-                            ui.label(format!("{:.0}Hz", self.frequency));
-                        });
-                    });
-                });
-            });
-        });
 
         if self.pending_project_open.is_some() {
             let mut window_open = true;

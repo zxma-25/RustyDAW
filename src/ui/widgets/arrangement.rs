@@ -2,6 +2,7 @@ use crate::audio::{
     Arrangement, ArrangementClip, ArrangementClipKind, SnapGrid, TrackChannelStrip, TrackMetadata,
     TransportClock, MAX_TRACKS,
 };
+use crate::audio::pattern::MidiPattern;
 use egui::{pos2, vec2, Color32, CursorIcon, Rect, Sense, Stroke, Ui};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,6 +55,7 @@ pub struct ArrangementOutput {
     pub seek_target_frame: Option<usize>,
     pub selected_clip_id: Option<u64>,
     pub open_editor_clip_id: Option<u64>,
+    pub open_editor_pattern_part_idx: Option<usize>,
     pub delete_clip_id: Option<u64>,
     pub modified: bool,
 }
@@ -63,6 +65,7 @@ pub struct ArrangementWidget<'a> {
     state: &'a mut ArrangementState,
     clock: &'a TransportClock,
     tracks: &'a [TrackMetadata; MAX_TRACKS],
+    patterns: &'a [MidiPattern],
     track_strips: &'a mut [TrackChannelStrip; MAX_TRACKS],
     playhead_frame: usize,
 }
@@ -77,6 +80,7 @@ impl<'a> ArrangementWidget<'a> {
         state: &'a mut ArrangementState,
         clock: &'a TransportClock,
         tracks: &'a [TrackMetadata; MAX_TRACKS],
+        patterns: &'a [MidiPattern],
         track_strips: &'a mut [TrackChannelStrip; MAX_TRACKS],
         playhead_frame: usize,
     ) -> Self {
@@ -85,6 +89,7 @@ impl<'a> ArrangementWidget<'a> {
             state,
             clock,
             tracks,
+            patterns,
             track_strips,
             playhead_frame,
         }
@@ -304,6 +309,23 @@ impl<'a> ArrangementWidget<'a> {
 
                     if clip_rect.contains(mouse_pos) {
                         output.open_editor_clip_id = Some(clip.id);
+                        if let Some(pattern_id) = clip.pattern_id {
+                            let part_count = self
+                                .patterns
+                                .iter()
+                                .find(|pattern| pattern.id == pattern_id)
+                                .map_or(0, |pattern| pattern.parts.len());
+                            if part_count > 0 {
+                                let parts_top = c_top + 17.0;
+                                let parts_height = (c_bottom - 2.0 - parts_top).max(1.0);
+                                let relative_y =
+                                    (mouse_pos.y - parts_top) / parts_height;
+                                output.open_editor_pattern_part_idx = Some(
+                                    ((relative_y * part_count as f32).floor() as usize)
+                                        .min(part_count - 1),
+                                );
+                            }
+                        }
                         break;
                     }
                 }
@@ -633,6 +655,84 @@ impl<'a> ArrangementWidget<'a> {
                                         1.0,
                                         Color32::from_rgba_unmultiplied(255, 255, 255, 210),
                                     );
+                                }
+                            }
+                        }
+                    }
+                }
+                ArrangementClipKind::Pattern => {
+                    if let Some(pattern) = clip
+                        .pattern_id
+                        .and_then(|id| self.patterns.iter().find(|pattern| pattern.id == id))
+                    {
+                        if !pattern.parts.is_empty() && inner_preview.width() > 10.0 {
+                            let part_height = inner_preview.height() / pattern.parts.len() as f32;
+                            for (part_idx, part) in pattern.parts.iter().enumerate() {
+                                let part_top = inner_preview.min.y + part_idx as f32 * part_height;
+                                let part_rect = Rect::from_min_size(
+                                    pos2(inner_preview.min.x, part_top),
+                                    vec2(inner_preview.width(), part_height.max(1.0)),
+                                );
+                                let label_width =
+                                    if part_rect.width() > 100.0 { 58.0 } else { 0.0 };
+                                if label_width > 0.0 {
+                                    let label_rect = Rect::from_min_size(
+                                        part_rect.min,
+                                        vec2(label_width, part_rect.height()),
+                                    );
+                                    painter.rect_filled(
+                                        label_rect,
+                                        0.0,
+                                        Color32::from_rgba_unmultiplied(12, 14, 18, 180),
+                                    );
+                                    painter.with_clip_rect(label_rect).text(
+                                        pos2(label_rect.min.x + 2.0, label_rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        format!(
+                                            "{} · {}",
+                                            part.midi_clip.name,
+                                            self.tracks[part.track_idx].name
+                                        ),
+                                        egui::FontId::proportional(8.0),
+                                        Color32::from_rgb(225, 232, 240),
+                                    );
+                                }
+                                let notes_rect = Rect::from_min_max(
+                                    pos2(part_rect.min.x + label_width, part_rect.min.y),
+                                    part_rect.max,
+                                );
+                                if part_idx > 0 {
+                                    painter.line_segment(
+                                        [
+                                            pos2(part_rect.min.x, part_rect.min.y),
+                                            pos2(part_rect.max.x, part_rect.min.y),
+                                        ],
+                                        Stroke::new(0.7, Color32::from_rgb(15, 20, 25)),
+                                    );
+                                }
+                                for note in &part.midi_clip.notes {
+                                    let note_start = note.start_beat / pattern.length_beats;
+                                    let note_length = note.duration_beats / pattern.length_beats;
+                                    let note_x = notes_rect.min.x
+                                        + note_start as f32 * notes_rect.width();
+                                    let note_width =
+                                        (note_length as f32 * notes_rect.width()).max(2.0);
+                                    let pitch =
+                                        (note.pitch.clamp(24, 84) - 24) as f32 / 60.0;
+                                    let note_y = part_rect.max.y - pitch * part_rect.height();
+                                    let note_rect = Rect::from_min_size(
+                                        pos2(note_x, note_y - 1.5),
+                                        vec2(note_width, 3.0_f32.min(part_height)),
+                                    );
+                                    if note_rect.max.x <= notes_rect.max.x + 2.0 {
+                                        painter.rect_filled(
+                                            note_rect,
+                                            1.0,
+                                            Color32::from_rgba_unmultiplied(
+                                                255, 255, 255, 220,
+                                            ),
+                                        );
+                                    }
                                 }
                             }
                         }

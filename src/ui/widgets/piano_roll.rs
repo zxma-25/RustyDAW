@@ -1,5 +1,5 @@
 use crate::audio::{MidiClip, MidiNote};
-use egui::{pos2, vec2, Color32, CursorIcon, Rect, Sense, Stroke, Ui};
+use egui::{Color32, CursorIcon, Rect, Sense, Stroke, Ui, pos2, vec2};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DragMode {
@@ -30,7 +30,6 @@ pub struct PianoRollState {
     pub scroll_to_c4_done: bool,
 
     drag: Option<DragMode>,
-    audition_pitch: Option<u8>,
 }
 
 impl Default for PianoRollState {
@@ -43,14 +42,11 @@ impl Default for PianoRollState {
             max_pitch: 108,
             scroll_to_c4_done: false,
             drag: None,
-            audition_pitch: None,
         }
     }
 }
 
 pub struct PianoRollOutput {
-    pub audition_note_on: Option<u8>,
-    pub audition_note_off: Option<u8>,
     pub clip_modified: bool,
 }
 
@@ -79,8 +75,6 @@ impl<'a> PianoRollWidget<'a> {
 
     pub fn show(self, ui: &mut Ui) -> PianoRollOutput {
         let mut output = PianoRollOutput {
-            audition_note_on: None,
-            audition_note_off: None,
             clip_modified: false,
         };
 
@@ -111,10 +105,8 @@ impl<'a> PianoRollWidget<'a> {
                 self.state.scroll_to_c4_done = true;
             }
 
-            let (rect, response) = ui.allocate_exact_size(
-                vec2(canvas_width, canvas_height),
-                Sense::click_and_drag(),
-            );
+            let (rect, response) =
+                ui.allocate_exact_size(vec2(canvas_width, canvas_height), Sense::click_and_drag());
 
             let painter = ui.painter_at(rect);
             let mouse_pos = response.interact_pointer_pos();
@@ -135,9 +127,8 @@ impl<'a> PianoRollWidget<'a> {
                 pitch.clamp(min_pitch as i32, max_pitch as i32) as u8
             };
 
-            let beat_to_x = |b: f64| -> f32 {
-                rect.min.x + Self::KEYBOARD_WIDTH + (b as f32 * beat_width)
-            };
+            let beat_to_x =
+                |b: f64| -> f32 { rect.min.x + Self::KEYBOARD_WIDTH + (b as f32 * beat_width) };
 
             let x_to_beat = |x: f32| -> f64 {
                 let rel_x = x - (rect.min.x + Self::KEYBOARD_WIDTH);
@@ -173,7 +164,10 @@ impl<'a> PianoRollWidget<'a> {
                 };
                 painter.rect_filled(row_rect, 0.0, row_color);
                 painter.line_segment(
-                    [pos2(row_rect.min.x, row_rect.max.y), pos2(row_rect.max.x, row_rect.max.y)],
+                    [
+                        pos2(row_rect.min.x, row_rect.max.y),
+                        pos2(row_rect.max.x, row_rect.max.y),
+                    ],
                     Stroke::new(0.5, Color32::from_rgb(38, 41, 48)),
                 );
 
@@ -184,11 +178,7 @@ impl<'a> PianoRollWidget<'a> {
                 );
 
                 let key_hovered = mouse_pos.map_or(false, |pos| key_rect.contains(pos));
-                let is_key_auditioned = self.state.audition_pitch == Some(p);
-
-                let (key_fill, key_text_color) = if is_key_auditioned {
-                    (Color32::from_rgb(0, 210, 180), Color32::BLACK)
-                } else if is_black {
+                let (key_fill, key_text_color) = if is_black {
                     let fill = if key_hovered {
                         Color32::from_rgb(55, 58, 68)
                     } else {
@@ -277,7 +267,10 @@ impl<'a> PianoRollWidget<'a> {
             );
             painter.rect_filled(ruler_rect, 0.0, Color32::from_rgb(26, 29, 36));
             painter.line_segment(
-                [pos2(rect.min.x, ruler_rect.max.y), pos2(rect.max.x, ruler_rect.max.y)],
+                [
+                    pos2(rect.min.x, ruler_rect.max.y),
+                    pos2(rect.max.x, ruler_rect.max.y),
+                ],
                 Stroke::new(1.0, Color32::from_rgb(50, 55, 65)),
             );
 
@@ -308,10 +301,8 @@ impl<'a> PianoRollWidget<'a> {
                 let x2 = beat_to_x(note.end_beat());
                 let y = pitch_to_y(note.pitch);
                 let note_width = (x2 - x1).max(5.0);
-                let note_rect = Rect::from_min_size(
-                    pos2(x1, y + 1.0),
-                    vec2(note_width, key_height - 2.0),
-                );
+                let note_rect =
+                    Rect::from_min_size(pos2(x1, y + 1.0), vec2(note_width, key_height - 2.0));
 
                 let is_hovered = mouse_pos.map_or(false, |pos| note_rect.contains(pos));
                 if is_hovered {
@@ -375,33 +366,7 @@ impl<'a> PianoRollWidget<'a> {
                     && pos.y >= rect.min.y + Self::RULER_HEIGHT
                     && pos.y <= rect.max.y;
 
-                let in_keyboard = pos.x >= rect.min.x
-                    && pos.x < rect.min.x + Self::KEYBOARD_WIDTH
-                    && pos.y >= rect.min.y + Self::RULER_HEIGHT
-                    && pos.y <= rect.max.y;
-
-                // A. Keyboard Auditioning
-                if in_keyboard {
-                    let pitch = y_to_pitch(pos.y);
-                    if response.is_pointer_button_down_on() {
-                        if self.state.audition_pitch != Some(pitch) {
-                            if let Some(old) = self.state.audition_pitch.take() {
-                                output.audition_note_off = Some(old);
-                            }
-                            self.state.audition_pitch = Some(pitch);
-                            output.audition_note_on = Some(pitch);
-                        }
-                    }
-                }
-
-                // Release keyboard audition if mouse released
-                if !response.is_pointer_button_down_on() {
-                    if let Some(pitch) = self.state.audition_pitch.take() {
-                        output.audition_note_off = Some(pitch);
-                    }
-                }
-
-                // B. Grid Right-Click to Delete Note
+                // A. Grid Right-Click to Delete Note
                 if response.secondary_clicked() && in_grid {
                     if let Some(id) = hovered_note_id {
                         self.clip.remove_note(id);
@@ -431,16 +396,16 @@ impl<'a> PianoRollWidget<'a> {
                                     click_beat,
                                     click_pitch,
                                 });
-                                output.audition_note_on = Some(note.pitch);
                             }
                         }
                     } else {
                         // Create a new note
                         let snapped_start = snap_beat(click_beat);
                         let duration = snap.max(0.25);
-                        let id = self.clip.add_note(click_pitch, snapped_start, duration, 100);
+                        let id = self
+                            .clip
+                            .add_note(click_pitch, snapped_start, duration, 100);
                         self.state.drag = Some(DragMode::Creating { note_id: id });
-                        output.audition_note_on = Some(click_pitch);
                         output.clip_modified = true;
                     }
                 }
@@ -471,9 +436,6 @@ impl<'a> PianoRollWidget<'a> {
                                         || note.pitch != new_pitch
                                     {
                                         note.start_beat = new_start;
-                                        if note.pitch != new_pitch {
-                                            output.audition_note_on = Some(new_pitch);
-                                        }
                                         note.pitch = new_pitch;
                                         output.clip_modified = true;
                                     }
@@ -514,16 +476,6 @@ impl<'a> PianoRollWidget<'a> {
                 if response.drag_stopped() {
                     if let Some(drag_mode) = self.state.drag.take() {
                         match drag_mode {
-                            DragMode::Move { note_id, .. } => {
-                                if let Some(note) = self.clip.find_note_mut(note_id) {
-                                    output.audition_note_off = Some(note.pitch);
-                                }
-                            }
-                            DragMode::Creating { note_id } => {
-                                if let Some(note) = self.clip.find_note_mut(note_id) {
-                                    output.audition_note_off = Some(note.pitch);
-                                }
-                            }
                             _ => {}
                         }
                         self.clip.sort_notes();
