@@ -12,7 +12,7 @@ use eframe::egui;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveView {
@@ -21,6 +21,12 @@ pub enum ActiveView {
     Timeline,
     Mixer,
     Split,
+}
+
+#[derive(Clone, Copy)]
+enum PendingProjectOpen {
+    FileDialog,
+    DirectPath,
 }
 
 pub struct DawApp {
@@ -75,10 +81,13 @@ pub struct DawApp {
     midi_status_message: Option<String>,
     midi_import_rx: Option<Receiver<Result<Option<(MidiClip, f64)>, String>>>,
     midi_export_rx: Option<Receiver<Result<Option<PathBuf>, String>>>,
+    midi_path_input: String,
     project_path: Option<PathBuf>,
+    project_path_input: String,
     project_dirty: bool,
     project_revision: u64,
     project_status_message: Option<String>,
+    pending_project_open: Option<PendingProjectOpen>,
     project_open_rx: Option<Receiver<Result<Option<(PathBuf, LoadedProject)>, String>>>,
     project_save_rx: Option<Receiver<Result<Option<(PathBuf, u64)>, String>>>,
 
@@ -160,13 +169,16 @@ impl DawApp {
             ),
             midi_import_rx: None,
             midi_export_rx: None,
+            midi_path_input: String::new(),
             project_path: None,
+            project_path_input: String::new(),
             project_dirty: true,
             project_revision: 0,
             project_status_message: Some(format!(
                 "Unsaved project · Oxide schema v{}",
                 crate::audio::project::SCHEMA_VERSION
             )),
+            pending_project_open: None,
             project_open_rx: None,
             project_save_rx: None,
             arrangement,
@@ -328,32 +340,35 @@ impl DawApp {
         })
     }
 
+    fn has_pending_file_operation(&self) -> bool {
+        self.file_dialog_rx.is_some()
+            || self.midi_import_rx.is_some()
+            || self.midi_export_rx.is_some()
+            || self.project_open_rx.is_some()
+            || self.project_save_rx.is_some()
+    }
+
     fn open_project_dialog(&mut self, frame: &eframe::Frame) {
         if self.project_open_rx.is_some() || self.project_save_rx.is_some() {
             return;
         }
+        if self.project_dirty {
+            self.pending_project_open = Some(PendingProjectOpen::FileDialog);
+            return;
+        }
+        self.start_open_project_dialog(frame);
+    }
+
+    fn start_open_project_dialog(&mut self, frame: &eframe::Frame) {
         let (tx, rx) = channel();
         self.project_open_rx = Some(rx);
         self.project_status_message = Some("Opening Oxide project...".to_string());
-        let confirm_discard = self.project_dirty.then(|| {
-            rfd::MessageDialog::new()
-                .set_title("Discard Unsaved Changes?")
-                .set_description("Opening another project will replace the current session.")
-                .set_buttons(rfd::MessageButtons::YesNo)
-                .set_level(rfd::MessageLevel::Warning)
-                .set_parent(frame)
-        });
         let dialog = rfd::FileDialog::new()
             .add_filter("Oxide Project", &["oxide"])
             .set_title("Open Oxide Project")
             .set_parent(frame);
 
         std::thread::spawn(move || {
-            if confirm_discard.is_some_and(|dialog| dialog.show() != rfd::MessageDialogResult::Yes)
-            {
-                let _ = tx.send(Ok(None));
-                return;
-            }
             let result = dialog
                 .pick_file()
                 .map(|path| ProjectSnapshot::load(&path).map(|project| (path, project)))
@@ -411,6 +426,133 @@ impl DawApp {
         }
     }
 
+    fn open_project_from_path(&mut self) {
+        if self.project_open_rx.is_some() || self.project_save_rx.is_some() {
+            return;
+        }
+        if self.project_dirty {
+            self.pending_project_open = Some(PendingProjectOpen::DirectPath);
+            return;
+        }
+        self.start_open_project_from_path();
+    }
+
+    fn start_open_project_from_path(&mut self) {
+        let path = PathBuf::from(self.project_path_input.trim());
+        if path.as_os_str().is_empty() {
+            self.project_status_message = Some("Enter a project path to open.".to_string());
+            return;
+        }
+        let (tx, rx) = channel();
+        self.project_open_rx = Some(rx);
+        self.project_status_message = Some("Opening Oxide project...".to_string());
+        std::thread::spawn(move || {
+            let result = ProjectSnapshot::load(&path).map(|project| Some((path, project)));
+            let _ = tx.send(result);
+        });
+    }
+
+    fn save_project_to_path(&mut self) {
+        if self.project_save_rx.is_some() || self.project_open_rx.is_some() {
+            return;
+        }
+        let mut path = PathBuf::from(self.project_path_input.trim());
+        if path.as_os_str().is_empty() {
+            self.project_status_message = Some("Enter a project path to save.".to_string());
+            return;
+        }
+        if path.extension().and_then(|extension| extension.to_str()) != Some("oxide") {
+            path.set_extension("oxide");
+            self.project_path_input = path.to_string_lossy().to_string();
+        }
+        if path.exists() && self.project_path.as_ref() != Some(&path) {
+            self.project_status_message = Some(
+                "That project path already exists; choose another path or use Save As.".to_string(),
+            );
+            return;
+        }
+        let snapshot = match self.capture_project() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.project_status_message = Some(format!("Could not prepare project: {error}"));
+                return;
+            }
+        };
+        let revision = self.project_revision;
+        let (tx, rx) = channel();
+        self.project_save_rx = Some(rx);
+        self.project_status_message = Some("Saving Oxide project...".to_string());
+        std::thread::spawn(move || {
+            let result = snapshot.save(&path).map(|()| Some((path, revision)));
+            let _ = tx.send(result);
+        });
+    }
+
+    fn import_midi_from_path(&mut self) {
+        if self.midi_import_rx.is_some() {
+            return;
+        }
+        let path = PathBuf::from(self.midi_path_input.trim());
+        if path.as_os_str().is_empty() {
+            self.midi_status_message = Some("Enter a MIDI file path to import.".to_string());
+            return;
+        }
+        let (tx, rx) = channel();
+        self.midi_import_rx = Some(rx);
+        self.midi_status_message = Some("Importing MIDI...".to_string());
+        std::thread::spawn(move || {
+            let result = std::fs::read(&path)
+                .map_err(|error| format!("Could not read {}: {error}", path.display()))
+                .and_then(|bytes| {
+                    let name = path
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .unwrap_or("Imported MIDI");
+                    MidiClip::from_standard_midi(name, &bytes)
+                })
+                .map(Some);
+            let _ = tx.send(result);
+        });
+    }
+
+    fn export_midi_to_path(&mut self) {
+        if self.midi_export_rx.is_some() {
+            return;
+        }
+        let mut path = PathBuf::from(self.midi_path_input.trim());
+        if path.as_os_str().is_empty() {
+            self.midi_status_message = Some("Enter a MIDI file path to export.".to_string());
+            return;
+        }
+        if !matches!(
+            path.extension().and_then(|extension| extension.to_str()),
+            Some("mid" | "midi")
+        ) {
+            path.set_extension("mid");
+            self.midi_path_input = path.to_string_lossy().to_string();
+        }
+        if path.exists() {
+            self.midi_status_message =
+                Some("That MIDI file already exists; choose a different path.".to_string());
+            return;
+        }
+        let clip = self.active_midi_clip.clone();
+        let bpm = self.bpm;
+        let (tx, rx) = channel();
+        self.midi_export_rx = Some(rx);
+        self.midi_status_message = Some("Exporting MIDI...".to_string());
+        std::thread::spawn(move || {
+            let result = clip
+                .to_standard_midi(bpm)
+                .and_then(|bytes| {
+                    std::fs::write(&path, bytes)
+                        .map_err(|error| format!("Could not write {}: {error}", path.display()))
+                })
+                .map(|()| Some(path));
+            let _ = tx.send(result);
+        });
+    }
+
     fn apply_loaded_project(&mut self, path: PathBuf, project: LoadedProject) {
         self.bpm = project.bpm;
         self.time_sig_num = project.time_signature[0];
@@ -447,6 +589,7 @@ impl DawApp {
         self.arrangement_state.selected_clip_id = None;
         self.editing_arrangement_clip_id = None;
         self.project_path = Some(path.clone());
+        self.project_path_input = path.to_string_lossy().to_string();
         self.project_revision = self.project_revision.wrapping_add(1);
         self.active_view = ActiveView::Arrangement;
 
@@ -551,7 +694,9 @@ impl DawApp {
                 }
                 Ok(None) => {
                     self.file_dialog_rx = None;
-                    self.clip_status_message = None;
+                    self.clip_status_message = Some(
+                        "No file was selected; the chooser was cancelled or unavailable. You can enter a WAV path below.".to_string(),
+                    );
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.file_dialog_rx = None;
@@ -576,6 +721,7 @@ impl DawApp {
                             self.send_command(AudioCommand::SetBpm(bpm));
                             self.sync_synth_params();
                             self.load_current_midi_clip_into_engine();
+                            self.mark_project_modified();
                             if let Some(clip_id) = self.editing_arrangement_clip_id {
                                 if let Some(arr_clip) = self.arrangement.find_clip_mut(clip_id) {
                                     arr_clip.midi_clip = Some(self.active_midi_clip.clone());
@@ -586,7 +732,11 @@ impl DawApp {
                                 "Imported '{name}' ({note_count} notes, {bpm:.1} BPM)."
                             ));
                         }
-                        Ok(None) => self.midi_status_message = None,
+                        Ok(None) => {
+                            self.midi_status_message = Some(
+                                "No MIDI file was selected; the chooser was cancelled or unavailable.".to_string(),
+                            );
+                        }
                         Err(error) => {
                             self.midi_status_message = Some(format!("MIDI import failed: {error}"));
                         }
@@ -607,7 +757,9 @@ impl DawApp {
                     self.midi_export_rx = None;
                     self.midi_status_message = match result {
                         Ok(Some(path)) => Some(format!("Exported MIDI to {}.", path.display())),
-                        Ok(None) => None,
+                        Ok(None) => Some(
+                            "No export location was selected; the chooser was cancelled or unavailable.".to_string(),
+                        ),
                         Err(error) => Some(format!("MIDI export failed: {error}")),
                     };
                 }
@@ -628,9 +780,12 @@ impl DawApp {
                 }
                 Ok(Ok(None)) => {
                     self.project_open_rx = None;
-                    self.project_status_message = self
-                        .project_dirty
-                        .then(|| "Unsaved changes · Ctrl+S to save".to_string());
+                    self.project_status_message = Some(if self.project_dirty {
+                        "Unsaved changes · Ctrl+S to save".to_string()
+                    } else {
+                        "No project was selected; the chooser was cancelled or unavailable."
+                            .to_string()
+                    });
                 }
                 Ok(Err(error)) => {
                     self.project_open_rx = None;
@@ -650,6 +805,7 @@ impl DawApp {
                 Ok(Ok(Some((path, saved_revision)))) => {
                     self.project_save_rx = None;
                     self.project_path = Some(path.clone());
+                    self.project_path_input = path.to_string_lossy().to_string();
                     self.project_dirty = self.project_revision != saved_revision;
                     let filename = path
                         .file_name()
@@ -663,9 +819,12 @@ impl DawApp {
                 }
                 Ok(Ok(None)) => {
                     self.project_save_rx = None;
-                    self.project_status_message = self
-                        .project_dirty
-                        .then(|| "Unsaved changes · Ctrl+S to save".to_string());
+                    self.project_status_message = Some(if self.project_dirty {
+                        "Unsaved changes · Ctrl+S to save".to_string()
+                    } else {
+                        "No save location was selected; the chooser was cancelled or unavailable."
+                            .to_string()
+                    });
                 }
                 Ok(Err(error)) => {
                     self.project_save_rx = None;
@@ -980,6 +1139,23 @@ impl eframe::App for DawApp {
                         self.save_project(frame, true);
                         ui.close();
                     }
+                    ui.separator();
+                    ui.label("Use a path if the system chooser is unavailable:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.project_path_input)
+                            .desired_width(300.0)
+                            .hint_text("/path/to/session.oxide"),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Open Path").clicked() {
+                            self.open_project_from_path();
+                            ui.close();
+                        }
+                        if ui.button("Save to Path").clicked() {
+                            self.save_project_to_path();
+                            ui.close();
+                        }
+                    });
                 });
                 ui.separator();
                 ui.label(
@@ -1556,6 +1732,21 @@ impl eframe::App for DawApp {
                         }
                     });
 
+                    ui.horizontal(|ui| {
+                        ui.label("MIDI path:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.midi_path_input)
+                                .desired_width(320.0)
+                                .hint_text("/path/to/file.mid"),
+                        );
+                        if ui.button("Import Path").clicked() {
+                            self.import_midi_from_path();
+                        }
+                        if ui.button("Export Path").clicked() {
+                            self.export_midi_to_path();
+                        }
+                    });
+
                     if let Some(msg) = &self.midi_status_message {
                         ui.label(
                             egui::RichText::new(msg)
@@ -2001,5 +2192,40 @@ impl eframe::App for DawApp {
                 });
             });
         });
+
+        if self.pending_project_open.is_some() {
+            let mut window_open = true;
+            let mut discard_and_open = false;
+            let mut cancel = false;
+            egui::Window::new("Discard Unsaved Changes?")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut window_open)
+                .show(ui.ctx(), |ui| {
+                    ui.label("Opening another project will replace the current session.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Discard and Open").clicked() {
+                            discard_and_open = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if discard_and_open {
+                match self.pending_project_open.take() {
+                    Some(PendingProjectOpen::FileDialog) => self.start_open_project_dialog(frame),
+                    Some(PendingProjectOpen::DirectPath) => self.start_open_project_from_path(),
+                    None => {}
+                }
+            } else if cancel || !window_open {
+                self.pending_project_open = None;
+                self.project_status_message = Some("Unsaved changes · Ctrl+S to save".to_string());
+            }
+        }
+
+        if self.has_pending_file_operation() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
     }
 }

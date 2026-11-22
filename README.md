@@ -48,11 +48,13 @@
 
 - **Standard MIDI File Import & Export (Phase 10)**:
   - Import and export Standard MIDI Files (`.mid`, `.midi`) from the piano-roll editor.
+  - Direct path fields are available when the desktop file chooser is unavailable.
   - MIDI note positions, durations, velocities, clip length, and initial file tempo are preserved during import/export.
   - Imported MIDI notes from multiple tracks are merged into the active clip.
 
 - **Oxide Project Files (Phase 11)**:
   - Open and save versioned `.oxide` projects from the **File** menu (`Ctrl+O`, `Ctrl+S`, `Ctrl+Shift+S`).
+  - Direct project paths are available in the **File** menu when the desktop chooser is unavailable.
   - Project files use the `com.oxide.daw.project` format identifier and a schema version.
   - Arrangement clips, MIDI notes, tempo/time signature, synth settings, mixer/effects state, and playhead position are restored on open.
   - Audio assets are embedded as stereo float samples, so projects do not depend on external WAV paths.
@@ -90,7 +92,7 @@
 - **Audio Clip & Waveform Timeline**:
   - High-performance downsampled peak overview waveform rendering.
   - Interactive scrubbing and seeking with musical grid overlay.
-  - Drag-and-drop WAV loading and parented system file dialogs for WAV and MIDI files; Linux uses the XDG Desktop Portal with a `zenity` fallback.
+  - Drag-and-drop WAV loading, a direct WAV path field, and system file dialogs; Linux uses the XDG Desktop Portal with a `zenity` fallback.
 
 - **Settings Persistence**:
   - Synth parameters (waveform, ADSR envelope, filter cutoff), track volumes, pans, and master tempo persist across sessions in `settings.toml`.
