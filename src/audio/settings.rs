@@ -148,7 +148,7 @@ impl DawSettings {
 
     pub fn save_to_file<P: AsRef<Path>>(&self, path: P) -> Result<(), String> {
         let content = format!(
-            "# efame DAW persistent configuration\n\
+            "# Oxide DAW persistent configuration\n\
              waveform = \"{}\"\n\
              attack = {:.4}\n\
              decay = {:.4}\n\
@@ -206,7 +206,7 @@ mod tests {
         };
 
         let temp_dir = std::env::temp_dir();
-        let path = temp_dir.join("efame_test_settings_phase7.toml");
+        let path = temp_dir.join("oxide_test_settings_phase7.toml");
 
         original.save_to_file(&path).expect("Failed to save settings");
         let loaded = DawSettings::load_from_file(&path);

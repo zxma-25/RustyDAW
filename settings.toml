@@ -1,4 +1,4 @@
-# efame DAW persistent configuration
+# Oxide DAW persistent configuration
 waveform = "Sawtooth"
 attack = 0.0050
 decay = 0.2000
@@ -7,8 +7,8 @@ release = 0.1500
 cutoff = 3500.0
 volume = 0.500
 bpm = 120.0
-track_vol_0 = 1.200
-track_vol_1 = 1.020
+track_vol_0 = 0.800
+track_vol_1 = 0.000
 track_vol_2 = 1.150
 track_vol_3 = 0.000
 track_pan_0 = 0.000

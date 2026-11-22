@@ -20,20 +20,20 @@ jobs:
           - name: Linux x86_64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            binary_name: efame
-            archive_name: efame-linux-x86_64.tar.gz
+            binary_name: oxide
+            archive_name: oxide-linux-x86_64.tar.gz
 
           - name: Windows x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
-            binary_name: efame.exe
-            archive_name: efame-windows-x86_64.zip
+            binary_name: oxide.exe
+            archive_name: oxide-windows-x86_64.zip
 
           - name: macOS Apple Silicon (ARM64)
             os: macos-latest
             target: aarch64-apple-darwin
-            binary_name: efame
-            archive_name: efame-macos-arm64.tar.gz
+            binary_name: oxide
+            archive_name: oxide-macos-arm64.tar.gz
 
     steps:
       - name: Checkout repository

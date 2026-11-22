@@ -1,7 +1,8 @@
 use crate::audio::{
     Arrangement, ArrangementClip, ArrangementClipKind, AudioClip, AudioCommand, AudioEngine,
-    AudioEngineHandle, AudioTelemetry, DawSettings, MidiClip, PlaybackSource, SnapGrid,
-    TrackChannelStrip, TrackEffectsConfig, TrackMetadata, TransportClock, Waveform, MAX_TRACKS,
+    AudioEngineHandle, AudioTelemetry, DawSettings, MAX_TRACKS, MidiClip, PlaybackSource, SnapGrid,
+    TrackChannelStrip, TrackEffectsConfig, TrackMetadata, TransportClock, Waveform,
+    project::{LoadedProject, ProjectCapture, ProjectSnapshot, SynthProject},
 };
 use crate::ui::widgets::{
     ArrangementState, ArrangementWidget, MixerConsole, PeakMeter, PianoRollState, PianoRollWidget,
@@ -9,8 +10,8 @@ use crate::ui::widgets::{
 };
 use eframe::egui;
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,12 +67,20 @@ pub struct DawApp {
     active_clip: Option<AudioClip>,
     clip_status_message: Option<String>,
     path_input: String,
-    file_dialog_rx: Option<Receiver<PathBuf>>,
+    file_dialog_rx: Option<Receiver<Option<PathBuf>>>,
 
     // MIDI Clip & Piano Roll
     active_midi_clip: MidiClip,
     piano_roll_state: PianoRollState,
     midi_status_message: Option<String>,
+    midi_import_rx: Option<Receiver<Result<Option<(MidiClip, f64)>, String>>>,
+    midi_export_rx: Option<Receiver<Result<Option<PathBuf>, String>>>,
+    project_path: Option<PathBuf>,
+    project_dirty: bool,
+    project_revision: u64,
+    project_status_message: Option<String>,
+    project_open_rx: Option<Receiver<Result<Option<(PathBuf, LoadedProject)>, String>>>,
+    project_save_rx: Option<Receiver<Result<Option<(PathBuf, u64)>, String>>>,
 
     // Multi-Lane Arrangement (Phase 8)
     arrangement: Arrangement,
@@ -149,11 +158,23 @@ impl DawApp {
             midi_status_message: Some(
                 "Phase 7 Multi-Track Mixer active. 4 Tracks: Drums, Lead, Bass, Tone.".to_string(),
             ),
+            midi_import_rx: None,
+            midi_export_rx: None,
+            project_path: None,
+            project_dirty: true,
+            project_revision: 0,
+            project_status_message: Some(format!(
+                "Unsaved project · Oxide schema v{}",
+                crate::audio::project::SCHEMA_VERSION
+            )),
+            project_open_rx: None,
+            project_save_rx: None,
             arrangement,
             arrangement_state: ArrangementState::default(),
             editing_arrangement_clip_id: None,
             arrangement_status_message: Some(
-                "Phase 8 Multi-Lane Arrangement ready. 16-bar demo song loaded across 4 tracks.".to_string(),
+                "Phase 8 Multi-Lane Arrangement ready. 16-bar demo song loaded across 4 tracks."
+                    .to_string(),
             ),
             keyboard_octave: 4,
             held_musical_keys: [false; 128],
@@ -214,11 +235,13 @@ impl DawApp {
     }
 
     fn sync_arrangement_with_engine(&mut self) {
+        self.mark_project_modified();
         let arr = Arc::new(self.arrangement.clone());
         self.send_command(AudioCommand::UpdateArrangement(arr));
     }
 
     fn sync_synth_params(&mut self) {
+        self.mark_project_modified();
         self.send_command(AudioCommand::SetSynthParams {
             waveform: self.synth_waveform,
             attack: self.synth_attack,
@@ -254,9 +277,16 @@ impl DawApp {
         let _ = settings.save_to_file(DawSettings::DEFAULT_FILENAME);
     }
 
+    fn mark_project_modified(&mut self) {
+        self.project_revision = self.project_revision.wrapping_add(1);
+        self.project_dirty = true;
+        self.project_status_message = Some("Unsaved changes · Ctrl+S to save".to_string());
+    }
+
     fn load_wav_from_path(&mut self, path: PathBuf) {
         match AudioClip::from_wav_file(&path) {
             Ok(clip) => {
+                self.mark_project_modified();
                 let name = clip.name.clone();
                 let dur = clip.duration_seconds();
                 let sr = clip.sample_rate;
@@ -269,6 +299,206 @@ impl DawApp {
                 self.clip_status_message = Some(format!("Failed to load WAV: {err}"));
             }
         }
+    }
+
+    fn capture_project(&self) -> Result<ProjectSnapshot, String> {
+        ProjectSnapshot::capture(ProjectCapture {
+            bpm: self.bpm,
+            time_signature: [self.time_sig_num, self.time_sig_den],
+            playhead_frame: self.telemetry.playhead_frame,
+            master_volume: self.volume,
+            master_muted: self.muted,
+            looping: self.looping,
+            playback_source: self.playback_source,
+            metronome_enabled: self.metronome_enabled,
+            metronome_volume: self.metronome_volume,
+            synth: SynthProject {
+                waveform: self.synth_waveform,
+                attack: self.synth_attack,
+                decay: self.synth_decay,
+                sustain: self.synth_sustain,
+                release: self.synth_release,
+                cutoff: self.synth_cutoff,
+            },
+            active_midi_clip: &self.active_midi_clip,
+            active_audio_clip: self.active_clip.as_ref(),
+            tracks: &self.track_strips,
+            effects: &self.track_effects,
+            arrangement: &self.arrangement,
+        })
+    }
+
+    fn open_project_dialog(&mut self, frame: &eframe::Frame) {
+        if self.project_open_rx.is_some() || self.project_save_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        self.project_open_rx = Some(rx);
+        self.project_status_message = Some("Opening Oxide project...".to_string());
+        let confirm_discard = self.project_dirty.then(|| {
+            rfd::MessageDialog::new()
+                .set_title("Discard Unsaved Changes?")
+                .set_description("Opening another project will replace the current session.")
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .set_level(rfd::MessageLevel::Warning)
+                .set_parent(frame)
+        });
+        let dialog = rfd::FileDialog::new()
+            .add_filter("Oxide Project", &["oxide"])
+            .set_title("Open Oxide Project")
+            .set_parent(frame);
+
+        std::thread::spawn(move || {
+            if confirm_discard.is_some_and(|dialog| dialog.show() != rfd::MessageDialogResult::Yes)
+            {
+                let _ = tx.send(Ok(None));
+                return;
+            }
+            let result = dialog
+                .pick_file()
+                .map(|path| ProjectSnapshot::load(&path).map(|project| (path, project)))
+                .transpose();
+            let _ = tx.send(result);
+        });
+    }
+
+    fn save_project(&mut self, frame: &eframe::Frame, save_as: bool) {
+        if self.project_save_rx.is_some() || self.project_open_rx.is_some() {
+            return;
+        }
+        let snapshot = match self.capture_project() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.project_status_message = Some(format!("Could not prepare project: {error}"));
+                return;
+            }
+        };
+        let revision = self.project_revision;
+        let existing_path = if save_as {
+            None
+        } else {
+            self.project_path.clone()
+        };
+        let (tx, rx) = channel();
+        self.project_save_rx = Some(rx);
+        self.project_status_message = Some("Saving Oxide project...".to_string());
+
+        if let Some(path) = existing_path {
+            std::thread::spawn(move || {
+                let result = snapshot.save(&path).map(|()| Some((path, revision)));
+                let _ = tx.send(result);
+            });
+        } else {
+            let dialog = rfd::FileDialog::new()
+                .add_filter("Oxide Project", &["oxide"])
+                .set_file_name("Untitled.oxide")
+                .set_title("Save Oxide Project")
+                .set_parent(frame);
+            std::thread::spawn(move || {
+                let result = dialog
+                    .save_file()
+                    .map(|mut path| {
+                        if path.extension().and_then(|extension| extension.to_str())
+                            != Some("oxide")
+                        {
+                            path.set_extension("oxide");
+                        }
+                        snapshot.save(&path).map(|()| (path, revision))
+                    })
+                    .transpose();
+                let _ = tx.send(result);
+            });
+        }
+    }
+
+    fn apply_loaded_project(&mut self, path: PathBuf, project: LoadedProject) {
+        self.bpm = project.bpm;
+        self.time_sig_num = project.time_signature[0];
+        self.time_sig_den = project.time_signature[1];
+        self.clock.bpm = self.bpm;
+        self.clock.time_sig_num = self.time_sig_num;
+        self.clock.time_sig_den = self.time_sig_den;
+        self.telemetry.playhead_frame = project.playhead_frame;
+        self.volume = project.master_volume;
+        self.muted = project.master_muted;
+        self.looping = project.looping;
+        self.playback_source = project.playback_source;
+        self.metronome_enabled = project.metronome_enabled;
+        self.metronome_volume = project.metronome_volume;
+        self.synth_waveform = project.synth.waveform;
+        self.synth_attack = project.synth.attack;
+        self.synth_decay = project.synth.decay;
+        self.synth_sustain = project.synth.sustain;
+        self.synth_release = project.synth.release;
+        self.synth_cutoff = project.synth.cutoff;
+        self.active_midi_clip = project.active_midi_clip;
+        self.active_clip = project.active_audio_clip;
+        self.arrangement = project.arrangement;
+        self.track_effects = std::array::from_fn(|index| project.tracks[index].effects);
+        for (index, saved_track) in project.tracks.iter().enumerate() {
+            let strip = &mut self.track_strips[index];
+            strip.volume = saved_track.volume;
+            strip.target_volume = saved_track.volume;
+            strip.pan = saved_track.pan;
+            strip.target_pan = saved_track.pan;
+            strip.muted = saved_track.muted;
+            strip.soloed = saved_track.soloed;
+        }
+        self.arrangement_state.selected_clip_id = None;
+        self.editing_arrangement_clip_id = None;
+        self.project_path = Some(path.clone());
+        self.project_revision = self.project_revision.wrapping_add(1);
+        self.active_view = ActiveView::Arrangement;
+
+        if self.active_clip.is_some() {
+            self.load_current_clip_into_engine();
+        } else {
+            self.send_command(AudioCommand::UnloadClip);
+        }
+        self.load_current_midi_clip_into_engine();
+        self.sync_arrangement_with_engine();
+        self.sync_synth_params();
+        self.send_command(AudioCommand::SetVolume(self.volume));
+        self.send_command(AudioCommand::Mute(self.muted));
+        self.send_command(AudioCommand::SetLooping(self.looping));
+        self.send_command(AudioCommand::SetPlaybackSource(self.playback_source));
+        self.send_command(AudioCommand::SetBpm(self.bpm));
+        self.send_command(AudioCommand::Seek(project.playhead_frame));
+        self.send_command(AudioCommand::SetTimeSignature {
+            num: self.time_sig_num,
+            den: self.time_sig_den,
+        });
+        self.send_command(AudioCommand::SetMetronome(self.metronome_enabled));
+        self.send_command(AudioCommand::SetMetronomeVolume(self.metronome_volume));
+        for index in 0..MAX_TRACKS {
+            self.send_command(AudioCommand::SetTrackVolume {
+                track_idx: index,
+                volume: self.track_strips[index].volume,
+            });
+            self.send_command(AudioCommand::SetTrackPan {
+                track_idx: index,
+                pan: self.track_strips[index].pan,
+            });
+            self.send_command(AudioCommand::SetTrackMute {
+                track_idx: index,
+                muted: self.track_strips[index].muted,
+            });
+            self.send_command(AudioCommand::SetTrackSolo {
+                track_idx: index,
+                soloed: self.track_strips[index].soloed,
+            });
+            self.send_command(AudioCommand::SetTrackEffects {
+                track_idx: index,
+                config: self.track_effects[index],
+            });
+        }
+        self.project_status_message = Some(format!(
+            "Opened {}",
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("Oxide project")
+        ));
+        self.project_dirty = false;
     }
 
     fn poll_telemetry(&mut self) {
@@ -314,47 +544,220 @@ impl DawApp {
         }
 
         if let Some(rx) = &self.file_dialog_rx {
-            if let Ok(path) = rx.try_recv() {
-                self.load_wav_from_path(path);
-                self.file_dialog_rx = None;
+            match rx.try_recv() {
+                Ok(Some(path)) => {
+                    self.load_wav_from_path(path);
+                    self.file_dialog_rx = None;
+                }
+                Ok(None) => {
+                    self.file_dialog_rx = None;
+                    self.clip_status_message = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.file_dialog_rx = None;
+                    self.clip_status_message =
+                        Some("WAV file chooser stopped before it could finish.".to_string());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = &self.midi_import_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.midi_import_rx = None;
+                    match result {
+                        Ok(Some((clip, bpm))) => {
+                            let note_count = clip.notes.len();
+                            let name = clip.name.clone();
+                            self.active_midi_clip = clip;
+                            self.bpm = bpm;
+                            self.clock.bpm = bpm;
+                            self.send_command(AudioCommand::SetBpm(bpm));
+                            self.sync_synth_params();
+                            self.load_current_midi_clip_into_engine();
+                            if let Some(clip_id) = self.editing_arrangement_clip_id {
+                                if let Some(arr_clip) = self.arrangement.find_clip_mut(clip_id) {
+                                    arr_clip.midi_clip = Some(self.active_midi_clip.clone());
+                                    self.sync_arrangement_with_engine();
+                                }
+                            }
+                            self.midi_status_message = Some(format!(
+                                "Imported '{name}' ({note_count} notes, {bpm:.1} BPM)."
+                            ));
+                        }
+                        Ok(None) => self.midi_status_message = None,
+                        Err(error) => {
+                            self.midi_status_message = Some(format!("MIDI import failed: {error}"));
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.midi_import_rx = None;
+                    self.midi_status_message =
+                        Some("MIDI import stopped before it could finish.".to_string());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = &self.midi_export_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.midi_export_rx = None;
+                    self.midi_status_message = match result {
+                        Ok(Some(path)) => Some(format!("Exported MIDI to {}.", path.display())),
+                        Ok(None) => None,
+                        Err(error) => Some(format!("MIDI export failed: {error}")),
+                    };
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.midi_export_rx = None;
+                    self.midi_status_message =
+                        Some("MIDI export stopped before it could finish.".to_string());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = &self.project_open_rx {
+            match rx.try_recv() {
+                Ok(Ok(Some((path, project)))) => {
+                    self.project_open_rx = None;
+                    self.apply_loaded_project(path, project);
+                }
+                Ok(Ok(None)) => {
+                    self.project_open_rx = None;
+                    self.project_status_message = self
+                        .project_dirty
+                        .then(|| "Unsaved changes · Ctrl+S to save".to_string());
+                }
+                Ok(Err(error)) => {
+                    self.project_open_rx = None;
+                    self.project_status_message = Some(format!("Could not open project: {error}"));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.project_open_rx = None;
+                    self.project_status_message =
+                        Some("Project open stopped before it could finish.".to_string());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = &self.project_save_rx {
+            match rx.try_recv() {
+                Ok(Ok(Some((path, saved_revision)))) => {
+                    self.project_save_rx = None;
+                    self.project_path = Some(path.clone());
+                    self.project_dirty = self.project_revision != saved_revision;
+                    let filename = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("Oxide project");
+                    self.project_status_message = Some(if self.project_dirty {
+                        format!("Saved {filename}; newer changes need saving")
+                    } else {
+                        format!("Saved {filename}")
+                    });
+                }
+                Ok(Ok(None)) => {
+                    self.project_save_rx = None;
+                    self.project_status_message = self
+                        .project_dirty
+                        .then(|| "Unsaved changes · Ctrl+S to save".to_string());
+                }
+                Ok(Err(error)) => {
+                    self.project_save_rx = None;
+                    self.project_status_message = Some(format!("Could not save project: {error}"));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.project_save_rx = None;
+                    self.project_status_message =
+                        Some("Project save stopped before it could finish.".to_string());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
     }
 
-    fn open_wav_dialog(&mut self) {
+    fn open_wav_dialog(&mut self, frame: &eframe::Frame) {
         let (tx, rx) = channel();
         self.file_dialog_rx = Some(rx);
         self.clip_status_message = Some("Opening file chooser...".to_string());
 
-        std::thread::spawn(move || {
-            if let Ok(output) = std::process::Command::new("zenity")
-                .args([
-                    "--file-selection",
-                    "--title=Select Audio File (WAV)",
-                    "--file-filter=WAV Audio (*.wav, *.WAV) | *.wav *.WAV *.wave",
-                    "--file-filter=All Files | *",
-                ])
-                .output()
-            {
-                if output.status.success() {
-                    let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    if !s.is_empty() {
-                        let path = PathBuf::from(s);
-                        if path.exists() {
-                            let _ = tx.send(path);
-                            return;
-                        }
-                    }
-                }
-            }
+        let dialog = rfd::FileDialog::new()
+            .add_filter("WAV Audio", &["wav", "WAV", "wave"])
+            .set_title("Select Audio File")
+            .set_parent(frame);
 
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter("WAV Audio", &["wav", "WAV", "wave"])
-                .set_title("Select Audio File")
+        std::thread::spawn(move || {
+            let _ = tx.send(dialog.pick_file());
+        });
+    }
+
+    fn open_midi_dialog(&mut self, frame: &eframe::Frame) {
+        let (tx, rx) = channel();
+        self.midi_import_rx = Some(rx);
+        self.midi_status_message = Some("Choose a Standard MIDI file to import...".to_string());
+
+        let dialog = rfd::FileDialog::new()
+            .add_filter("Standard MIDI", &["mid", "midi"])
+            .set_title("Import Standard MIDI File")
+            .set_parent(frame);
+
+        std::thread::spawn(move || {
+            let result = dialog
                 .pick_file()
-            {
-                let _ = tx.send(path);
-            }
+                .map(|path| {
+                    std::fs::read(&path)
+                        .map_err(|error| format!("Could not read {}: {error}", path.display()))
+                        .and_then(|bytes| {
+                            let name = path
+                                .file_stem()
+                                .and_then(|stem| stem.to_str())
+                                .unwrap_or("Imported MIDI");
+                            MidiClip::from_standard_midi(name, &bytes)
+                        })
+                })
+                .transpose();
+            let _ = tx.send(result);
+        });
+    }
+
+    fn export_midi_dialog(&mut self, frame: &eframe::Frame) {
+        let (tx, rx) = channel();
+        self.midi_export_rx = Some(rx);
+        self.midi_status_message =
+            Some("Choose where to export the current MIDI clip...".to_string());
+        let clip = self.active_midi_clip.clone();
+        let bpm = self.bpm;
+        let dialog = rfd::FileDialog::new()
+            .add_filter("Standard MIDI", &["mid"])
+            .set_file_name(format!("{}.mid", clip.name))
+            .set_title("Export Standard MIDI File")
+            .set_parent(frame);
+
+        std::thread::spawn(move || {
+            let result = dialog
+                .save_file()
+                .map(|mut path| {
+                    if !matches!(
+                        path.extension().and_then(|extension| extension.to_str()),
+                        Some("mid" | "midi")
+                    ) {
+                        path.set_extension("mid");
+                    }
+                    clip.to_standard_midi(bpm)
+                        .and_then(|bytes| {
+                            std::fs::write(&path, bytes).map_err(|error| {
+                                format!("Could not write {}: {error}", path.display())
+                            })
+                        })
+                        .map(|()| path)
+                })
+                .transpose();
+            let _ = tx.send(result);
         });
     }
 
@@ -398,13 +801,17 @@ impl DawApp {
         // Octave shifting with Z and X
         if ctx.input(|i| i.key_pressed(egui::Key::Z)) {
             self.keyboard_octave = (self.keyboard_octave - 1).clamp(1, 7);
-            self.midi_status_message =
-                Some(format!("Octave shifted down to Octave {}", self.keyboard_octave));
+            self.midi_status_message = Some(format!(
+                "Octave shifted down to Octave {}",
+                self.keyboard_octave
+            ));
         }
         if ctx.input(|i| i.key_pressed(egui::Key::X)) {
             self.keyboard_octave = (self.keyboard_octave + 1).clamp(1, 7);
-            self.midi_status_message =
-                Some(format!("Octave shifted up to Octave {}", self.keyboard_octave));
+            self.midi_status_message = Some(format!(
+                "Octave shifted up to Octave {}",
+                self.keyboard_octave
+            ));
         }
 
         let base_pitch = ((self.keyboard_octave as i32 + 1) * 12).clamp(0, 115) as u8;
@@ -447,7 +854,10 @@ impl DawApp {
 
         for pitch in note_on_to_send {
             self.held_musical_keys[pitch as usize] = true;
-            self.send_command(AudioCommand::LiveNoteOn { pitch, velocity: 105 });
+            self.send_command(AudioCommand::LiveNoteOn {
+                pitch,
+                velocity: 105,
+            });
         }
         for pitch in note_off_to_send {
             self.held_musical_keys[pitch as usize] = false;
@@ -457,9 +867,56 @@ impl DawApp {
 }
 
 impl eframe::App for DawApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.poll_telemetry();
         self.handle_musical_typing(ui.ctx());
+        let shortcuts = if ui.ctx().egui_wants_keyboard_input() {
+            (false, false, false, false, false, false, false, false)
+        } else {
+            ui.ctx().input(|input| {
+                (
+                    input.modifiers.command && input.key_pressed(egui::Key::O),
+                    input.modifiers.command
+                        && input.modifiers.shift
+                        && input.key_pressed(egui::Key::S),
+                    input.modifiers.command
+                        && !input.modifiers.shift
+                        && input.key_pressed(egui::Key::S),
+                    input.key_pressed(egui::Key::Space),
+                    input.key_pressed(egui::Key::F5),
+                    input.key_pressed(egui::Key::F7),
+                    input.key_pressed(egui::Key::F9),
+                    input.key_pressed(egui::Key::F6),
+                )
+            })
+        };
+        if shortcuts.0 {
+            self.open_project_dialog(frame);
+        }
+        if shortcuts.1 {
+            self.save_project(frame, true);
+        } else if shortcuts.2 {
+            self.save_project(frame, false);
+        }
+        if shortcuts.3 {
+            if self.playing {
+                self.send_command(AudioCommand::Pause);
+            } else {
+                self.send_command(AudioCommand::Play);
+            }
+        }
+        if shortcuts.4 {
+            self.active_view = ActiveView::Arrangement;
+        }
+        if shortcuts.5 {
+            self.active_view = ActiveView::PianoRoll;
+        }
+        if shortcuts.6 {
+            self.active_view = ActiveView::Mixer;
+        }
+        if shortcuts.7 {
+            self.active_view = ActiveView::Timeline;
+        }
 
         // Drag & Drop WAV files
         let dropped_files = ui.ctx().input(|i| i.raw.dropped_files.clone());
@@ -480,8 +937,7 @@ impl eframe::App for DawApp {
             ui.add_space(3.0);
             ui.horizontal(|ui| {
                 ui.add(
-                    egui::Image::new(&self.oxide_icon)
-                        .fit_to_exact_size(egui::vec2(48.0, 48.0)),
+                    egui::Image::new(&self.oxide_icon).fit_to_exact_size(egui::vec2(48.0, 48.0)),
                 );
                 ui.heading("OXIDE");
                 ui.add_space(8.0);
@@ -509,6 +965,40 @@ impl eframe::App for DawApp {
                         }),
                     );
                 });
+            });
+            ui.horizontal(|ui| {
+                ui.menu_button("File", |ui| {
+                    if ui.button("Open Project…   Ctrl+O").clicked() {
+                        self.open_project_dialog(frame);
+                        ui.close();
+                    }
+                    if ui.button("Save Project   Ctrl+S").clicked() {
+                        self.save_project(frame, false);
+                        ui.close();
+                    }
+                    if ui.button("Save Project As…   Ctrl+Shift+S").clicked() {
+                        self.save_project(frame, true);
+                        ui.close();
+                    }
+                });
+                ui.separator();
+                ui.label(
+                    self.project_path
+                        .as_ref()
+                        .and_then(|path| path.file_name())
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("Untitled Project"),
+                );
+                if let Some(message) = &self.project_status_message {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let color = if self.project_dirty {
+                            egui::Color32::from_rgb(240, 180, 90)
+                        } else {
+                            egui::Color32::from_rgb(150, 195, 205)
+                        };
+                        ui.label(egui::RichText::new(message).small().color(color));
+                    });
+                }
             });
             ui.add_space(3.0);
         });
@@ -568,6 +1058,7 @@ impl eframe::App for DawApp {
                     {
                         self.looping = !self.looping;
                         self.send_command(AudioCommand::SetLooping(self.looping));
+                        self.mark_project_modified();
                     }
 
                     ui.separator();
@@ -635,6 +1126,7 @@ impl eframe::App for DawApp {
                     {
                         self.metronome_enabled = !self.metronome_enabled;
                         self.send_command(AudioCommand::SetMetronome(self.metronome_enabled));
+                        self.mark_project_modified();
                     }
 
                     // Mute
@@ -642,18 +1134,19 @@ impl eframe::App for DawApp {
                     if ui.selectable_label(self.muted, mute_text).clicked() {
                         self.muted = !self.muted;
                         self.send_command(AudioCommand::Mute(self.muted));
+                        self.mark_project_modified();
                     }
                 });
             });
 
             ui.add_space(4.0);
 
-            // 2. VIEW SELECTOR TABS (Phase 8: Added 🎼 Arrangement View)
+            // 2. VIEW SELECTOR TABS
             ui.horizontal(|ui| {
                 if ui
                     .selectable_label(
                         self.active_view == ActiveView::Arrangement,
-                        "🎼 Arrangement (Phase 8)",
+                        "🎼 Playlist  F5",
                     )
                     .clicked()
                 {
@@ -662,7 +1155,7 @@ impl eframe::App for DawApp {
                 if ui
                     .selectable_label(
                         self.active_view == ActiveView::PianoRoll,
-                        "🎹 Piano Roll & MIDI",
+                        "🎹 Piano Roll  F7",
                     )
                     .clicked()
                 {
@@ -671,7 +1164,7 @@ impl eframe::App for DawApp {
                 if ui
                     .selectable_label(
                         self.active_view == ActiveView::Mixer,
-                        "🎛 Mixer Console",
+                        "🎛 Mixer  F9",
                     )
                     .clicked()
                 {
@@ -680,7 +1173,7 @@ impl eframe::App for DawApp {
                 if ui
                     .selectable_label(
                         self.active_view == ActiveView::Timeline,
-                        "🌊 Waveform Timeline",
+                        "🌊 Audio Editor  F6",
                     )
                     .clicked()
                 {
@@ -880,6 +1373,7 @@ impl eframe::App for DawApp {
 
                             if let Some(seek_frame) = out.seek_target_frame {
                                 self.send_command(AudioCommand::Seek(seek_frame));
+                                self.mark_project_modified();
                             }
                             if let Some(clip_id) = out.selected_clip_id {
                                 self.arrangement_state.selected_clip_id = Some(clip_id);
@@ -943,6 +1437,13 @@ impl eframe::App for DawApp {
                     ui.horizontal(|ui| {
                         ui.heading("MIDI Clip Editor");
                         ui.separator();
+                        if ui.button("Import MIDI...").clicked() {
+                            self.open_midi_dialog(frame);
+                        }
+                        if ui.button("Export MIDI...").clicked() {
+                            self.export_midi_dialog(frame);
+                        }
+                        ui.separator();
 
                         // Snap Grid Dropdown
                         ui.label("Snap:");
@@ -976,6 +1477,7 @@ impl eframe::App for DawApp {
                                 (self.active_midi_clip.length_beats - len_beats).abs() < 1e-4;
                             if ui.selectable_label(selected, lbl).clicked() {
                                 self.active_midi_clip.set_length_beats(len_beats);
+                                self.mark_project_modified();
                                 self.load_current_midi_clip_into_engine();
                             }
                         }
@@ -986,6 +1488,7 @@ impl eframe::App for DawApp {
                         if ui.button("⏱ Quantize").clicked() {
                             let grid = self.piano_roll_state.snap_grid;
                             self.active_midi_clip.quantize(grid);
+                            self.mark_project_modified();
                             self.load_current_midi_clip_into_engine();
                             self.midi_status_message =
                                 Some(format!("Quantized notes to {} beat grid.", grid));
@@ -994,20 +1497,24 @@ impl eframe::App for DawApp {
                         // Transpose Buttons
                         if ui.button("▼ -1 Oct").clicked() {
                             self.active_midi_clip.transpose(-12);
+                            self.mark_project_modified();
                             self.load_current_midi_clip_into_engine();
                             self.midi_status_message =
                                 Some("Transposed -1 Octave (-12 st).".to_string());
                         }
                         if ui.button("▽ -1 St").clicked() {
                             self.active_midi_clip.transpose(-1);
+                            self.mark_project_modified();
                             self.load_current_midi_clip_into_engine();
                         }
                         if ui.button("△ +1 St").clicked() {
                             self.active_midi_clip.transpose(1);
+                            self.mark_project_modified();
                             self.load_current_midi_clip_into_engine();
                         }
                         if ui.button("▲ +1 Oct").clicked() {
                             self.active_midi_clip.transpose(12);
+                            self.mark_project_modified();
                             self.load_current_midi_clip_into_engine();
                             self.midi_status_message =
                                 Some("Transposed +1 Octave (+12 st).".to_string());
@@ -1017,17 +1524,20 @@ impl eframe::App for DawApp {
                         ui.separator();
                         if ui.button("⎘ 2x Loop").clicked() {
                             self.active_midi_clip.duplicate_loop();
+                            self.mark_project_modified();
                             self.load_current_midi_clip_into_engine();
                             self.midi_status_message = Some("Duplicated loop length.".to_string());
                         }
                         if ui.button("✨ Demo Arp").clicked() {
                             self.active_midi_clip = MidiClip::generate_demo_arpeggio();
+                            self.mark_project_modified();
                             self.load_current_midi_clip_into_engine();
                             self.midi_status_message =
                                 Some("Loaded demo C-Minor arpeggio.".to_string());
                         }
                         if ui.button("🗑 Clear").clicked() {
                             self.active_midi_clip.clear();
+                            self.mark_project_modified();
                             self.load_current_midi_clip_into_engine();
                             self.midi_status_message = Some("Cleared all notes.".to_string());
                         }
@@ -1080,6 +1590,7 @@ impl eframe::App for DawApp {
                         self.send_command(AudioCommand::LiveNoteOff { pitch });
                     }
                     if out.clip_modified {
+                        self.mark_project_modified();
                         self.load_current_midi_clip_into_engine();
                         if let Some(clip_id) = self.editing_arrangement_clip_id {
                             if let Some(arr_clip) = self.arrangement.find_clip_mut(clip_id) {
@@ -1141,12 +1652,14 @@ impl eframe::App for DawApp {
                             track_idx: idx,
                             muted,
                         });
+                        self.mark_project_modified();
                     }
                     if let Some((idx, soloed)) = action.solo_toggled {
                         self.send_command(AudioCommand::SetTrackSolo {
                             track_idx: idx,
                             soloed,
                         });
+                        self.mark_project_modified();
                     }
                     for (track_idx, config) in action.effects_changed.into_iter().enumerate() {
                         if let Some(config) = config {
@@ -1154,6 +1667,7 @@ impl eframe::App for DawApp {
                                 track_idx,
                                 config,
                             });
+                            self.mark_project_modified();
                         }
                     }
                     if let Some(m_vol) = action.master_volume_changed {
@@ -1162,6 +1676,7 @@ impl eframe::App for DawApp {
                     }
                     if let Some(m_muted) = action.master_mute_toggled {
                         self.send_command(AudioCommand::Mute(m_muted));
+                        self.mark_project_modified();
                     }
                 });
 
@@ -1175,12 +1690,13 @@ impl eframe::App for DawApp {
                         ui.heading("Audio Clip Timeline");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button("📂 Open WAV File...").clicked() {
-                                self.open_wav_dialog();
+                                self.open_wav_dialog(frame);
                             }
                             if ui.button("⚡ Reload Demo Loop").clicked() {
                                 let sr =
                                     self.engine.as_ref().map(|e| e.sample_rate).unwrap_or(44100);
                                 self.active_clip = Some(AudioClip::generate_demo_loop(sr));
+                                self.mark_project_modified();
                                 self.clip_status_message =
                                     Some("Loaded demo 120 BPM drum & synth loop.".to_string());
                                 self.load_current_clip_into_engine();
@@ -1189,6 +1705,7 @@ impl eframe::App for DawApp {
                                 self.active_clip = None;
                                 self.send_command(AudioCommand::UnloadClip);
                                 self.clip_status_message = Some("Clip unloaded.".to_string());
+                                self.mark_project_modified();
                             }
                         });
                     });
@@ -1240,6 +1757,7 @@ impl eframe::App for DawApp {
 
                         if let Some(target_frame) = seek_target {
                             self.send_command(AudioCommand::Seek(target_frame));
+                            self.mark_project_modified();
                         }
                     } else {
                         ui.vertical_centered(|ui| {
@@ -1272,6 +1790,7 @@ impl eframe::App for DawApp {
                             self.send_command(AudioCommand::SetPlaybackSource(
                                 PlaybackSource::MidiSynth,
                             ));
+                            self.mark_project_modified();
                         }
                         if ui
                             .selectable_label(self.playback_source == PlaybackSource::Clip, "Clip")
@@ -1279,6 +1798,7 @@ impl eframe::App for DawApp {
                         {
                             self.playback_source = PlaybackSource::Clip;
                             self.send_command(AudioCommand::SetPlaybackSource(PlaybackSource::Clip));
+                            self.mark_project_modified();
                         }
                         if ui
                             .selectable_label(
@@ -1291,6 +1811,7 @@ impl eframe::App for DawApp {
                             self.send_command(AudioCommand::SetPlaybackSource(
                                 PlaybackSource::ToneGenerator,
                             ));
+                            self.mark_project_modified();
                         }
                         if ui
                             .selectable_label(
@@ -1301,6 +1822,7 @@ impl eframe::App for DawApp {
                         {
                             self.playback_source = PlaybackSource::All;
                             self.send_command(AudioCommand::SetPlaybackSource(PlaybackSource::All));
+                            self.mark_project_modified();
                         }
                     });
 
@@ -1456,6 +1978,7 @@ impl eframe::App for DawApp {
                                 self.send_command(AudioCommand::SetMetronomeVolume(
                                     self.metronome_volume,
                                 ));
+                                self.mark_project_modified();
                             }
                         });
 

@@ -18,11 +18,34 @@ pub struct AudioClip {
 impl AudioClip {
     pub const PEAK_CHUNK_SIZE: usize = 256;
 
+    pub fn from_stereo_samples(
+        name: impl Into<String>,
+        sample_rate: u32,
+        samples: Vec<f32>,
+    ) -> Result<Self, String> {
+        if sample_rate == 0 || samples.len() % 2 != 0 {
+            return Err(
+                "Invalid audio asset: expected a sample rate and interleaved stereo data.".into(),
+            );
+        }
+        let frames = samples.len() / 2;
+        let peaks = Self::compute_peaks(&samples, Self::PEAK_CHUNK_SIZE);
+        Ok(Self {
+            name: name.into(),
+            sample_rate,
+            channels: 2,
+            frames,
+            samples: samples.into(),
+            peaks,
+            samples_per_peak: Self::PEAK_CHUNK_SIZE,
+        })
+    }
+
     /// Read and decode a WAV file into normalized interleaved stereo f32 samples.
     pub fn from_wav_file<P: AsRef<Path>>(path: P) -> Result<Self, String> {
         let path = path.as_ref();
-        let mut reader = hound::WavReader::open(path)
-            .map_err(|e| format!("Failed to open WAV file: {e}"))?;
+        let mut reader =
+            hound::WavReader::open(path).map_err(|e| format!("Failed to open WAV file: {e}"))?;
 
         let spec = reader.spec();
         let sample_rate = spec.sample_rate;
@@ -36,10 +59,9 @@ impl AudioClip {
             .to_string();
 
         let raw_samples: Vec<f32> = match spec.sample_format {
-            hound::SampleFormat::Float => reader
-                .samples::<f32>()
-                .map(|s| s.unwrap_or(0.0))
-                .collect(),
+            hound::SampleFormat::Float => {
+                reader.samples::<f32>().map(|s| s.unwrap_or(0.0)).collect()
+            }
             hound::SampleFormat::Int => {
                 let max_val = match bits {
                     8 => i8::MAX as f32,

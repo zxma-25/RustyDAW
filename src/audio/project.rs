@@ -1,0 +1,739 @@
+use super::arrangement::{Arrangement, ArrangementClip, ArrangementClipKind};
+use super::clip::AudioClip;
+use super::effects::TrackEffectsConfig;
+use super::messages::{PlaybackSource, Waveform};
+use super::midi::MidiClip;
+use super::track::{MAX_TRACKS, TrackChannelStrip};
+use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::Path;
+use std::sync::Arc;
+
+const MAGIC: &[u8; 8] = b"OXIDEPRJ";
+const FORMAT_IDENTIFIER: &str = "com.oxide.daw.project";
+pub const SCHEMA_VERSION: u32 = 1;
+const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
+const SAMPLE_BUFFER_SIZE: usize = 4096;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SynthProject {
+    pub waveform: Waveform,
+    pub attack: f32,
+    pub decay: f32,
+    pub sustain: f32,
+    pub release: f32,
+    pub cutoff: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackProject {
+    pub volume: f32,
+    pub pan: f32,
+    pub muted: bool,
+    pub soloed: bool,
+    pub effects: TrackEffectsConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MidiNoteProject {
+    pub id: u64,
+    pub pitch: u8,
+    pub start_beat: f64,
+    pub duration_beats: f64,
+    pub velocity: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MidiClipProject {
+    pub name: String,
+    pub length_beats: f64,
+    pub notes: Vec<MidiNoteProject>,
+}
+
+impl From<&MidiClip> for MidiClipProject {
+    fn from(clip: &MidiClip) -> Self {
+        Self {
+            name: clip.name.clone(),
+            length_beats: clip.length_beats,
+            notes: clip
+                .notes
+                .iter()
+                .map(|note| MidiNoteProject {
+                    id: note.id,
+                    pitch: note.pitch,
+                    start_beat: note.start_beat,
+                    duration_beats: note.duration_beats,
+                    velocity: note.velocity,
+                })
+                .collect(),
+        }
+    }
+}
+
+impl MidiClipProject {
+    fn restore(&self) -> Result<MidiClip, String> {
+        validate_positive_finite("MIDI clip length", self.length_beats)?;
+        let mut clip = MidiClip::new(&self.name, self.length_beats);
+        clip.set_length_beats(self.length_beats);
+        let mut ids = std::collections::HashSet::with_capacity(self.notes.len());
+        let mut next_id = 1u64;
+        for note in &self.notes {
+            validate_positive_finite("MIDI note duration", note.duration_beats)?;
+            if !note.start_beat.is_finite()
+                || note.start_beat < 0.0
+                || note.pitch > 127
+                || !(1..=127).contains(&note.velocity)
+                || note.id == 0
+                || note.id == u64::MAX
+                || !ids.insert(note.id)
+            {
+                return Err("Project contains invalid MIDI note data.".into());
+            }
+            next_id = next_id.max(note.id + 1);
+            let id = clip.add_note(
+                note.pitch,
+                note.start_beat,
+                note.duration_beats,
+                note.velocity,
+            );
+            if let Some(restored) = clip.find_note_mut(id) {
+                restored.id = note.id;
+            }
+        }
+        clip.ensure_next_id(next_id);
+        clip.sort_notes();
+        Ok(clip)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioAssetProject {
+    pub name: String,
+    pub sample_rate: u32,
+    pub frames: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClipContentProject {
+    Midi { clip: MidiClipProject },
+    Audio { asset_index: usize },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArrangementClipProject {
+    pub id: u64,
+    pub name: String,
+    pub track_idx: usize,
+    pub start_beat: f64,
+    pub length_beats: f64,
+    pub color_rgb: (u8, u8, u8),
+    pub content: ClipContentProject,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArrangementProject {
+    pub total_bars: usize,
+    pub loop_enabled: bool,
+    pub loop_start_bar: usize,
+    pub loop_end_bar: usize,
+    pub clips: Vec<ArrangementClipProject>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectDocument {
+    pub format_identifier: String,
+    pub schema_version: u32,
+    pub bpm: f64,
+    pub time_signature: [u32; 2],
+    pub playhead_frame: usize,
+    pub master_volume: f32,
+    pub master_muted: bool,
+    pub looping: bool,
+    pub playback_source: PlaybackSource,
+    pub metronome_enabled: bool,
+    pub metronome_volume: f32,
+    pub synth: SynthProject,
+    pub active_midi_clip: MidiClipProject,
+    pub active_audio_asset: Option<usize>,
+    pub audio_assets: Vec<AudioAssetProject>,
+    pub tracks: [TrackProject; MAX_TRACKS],
+    pub arrangement: ArrangementProject,
+}
+
+pub struct ProjectCapture<'a> {
+    pub bpm: f64,
+    pub time_signature: [u32; 2],
+    pub playhead_frame: usize,
+    pub master_volume: f32,
+    pub master_muted: bool,
+    pub looping: bool,
+    pub playback_source: PlaybackSource,
+    pub metronome_enabled: bool,
+    pub metronome_volume: f32,
+    pub synth: SynthProject,
+    pub active_midi_clip: &'a MidiClip,
+    pub active_audio_clip: Option<&'a AudioClip>,
+    pub tracks: &'a [TrackChannelStrip; MAX_TRACKS],
+    pub effects: &'a [TrackEffectsConfig; MAX_TRACKS],
+    pub arrangement: &'a Arrangement,
+}
+
+pub struct ProjectSnapshot {
+    pub document: ProjectDocument,
+    audio_samples: Vec<Arc<[f32]>>,
+}
+
+pub struct LoadedProject {
+    pub bpm: f64,
+    pub time_signature: [u32; 2],
+    pub playhead_frame: usize,
+    pub master_volume: f32,
+    pub master_muted: bool,
+    pub looping: bool,
+    pub playback_source: PlaybackSource,
+    pub metronome_enabled: bool,
+    pub metronome_volume: f32,
+    pub synth: SynthProject,
+    pub active_midi_clip: MidiClip,
+    pub active_audio_clip: Option<AudioClip>,
+    pub tracks: [TrackProject; MAX_TRACKS],
+    pub arrangement: Arrangement,
+}
+
+impl ProjectSnapshot {
+    pub fn capture(capture: ProjectCapture<'_>) -> Result<Self, String> {
+        let mut assets = Vec::<AudioAssetProject>::new();
+        let mut samples = Vec::<Arc<[f32]>>::new();
+        let mut active_audio_asset = None;
+
+        if let Some(clip) = capture.active_audio_clip {
+            active_audio_asset = Some(register_audio_asset(clip, &mut assets, &mut samples));
+        }
+
+        let mut clips = Vec::with_capacity(capture.arrangement.clips.len());
+        for clip in &capture.arrangement.clips {
+            let content = match clip.kind {
+                ArrangementClipKind::Midi => ClipContentProject::Midi {
+                    clip: MidiClipProject::from(clip.midi_clip.as_ref().ok_or_else(|| {
+                        format!("Arrangement clip '{}' has no MIDI content.", clip.name)
+                    })?),
+                },
+                ArrangementClipKind::Audio => {
+                    let audio = clip.audio_clip.as_deref().ok_or_else(|| {
+                        format!("Arrangement clip '{}' has no audio content.", clip.name)
+                    })?;
+                    ClipContentProject::Audio {
+                        asset_index: register_audio_asset(audio, &mut assets, &mut samples),
+                    }
+                }
+            };
+            clips.push(ArrangementClipProject {
+                id: clip.id,
+                name: clip.name.clone(),
+                track_idx: clip.track_idx,
+                start_beat: clip.start_beat,
+                length_beats: clip.length_beats,
+                color_rgb: clip.color_rgb,
+                content,
+            });
+        }
+
+        let tracks = std::array::from_fn(|index| TrackProject {
+            volume: capture.tracks[index].volume,
+            pan: capture.tracks[index].pan,
+            muted: capture.tracks[index].muted,
+            soloed: capture.tracks[index].soloed,
+            effects: capture.effects[index],
+        });
+
+        Ok(Self {
+            document: ProjectDocument {
+                format_identifier: FORMAT_IDENTIFIER.to_string(),
+                schema_version: SCHEMA_VERSION,
+                bpm: capture.bpm,
+                time_signature: capture.time_signature,
+                playhead_frame: capture.playhead_frame,
+                master_volume: capture.master_volume,
+                master_muted: capture.master_muted,
+                looping: capture.looping,
+                playback_source: capture.playback_source,
+                metronome_enabled: capture.metronome_enabled,
+                metronome_volume: capture.metronome_volume,
+                synth: capture.synth,
+                active_midi_clip: MidiClipProject::from(capture.active_midi_clip),
+                active_audio_asset,
+                audio_assets: assets,
+                tracks,
+                arrangement: ArrangementProject {
+                    total_bars: capture.arrangement.total_bars,
+                    loop_enabled: capture.arrangement.loop_enabled,
+                    loop_start_bar: capture.arrangement.loop_start_bar,
+                    loop_end_bar: capture.arrangement.loop_end_bar,
+                    clips,
+                },
+            },
+            audio_samples: samples,
+        })
+    }
+
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        validate_document(&self.document)?;
+        if self.document.audio_assets.len() != self.audio_samples.len() {
+            return Err("Project audio asset table does not match its embedded data.".into());
+        }
+        for (asset, samples) in self.document.audio_assets.iter().zip(&self.audio_samples) {
+            if asset.frames.checked_mul(2) != Some(samples.len())
+                || samples.iter().any(|sample| !sample.is_finite())
+            {
+                return Err("Project contains an invalid embedded audio asset.".into());
+            }
+        }
+        let manifest = serde_json::to_vec(&self.document)
+            .map_err(|error| format!("Could not encode Oxide project: {error}"))?;
+        if manifest.len() > MAX_MANIFEST_BYTES {
+            return Err("Project manifest exceeds the supported size limit.".into());
+        }
+        let manifest_len = u32::try_from(manifest.len())
+            .map_err(|_| "Project manifest is too large to save.".to_string())?;
+        let file = File::create(path.as_ref())
+            .map_err(|error| format!("Could not create {}: {error}", path.as_ref().display()))?;
+        let mut writer = BufWriter::new(file);
+        writer
+            .write_all(MAGIC)
+            .and_then(|()| writer.write_all(&manifest_len.to_le_bytes()))
+            .and_then(|()| writer.write_all(&manifest))
+            .map_err(|error| format!("Could not write Oxide project header: {error}"))?;
+
+        for samples in &self.audio_samples {
+            let mut buffer = Vec::with_capacity(SAMPLE_BUFFER_SIZE * 4);
+            for chunk in samples.chunks(SAMPLE_BUFFER_SIZE) {
+                buffer.clear();
+                for sample in chunk {
+                    buffer.extend_from_slice(&sample.to_le_bytes());
+                }
+                writer
+                    .write_all(&buffer)
+                    .map_err(|error| format!("Could not write embedded audio: {error}"))?;
+            }
+        }
+        writer
+            .flush()
+            .map_err(|error| format!("Could not finish saving project: {error}"))
+    }
+
+    pub fn load(path: impl AsRef<Path>) -> Result<LoadedProject, String> {
+        let path = path.as_ref();
+        let file = File::open(path)
+            .map_err(|error| format!("Could not open {}: {error}", path.display()))?;
+        let file_len = file
+            .metadata()
+            .map_err(|error| format!("Could not inspect {}: {error}", path.display()))?
+            .len();
+        let mut reader = BufReader::new(file);
+        let mut magic = [0; 8];
+        reader
+            .read_exact(&mut magic)
+            .map_err(|error| format!("Invalid Oxide project header: {error}"))?;
+        if &magic != MAGIC {
+            return Err("This file is not an Oxide project.".into());
+        }
+        let mut length_bytes = [0; 4];
+        reader
+            .read_exact(&mut length_bytes)
+            .map_err(|error| format!("Invalid Oxide project header: {error}"))?;
+        let manifest_len = u32::from_le_bytes(length_bytes) as usize;
+        if manifest_len > MAX_MANIFEST_BYTES || manifest_len as u64 + 12 > file_len {
+            return Err("Oxide project manifest has an invalid size.".into());
+        }
+        let mut manifest = vec![0; manifest_len];
+        reader
+            .read_exact(&mut manifest)
+            .map_err(|error| format!("Could not read Oxide project manifest: {error}"))?;
+        let document: ProjectDocument = serde_json::from_slice(&manifest)
+            .map_err(|error| format!("Invalid Oxide project manifest: {error}"))?;
+        validate_document(&document)?;
+
+        let expected_audio_bytes = document.audio_assets.iter().try_fold(0u64, |total, asset| {
+            let samples = u64::try_from(asset.frames)
+                .ok()?
+                .checked_mul(2)?
+                .checked_mul(4)?;
+            total.checked_add(samples)
+        });
+        let expected_file_len = 12u64
+            .checked_add(manifest_len as u64)
+            .and_then(|length| length.checked_add(expected_audio_bytes?))
+            .ok_or_else(|| "Oxide project audio data size is invalid.".to_string())?;
+        if file_len != expected_file_len {
+            return Err("Oxide project is truncated or contains unexpected trailing data.".into());
+        }
+
+        let mut audio_assets = Vec::with_capacity(document.audio_assets.len());
+        for asset in &document.audio_assets {
+            let sample_count = asset
+                .frames
+                .checked_mul(2)
+                .ok_or_else(|| "Oxide project audio asset is too large.".to_string())?;
+            let mut samples = Vec::new();
+            samples
+                .try_reserve_exact(sample_count)
+                .map_err(|error| format!("Could not allocate audio asset: {error}"))?;
+            let mut bytes = [0; SAMPLE_BUFFER_SIZE * 4];
+            let mut remaining = sample_count;
+            while remaining > 0 {
+                let count = remaining.min(SAMPLE_BUFFER_SIZE);
+                let chunk = &mut bytes[..count * 4];
+                reader
+                    .read_exact(chunk)
+                    .map_err(|error| format!("Could not read embedded audio: {error}"))?;
+                for sample_bytes in chunk.chunks_exact(4) {
+                    let sample = f32::from_le_bytes(sample_bytes.try_into().unwrap());
+                    if !sample.is_finite() {
+                        return Err("Oxide project contains non-finite audio samples.".into());
+                    }
+                    samples.push(sample);
+                }
+                remaining -= count;
+            }
+            audio_assets.push(AudioClip::from_stereo_samples(
+                asset.name.clone(),
+                asset.sample_rate,
+                samples,
+            )?);
+        }
+
+        let active_audio_clip = document
+            .active_audio_asset
+            .map(|index| audio_assets[index].clone());
+        let mut arrangement = Arrangement::new(document.arrangement.total_bars);
+        arrangement.loop_enabled = document.arrangement.loop_enabled;
+        arrangement.loop_start_bar = document.arrangement.loop_start_bar;
+        arrangement.loop_end_bar = document.arrangement.loop_end_bar;
+        for clip in &document.arrangement.clips {
+            let restored = match &clip.content {
+                ClipContentProject::Midi { clip: midi } => ArrangementClip::new_midi(
+                    clip.id,
+                    &clip.name,
+                    clip.track_idx,
+                    clip.start_beat,
+                    midi.restore()?,
+                    clip.color_rgb,
+                ),
+                ClipContentProject::Audio { asset_index } => ArrangementClip::new_audio(
+                    clip.id,
+                    &clip.name,
+                    clip.track_idx,
+                    clip.start_beat,
+                    clip.length_beats,
+                    Arc::new(audio_assets[*asset_index].clone()),
+                    clip.color_rgb,
+                ),
+            };
+            arrangement.add_clip(restored);
+        }
+
+        Ok(LoadedProject {
+            bpm: document.bpm,
+            time_signature: document.time_signature,
+            playhead_frame: document.playhead_frame,
+            master_volume: document.master_volume,
+            master_muted: document.master_muted,
+            looping: document.looping,
+            playback_source: document.playback_source,
+            metronome_enabled: document.metronome_enabled,
+            metronome_volume: document.metronome_volume,
+            synth: document.synth,
+            active_midi_clip: document.active_midi_clip.restore()?,
+            active_audio_clip,
+            tracks: document.tracks,
+            arrangement,
+        })
+    }
+}
+
+fn register_audio_asset(
+    clip: &AudioClip,
+    assets: &mut Vec<AudioAssetProject>,
+    samples: &mut Vec<Arc<[f32]>>,
+) -> usize {
+    if let Some(index) = samples.iter().enumerate().position(|(index, existing)| {
+        Arc::ptr_eq(existing, &clip.samples)
+            && assets[index].name == clip.name
+            && assets[index].sample_rate == clip.sample_rate
+            && assets[index].frames == clip.frames
+    }) {
+        return index;
+    }
+    let index = samples.len();
+    assets.push(AudioAssetProject {
+        name: clip.name.clone(),
+        sample_rate: clip.sample_rate,
+        frames: clip.frames,
+    });
+    samples.push(Arc::clone(&clip.samples));
+    index
+}
+
+fn validate_document(document: &ProjectDocument) -> Result<(), String> {
+    if document.format_identifier != FORMAT_IDENTIFIER {
+        return Err("This Oxide project uses an unknown format identifier.".into());
+    }
+    if document.schema_version != SCHEMA_VERSION {
+        return Err(format!(
+            "Unsupported Oxide project schema version {} (supported version: {}).",
+            document.schema_version, SCHEMA_VERSION
+        ));
+    }
+    if !document.bpm.is_finite() || !(20.0..=400.0).contains(&document.bpm) {
+        return Err("Project tempo must be between 20 and 400 BPM.".into());
+    }
+    let [numerator, denominator] = document.time_signature;
+    if !(1..=32).contains(&numerator) || !matches!(denominator, 1 | 2 | 4 | 8 | 16 | 32) {
+        return Err("Project time signature is invalid.".into());
+    }
+    validate_unit_interval("master volume", document.master_volume)?;
+    validate_unit_interval("metronome volume", document.metronome_volume)?;
+    for (name, value, min, max) in [
+        ("synth attack", document.synth.attack, 0.001, 5.0),
+        ("synth decay", document.synth.decay, 0.001, 5.0),
+        ("synth sustain", document.synth.sustain, 0.0, 1.0),
+        ("synth release", document.synth.release, 0.001, 5.0),
+        ("synth cutoff", document.synth.cutoff, 100.0, 20_000.0),
+    ] {
+        if !value.is_finite() || !(min..=max).contains(&value) {
+            return Err(format!("Project {name} is outside its supported range."));
+        }
+    }
+    if document.tracks.iter().any(|track| {
+        !track.volume.is_finite()
+            || !(0.0..=2.0).contains(&track.volume)
+            || !track.pan.is_finite()
+            || !(-1.0..=1.0).contains(&track.pan)
+            || !valid_effects(track.effects)
+    }) {
+        return Err("Project contains invalid mixer track settings.".into());
+    }
+    for asset in &document.audio_assets {
+        if asset.sample_rate == 0 || asset.frames > usize::MAX / 2 {
+            return Err("Project contains an invalid audio asset.".into());
+        }
+    }
+    let arrangement = &document.arrangement;
+    if arrangement.total_bars < 4
+        || arrangement.loop_start_bar == 0
+        || arrangement.loop_end_bar < arrangement.loop_start_bar
+    {
+        return Err("Project arrangement loop settings are invalid.".into());
+    }
+    if arrangement.loop_start_bar > arrangement.total_bars
+        || arrangement.loop_end_bar > arrangement.total_bars.saturating_add(1)
+    {
+        return Err("Project loop points extend beyond the arrangement.".into());
+    }
+    let mut clip_ids = std::collections::HashSet::with_capacity(arrangement.clips.len());
+    for clip in &arrangement.clips {
+        if clip.id == 0
+            || clip.id == u64::MAX
+            || !clip_ids.insert(clip.id)
+            || clip.track_idx >= MAX_TRACKS
+            || !clip.start_beat.is_finite()
+            || clip.start_beat < 0.0
+            || !clip.length_beats.is_finite()
+            || clip.length_beats <= 0.0
+        {
+            return Err("Project contains invalid arrangement clip data.".into());
+        }
+        match &clip.content {
+            ClipContentProject::Midi { clip } => {
+                clip.restore()?;
+            }
+            ClipContentProject::Audio { asset_index }
+                if *asset_index >= document.audio_assets.len() =>
+            {
+                return Err("Project references a missing audio asset.".into());
+            }
+            ClipContentProject::Audio { .. } => {}
+        }
+    }
+    document.active_midi_clip.restore()?;
+    if document
+        .active_audio_asset
+        .is_some_and(|index| index >= document.audio_assets.len())
+    {
+        return Err("Project references a missing active audio asset.".into());
+    }
+    Ok(())
+}
+
+fn valid_effects(effects: TrackEffectsConfig) -> bool {
+    let ranges = [
+        (effects.eq.frequency_hz, 20.0, 20_000.0),
+        (effects.eq.gain_db, -18.0, 18.0),
+        (effects.eq.q, 0.1, 10.0),
+        (effects.delay.time_ms, 1.0, 2_000.0),
+        (effects.delay.feedback, 0.0, 0.92),
+        (effects.delay.mix, 0.0, 1.0),
+        (effects.reverb.room_size, 0.1, 0.95),
+        (effects.reverb.mix, 0.0, 1.0),
+        (effects.compressor.threshold_db, -60.0, 0.0),
+        (effects.compressor.ratio, 1.0, 20.0),
+        (effects.compressor.attack_ms, 0.1, 200.0),
+        (effects.compressor.release_ms, 5.0, 2_000.0),
+        (effects.compressor.makeup_db, 0.0, 24.0),
+    ];
+    ranges
+        .iter()
+        .all(|(value, min, max)| value.is_finite() && (*min..=*max).contains(value))
+}
+
+fn validate_positive_finite(label: &str, value: f64) -> Result<(), String> {
+    if value.is_finite() && value > 0.0 {
+        Ok(())
+    } else {
+        Err(format!("Project {label} must be a positive finite value."))
+    }
+}
+
+fn validate_unit_interval(label: &str, value: f32) -> Result<(), String> {
+    if value.is_finite() && (0.0..=1.0).contains(&value) {
+        Ok(())
+    } else {
+        Err(format!("Project {label} must be between 0 and 1."))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::TrackChannelStrip;
+
+    fn demo_snapshot() -> ProjectSnapshot {
+        let arrangement = Arrangement::create_demo_project(8_000);
+        let active_midi_clip = MidiClip::generate_demo_arpeggio();
+        let active_audio_clip = arrangement.clips[0].audio_clip.as_deref().unwrap().clone();
+        let mut tracks =
+            std::array::from_fn(|index| TrackChannelStrip::new(0.5 + index as f32 * 0.1, 0.0));
+        tracks[1].muted = true;
+        tracks[2].soloed = true;
+        let mut effects = [TrackEffectsConfig::default(); MAX_TRACKS];
+        effects[2].eq.enabled = true;
+        effects[2].eq.gain_db = 6.0;
+        ProjectSnapshot::capture(ProjectCapture {
+            bpm: 123.0,
+            time_signature: [4, 4],
+            playhead_frame: 12_345,
+            master_volume: 0.7,
+            master_muted: false,
+            looping: true,
+            playback_source: PlaybackSource::All,
+            metronome_enabled: true,
+            metronome_volume: 0.4,
+            synth: SynthProject {
+                waveform: Waveform::Triangle,
+                attack: 0.2,
+                decay: 0.4,
+                sustain: 0.7,
+                release: 0.8,
+                cutoff: 3200.0,
+            },
+            active_midi_clip: &active_midi_clip,
+            active_audio_clip: Some(&active_audio_clip),
+            tracks: &tracks,
+            effects: &effects,
+            arrangement: &arrangement,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn project_round_trip_preserves_arrangement_mixer_and_audio_assets() {
+        let snapshot = demo_snapshot();
+        let path = std::env::temp_dir().join(format!(
+            "oxide-project-roundtrip-{}.oxide",
+            std::process::id()
+        ));
+        snapshot.save(&path).unwrap();
+        let loaded = ProjectSnapshot::load(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+
+        assert_eq!(loaded.bpm, 123.0);
+        assert_eq!(loaded.time_signature, [4, 4]);
+        assert_eq!(loaded.playhead_frame, 12_345);
+        assert_eq!(loaded.synth.waveform, Waveform::Triangle);
+        assert_eq!(loaded.tracks[2].volume, 0.7);
+        assert!(loaded.tracks[1].muted);
+        assert!(loaded.tracks[2].soloed);
+        assert!(loaded.tracks[2].effects.eq.enabled);
+        assert_eq!(loaded.tracks[2].effects.eq.gain_db, 6.0);
+        assert_eq!(loaded.arrangement.clips.len(), 6);
+        assert_eq!(loaded.active_midi_clip.notes.len(), 36);
+        assert!(
+            loaded
+                .active_audio_clip
+                .as_ref()
+                .is_some_and(|audio| audio.frames > 0)
+        );
+        assert!(loaded.arrangement.clips.iter().any(|clip| {
+            clip.kind == ArrangementClipKind::Audio
+                && clip
+                    .audio_clip
+                    .as_ref()
+                    .is_some_and(|audio| audio.frames > 0)
+        }));
+    }
+
+    #[test]
+    fn project_load_rejects_bad_magic_and_truncated_audio() {
+        let path = std::env::temp_dir().join(format!(
+            "oxide-project-invalid-{}.oxide",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"not oxide").unwrap();
+        assert!(ProjectSnapshot::load(&path).is_err());
+        demo_snapshot().save(&path).unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(size - 1)
+            .unwrap();
+        assert!(ProjectSnapshot::load(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn midi_project_restore_rejects_non_finite_notes() {
+        let clip = MidiClipProject {
+            name: "Invalid".into(),
+            length_beats: 4.0,
+            notes: vec![MidiNoteProject {
+                id: 1,
+                pitch: 60,
+                start_beat: f64::NAN,
+                duration_beats: 1.0,
+                velocity: 100,
+            }],
+        };
+        assert!(clip.restore().is_err());
+    }
+
+    #[test]
+    fn restored_midi_clip_keeps_note_ids_unique_after_deletions() {
+        let mut clip = MidiClip::new("IDs", 4.0);
+        for pitch in 60..65 {
+            clip.add_note(pitch, 0.0, 1.0, 100);
+        }
+        clip.remove_note(1);
+        clip.remove_note(2);
+        clip.remove_note(3);
+
+        let mut restored = MidiClipProject::from(&clip).restore().unwrap();
+
+        assert_eq!(restored.notes[0].id, 4);
+        assert_eq!(restored.notes[1].id, 5);
+        assert_eq!(restored.add_note(72, 2.0, 0.5, 90), 6);
+    }
+}

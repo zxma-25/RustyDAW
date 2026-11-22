@@ -1,3 +1,9 @@
+use midly::{
+    Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind,
+    num::{u4, u7, u15, u24, u28},
+};
+use std::collections::BTreeMap;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MidiNote {
     pub id: u64,
@@ -62,12 +68,27 @@ impl MidiClip {
         }
     }
 
-    pub fn add_note(&mut self, pitch: u8, start_beat: f64, duration_beats: f64, velocity: u8) -> u64 {
+    pub fn add_note(
+        &mut self,
+        pitch: u8,
+        start_beat: f64,
+        duration_beats: f64,
+        velocity: u8,
+    ) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        self.notes
-            .push(MidiNote::new(id, pitch, start_beat, duration_beats, velocity));
+        self.notes.push(MidiNote::new(
+            id,
+            pitch,
+            start_beat,
+            duration_beats,
+            velocity,
+        ));
         id
+    }
+
+    pub(crate) fn ensure_next_id(&mut self, next_id: u64) {
+        self.next_id = self.next_id.max(next_id);
     }
 
     pub fn remove_note(&mut self, id: u64) {
@@ -140,6 +161,187 @@ impl MidiClip {
                 .partial_cmp(&b.start_beat)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+    }
+
+    pub fn from_standard_midi(
+        name: impl Into<String>,
+        bytes: &[u8],
+    ) -> Result<(Self, f64), String> {
+        let smf = Smf::parse(bytes).map_err(|error| format!("Invalid MIDI file: {error}"))?;
+        let ticks_per_beat = match smf.header.timing {
+            Timing::Metrical(ppq) if ppq.as_int() > 0 => ppq.as_int() as u64,
+            Timing::Metrical(_) => {
+                return Err("MIDI file has an invalid ticks-per-beat value.".into());
+            }
+            Timing::Timecode(_, _) => {
+                return Err(
+                    "SMPTE timecode MIDI files are not supported; use metrical timing.".into(),
+                );
+            }
+        };
+
+        let mut tempo = None;
+        let mut imported_notes = Vec::new();
+        let mut end_tick = 0u64;
+
+        for track in &smf.tracks {
+            let mut tick = 0u64;
+            let mut active: BTreeMap<(u8, u8), Vec<(u64, u8)>> = BTreeMap::new();
+
+            for event in track {
+                tick = tick.saturating_add(event.delta.as_int() as u64);
+                end_tick = end_tick.max(tick);
+
+                match event.kind {
+                    TrackEventKind::Meta(MetaMessage::Tempo(micros_per_beat))
+                        if micros_per_beat.as_int() > 0 =>
+                    {
+                        if tempo.is_none_or(|(tempo_tick, _)| tick < tempo_tick) {
+                            tempo = Some((tick, micros_per_beat.as_int()));
+                        }
+                    }
+                    TrackEventKind::Midi {
+                        channel,
+                        message: MidiMessage::NoteOn { key, vel },
+                    } if vel.as_int() > 0 => {
+                        active
+                            .entry((channel.as_int(), key.as_int()))
+                            .or_default()
+                            .push((tick, vel.as_int()));
+                    }
+                    TrackEventKind::Midi {
+                        channel,
+                        message: MidiMessage::NoteOff { key, .. },
+                    }
+                    | TrackEventKind::Midi {
+                        channel,
+                        message: MidiMessage::NoteOn { key, vel: _ },
+                    } => {
+                        let note_key = (channel.as_int(), key.as_int());
+                        if let Some(starts) = active.get_mut(&note_key) {
+                            if !starts.is_empty() {
+                                let (start_tick, velocity) = starts.remove(0);
+                                imported_notes.push((
+                                    start_tick,
+                                    tick.max(start_tick.saturating_add(1)),
+                                    key.as_int(),
+                                    velocity,
+                                ));
+                            }
+                            if starts.is_empty() {
+                                active.remove(&note_key);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            for ((_, pitch), starts) in active {
+                for (start_tick, velocity) in starts {
+                    imported_notes.push((
+                        start_tick,
+                        tick.max(start_tick.saturating_add(ticks_per_beat)),
+                        pitch,
+                        velocity,
+                    ));
+                }
+            }
+        }
+
+        imported_notes.sort_by_key(|note| note.0);
+        let tempo_bpm = tempo
+            .filter(|(_, micros)| *micros > 0)
+            .map(|(_, micros)| (60_000_000.0 / micros as f64).clamp(20.0, 400.0))
+            .unwrap_or(120.0);
+        let final_tick = imported_notes
+            .iter()
+            .map(|note| note.1)
+            .max()
+            .unwrap_or(0)
+            .max(end_tick);
+        let mut clip = Self::new(name, (final_tick as f64 / ticks_per_beat as f64).max(4.0));
+        for (start_tick, end_tick, pitch, velocity) in imported_notes {
+            clip.add_note(
+                pitch,
+                start_tick as f64 / ticks_per_beat as f64,
+                (end_tick - start_tick) as f64 / ticks_per_beat as f64,
+                velocity,
+            );
+        }
+
+        Ok((clip, tempo_bpm))
+    }
+
+    pub fn to_standard_midi(&self, tempo_bpm: f64) -> Result<Vec<u8>, String> {
+        const TICKS_PER_BEAT: u64 = 480;
+        const MAX_DELTA: u64 = (1 << 28) - 1;
+        let micros_per_beat = (60_000_000.0 / tempo_bpm.clamp(20.0, 400.0))
+            .round()
+            .clamp(1.0, 0xFF_FFFF as f64) as u32;
+        let mut events = vec![TrackEvent {
+            delta: u28::new(0),
+            kind: TrackEventKind::Meta(MetaMessage::Tempo(u24::new(micros_per_beat))),
+        }];
+
+        let mut note_events = Vec::with_capacity(self.notes.len() * 2);
+        for note in &self.notes {
+            let start = (note.start_beat.max(0.0) * TICKS_PER_BEAT as f64)
+                .round()
+                .min(MAX_DELTA as f64) as u64;
+            let end = (note
+                .end_beat()
+                .max(note.start_beat + 1.0 / TICKS_PER_BEAT as f64)
+                * TICKS_PER_BEAT as f64)
+                .round()
+                .min(MAX_DELTA as f64) as u64;
+            note_events.push((start, true, note.pitch, note.velocity));
+            note_events.push((end.max(start + 1), false, note.pitch, note.velocity));
+        }
+        note_events.sort_by_key(|(tick, is_on, _, _)| (*tick, *is_on));
+
+        let mut previous_tick = 0u64;
+        for (tick, is_on, pitch, velocity) in note_events {
+            let delta = tick.saturating_sub(previous_tick).min(MAX_DELTA) as u32;
+            previous_tick = tick;
+            let message = if is_on {
+                MidiMessage::NoteOn {
+                    key: u7::new(pitch.min(127)),
+                    vel: u7::new(velocity.clamp(1, 127)),
+                }
+            } else {
+                MidiMessage::NoteOff {
+                    key: u7::new(pitch.min(127)),
+                    vel: u7::new(0),
+                }
+            };
+            events.push(TrackEvent {
+                delta: u28::new(delta),
+                kind: TrackEventKind::Midi {
+                    channel: u4::new(0),
+                    message,
+                },
+            });
+        }
+        let clip_end_tick = (self.length_beats.max(0.0) * TICKS_PER_BEAT as f64)
+            .round()
+            .min(MAX_DELTA as f64) as u64;
+        events.push(TrackEvent {
+            delta: u28::new(clip_end_tick.saturating_sub(previous_tick).min(MAX_DELTA) as u32),
+            kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+        });
+
+        let smf = Smf {
+            header: Header::new(
+                Format::SingleTrack,
+                Timing::Metrical(u15::new(TICKS_PER_BEAT as u16)),
+            ),
+            tracks: vec![events],
+        };
+        let mut bytes = Vec::new();
+        smf.write_std(&mut bytes)
+            .map_err(|error| format!("Failed to encode MIDI file: {error}"))?;
+        Ok(bytes)
     }
 
     /// Generates a pleasant melodic demo chord progression & arpeggio
@@ -274,5 +476,109 @@ mod tests {
 
         let freq_a4 = MidiNote::pitch_to_freq(69);
         assert!((freq_a4 - 440.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn standard_midi_round_trip_preserves_notes_clip_length_and_tempo() {
+        let mut clip = MidiClip::new("Round Trip", 12.0);
+        clip.add_note(60, 0.5, 1.25, 101);
+        clip.add_note(44, 8.0, 0.5, 77);
+
+        let bytes = clip.to_standard_midi(123.0).unwrap();
+        let (imported, bpm) = MidiClip::from_standard_midi("Imported", &bytes).unwrap();
+
+        assert_eq!(imported.notes.len(), 2);
+        assert_eq!(imported.notes[0].pitch, 60);
+        assert_eq!(imported.notes[0].velocity, 101);
+        assert!((imported.notes[0].start_beat - 0.5).abs() < 1e-4);
+        assert!((imported.notes[0].duration_beats - 1.25).abs() < 1e-4);
+        assert_eq!(imported.notes[1].pitch, 44);
+        assert!((imported.length_beats - 12.0).abs() < 1e-4);
+        assert!((bpm - 123.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn standard_midi_import_rejects_malformed_files() {
+        assert!(MidiClip::from_standard_midi("Invalid", b"not a midi file").is_err());
+    }
+
+    #[test]
+    fn standard_midi_import_merges_tracks_and_uses_earliest_tempo() {
+        let track_one = vec![
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Midi {
+                    channel: u4::new(0),
+                    message: MidiMessage::NoteOn {
+                        key: u7::new(60),
+                        vel: u7::new(90),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: u28::new(480),
+                kind: TrackEventKind::Midi {
+                    channel: u4::new(0),
+                    message: MidiMessage::NoteOn {
+                        key: u7::new(60),
+                        vel: u7::new(0),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Meta(MetaMessage::Tempo(u24::new(600_000))),
+            },
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+            },
+        ];
+        let track_two = vec![
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Meta(MetaMessage::Tempo(u24::new(500_000))),
+            },
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Midi {
+                    channel: u4::new(1),
+                    message: MidiMessage::NoteOn {
+                        key: u7::new(67),
+                        vel: u7::new(75),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: u28::new(480),
+                kind: TrackEventKind::Midi {
+                    channel: u4::new(1),
+                    message: MidiMessage::NoteOff {
+                        key: u7::new(67),
+                        vel: u7::new(0),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+            },
+        ];
+        let smf = Smf {
+            header: Header::new(Format::Parallel, Timing::Metrical(u15::new(480))),
+            tracks: vec![track_one, track_two],
+        };
+        let mut bytes = Vec::new();
+        smf.write_std(&mut bytes).unwrap();
+
+        let (clip, bpm) = MidiClip::from_standard_midi("Tracks", &bytes).unwrap();
+
+        assert_eq!(clip.notes.len(), 2);
+        assert_eq!(clip.notes[0].pitch, 60);
+        assert_eq!(clip.notes[0].velocity, 90);
+        assert!((clip.notes[0].duration_beats - 1.0).abs() < 1e-4);
+        assert_eq!(clip.notes[1].pitch, 67);
+        assert!((clip.notes[1].duration_beats - 1.0).abs() < 1e-4);
+        assert!((bpm - 120.0).abs() < 0.01);
     }
 }

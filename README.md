@@ -46,10 +46,24 @@
   - Effect parameters are bounded and applied on the audio thread through the existing lock-free command queue.
   - DSP buffers are allocated before audio processing begins; the callback performs no effect-related allocations or locking.
 
+- **Standard MIDI File Import & Export (Phase 10)**:
+  - Import and export Standard MIDI Files (`.mid`, `.midi`) from the piano-roll editor.
+  - MIDI note positions, durations, velocities, clip length, and initial file tempo are preserved during import/export.
+  - Imported MIDI notes from multiple tracks are merged into the active clip.
+
+- **Oxide Project Files (Phase 11)**:
+  - Open and save versioned `.oxide` projects from the **File** menu (`Ctrl+O`, `Ctrl+S`, `Ctrl+Shift+S`).
+  - Project files use the `com.oxide.daw.project` format identifier and a schema version.
+  - Arrangement clips, MIDI notes, tempo/time signature, synth settings, mixer/effects state, and playhead position are restored on open.
+  - Audio assets are embedded as stereo float samples, so projects do not depend on external WAV paths.
+  - Opening a project with unsaved changes asks before replacing the current session.
+- **FL Studio-inspired workflow**:
+  - Space toggles playback; `F5` opens Playlist, `F6` Audio Editor, `F7` Piano Roll, and `F9` Mixer.
+
 - **Piano-Roll & MIDI Clip Editor (Phase 6)**:
   - 88-key interactive vertical keyboard (A0 to C8) with pitch auditioning on click.
   - Interactive grid editing:
-    - Click and drag on empty grid to create notes with configurable snap grid (`1/32`, `1/16`, `1/8`, `1/4`,Thinking `1 Bar`).
+    - Click and drag on empty grid to create notes with configurable snap grid (`1/32`, `1/16`, `1/8`, `1/4`, `1 Bar`).
     - Drag note body to move in time and pitch with live pitch auditioning.
     - Drag note right-edge handle to resize duration.
     - Right-click note to delete.
@@ -76,7 +90,7 @@
 - **Audio Clip & Waveform Timeline**:
   - High-performance downsampled peak overview waveform rendering.
   - Interactive scrubbing and seeking with musical grid overlay.
-  - Drag-and-drop WAV loading and system file dialog chooser (`zenity` / `rfd`).
+  - Drag-and-drop WAV loading and parented system file dialogs for WAV and MIDI files; Linux uses the XDG Desktop Portal with a `zenity` fallback.
 
 - **Settings Persistence**:
   - Synth parameters (waveform, ADSR envelope, filter cutoff), track volumes, pans, and master tempo persist across sessions in `settings.toml`.
@@ -126,8 +140,8 @@ cargo run --release
 cargo test
 ```
 
-## What's Next (Phase 10+)
+## What's Next (Phase 12+)
 
-- Standard MIDI file (.mid) import and export.
 - Offline WAV bouncing/exporting.
-- Project file serialization (.efame).
+
+Standard MIDI files remain interoperable `.mid`/`.midi` files and are distinct from native `.oxide` projects.
