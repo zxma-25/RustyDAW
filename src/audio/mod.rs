@@ -6,6 +6,7 @@ pub mod effects;
 pub mod engine;
 pub mod messages;
 pub mod midi;
+pub mod project;
 pub mod settings;
 pub mod synth;
 pub mod track;

@@ -1,9 +1,10 @@
-# AI Prompt for Continuing the efame DAW Project
+# AI Prompt for Continuing the Oxide DAW Project
 
 ## Goal
-Create an Antigravity sub‑agent (or run directly) that **examines the current codebase** in the `efame` repository and **continues working on the remaining phases** of the DAW implementation. The agent should:
+Create an Antigravity sub-agent (or run directly) that **examines the current codebase** in the Oxide repository and **continues working on the remaining phases** of the DAW implementation. The agent should:
 1. **Identify which phases are incomplete** based on the roadmap and existing source files.
-2. **Prioritise the next logical phase** (currently Phase 6 – Piano‑Roll UI and MIDI clip editing).
+2. **Prioritise the next logical phase** (currently Phase 12 – Offline WAV bouncing/exporting).
+   - Preserve the versioned `.oxide` project format and keep Standard MIDI (`.mid` / `.midi`) interchange separate from native project files.
 3. **Implement the missing functionality** while respecting the project constraints:
    - Use `eframe/egui` for all UI components.
    - Keep real‑time audio processing lock‑free and heap‑allocation‑free.
@@ -35,4 +36,4 @@ Create an Antigravity sub‑agent (or run directly) that **examines the current 
 5. **Provide a short status report** after completing each step, including any open questions or decisions that need user input.
 
 ---
-*This prompt is intended for the Antigravity AI to autonomously continue the development of the efame DAW project. Adjust the steps as needed based on the actual state of the codebase.*
+*This prompt is intended for the Antigravity AI to autonomously continue the development of the Oxide DAW project. Adjust the steps as needed based on the actual state of the codebase.*

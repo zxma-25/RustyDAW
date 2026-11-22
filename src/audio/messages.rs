@@ -1,9 +1,10 @@
 use super::arrangement::Arrangement;
 use super::effects::TrackEffectsConfig;
 use super::midi::MidiClip;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Waveform {
     Sine,
     Saw,
@@ -32,7 +33,7 @@ impl Waveform {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlaybackSource {
     ToneGenerator,
     Clip,
@@ -55,7 +56,10 @@ pub enum AudioCommand {
     SetLooping(bool),
     Mute(bool),
     SetBpm(f64),
-    SetTimeSignature { num: u32, den: u32 },
+    SetTimeSignature {
+        num: u32,
+        den: u32,
+    },
     SetMetronome(bool),
     SetMetronomeVolume(f32),
 
@@ -67,8 +71,13 @@ pub enum AudioCommand {
     UnloadClip,
 
     // MIDI & Synthesizer
-    LiveNoteOn { pitch: u8, velocity: u8 },
-    LiveNoteOff { pitch: u8 },
+    LiveNoteOn {
+        pitch: u8,
+        velocity: u8,
+    },
+    LiveNoteOff {
+        pitch: u8,
+    },
     LoadMidiClip(Arc<MidiClip>),
     UnloadMidiClip,
     SetSynthParams {

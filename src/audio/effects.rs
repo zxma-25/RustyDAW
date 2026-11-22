@@ -1,6 +1,7 @@
+use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct EqConfig {
     pub enabled: bool,
     pub frequency_hz: f32,
@@ -19,7 +20,7 @@ impl Default for EqConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DelayConfig {
     pub enabled: bool,
     pub time_ms: f32,
@@ -38,7 +39,7 @@ impl Default for DelayConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ReverbConfig {
     pub enabled: bool,
     pub room_size: f32,
@@ -55,7 +56,7 @@ impl Default for ReverbConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CompressorConfig {
     pub enabled: bool,
     pub threshold_db: f32,
@@ -78,7 +79,7 @@ impl Default for CompressorConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct TrackEffectsConfig {
     pub eq: EqConfig,
     pub delay: DelayConfig,
