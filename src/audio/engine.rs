@@ -24,7 +24,9 @@ impl AudioEngine {
             .default_output_device()
             .ok_or("No default audio output device found")?;
 
-        let device_name = device.name().unwrap_or_else(|_| "Unknown Device".to_string());
+        let device_name = device
+            .name()
+            .unwrap_or_else(|_| "Unknown Device".to_string());
         let default_config = device.default_output_config()?;
 
         let sample_rate = default_config.sample_rate().0;
@@ -58,17 +60,17 @@ impl AudioEngine {
                 None,
             )?,
             SampleFormat::I16 => {
-                let mut scratch = vec![0.0f32; 8192];
+                let mut scratch = vec![0.0f32; (channels as usize).max(1) * 8192];
                 device.build_output_stream(
                     &stream_config,
                     move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
-                        if scratch.len() < data.len() {
-                            scratch.resize(data.len(), 0.0);
-                        }
-                        let buf = &mut scratch[..data.len()];
-                        processor.process_buffer(buf);
-                        for (out, &s) in data.iter_mut().zip(buf.iter()) {
-                            *out = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                        let capacity = scratch.len();
+                        for chunk in data.chunks_mut(capacity) {
+                            let buf = &mut scratch[..chunk.len()];
+                            processor.process_buffer(buf);
+                            for (out, &s) in chunk.iter_mut().zip(buf.iter()) {
+                                *out = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                            }
                         }
                     },
                     err_fn,
@@ -76,18 +78,18 @@ impl AudioEngine {
                 )?
             }
             SampleFormat::U16 => {
-                let mut scratch = vec![0.0f32; 8192];
+                let mut scratch = vec![0.0f32; (channels as usize).max(1) * 8192];
                 device.build_output_stream(
                     &stream_config,
                     move |data: &mut [u16], _: &cpal::OutputCallbackInfo| {
-                        if scratch.len() < data.len() {
-                            scratch.resize(data.len(), 0.0);
-                        }
-                        let buf = &mut scratch[..data.len()];
-                        processor.process_buffer(buf);
-                        for (out, &s) in data.iter_mut().zip(buf.iter()) {
-                            let normalized = (s.clamp(-1.0, 1.0) + 1.0) * 0.5;
-                            *out = (normalized * u16::MAX as f32) as u16;
+                        let capacity = scratch.len();
+                        for chunk in data.chunks_mut(capacity) {
+                            let buf = &mut scratch[..chunk.len()];
+                            processor.process_buffer(buf);
+                            for (out, &s) in chunk.iter_mut().zip(buf.iter()) {
+                                let normalized = (s.clamp(-1.0, 1.0) + 1.0) * 0.5;
+                                *out = (normalized * u16::MAX as f32) as u16;
+                            }
                         }
                     },
                     err_fn,

@@ -23,7 +23,7 @@ pub enum ActiveView {
 }
 
 pub struct DawApp {
-    oxide_lockup: egui::TextureHandle,
+    oxide_icon: egui::TextureHandle,
     engine: Option<AudioEngineHandle>,
     engine_error: Option<String>,
 
@@ -92,7 +92,7 @@ pub struct DawApp {
 
 impl DawApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let oxide_lockup = crate::ui::logo::load_oxide_lockup(&cc.egui_ctx);
+        let oxide_icon = crate::ui::logo::load_oxide_icon(&cc.egui_ctx);
         let (engine, engine_error) = match AudioEngine::init() {
             Ok(handle) => (Some(handle), None),
             Err(e) => (None, Some(e.to_string())),
@@ -114,7 +114,7 @@ impl DawApp {
         ];
 
         let mut app = Self {
-            oxide_lockup,
+            oxide_icon,
             engine,
             engine_error,
             playing: false,
@@ -478,17 +478,19 @@ impl eframe::App for DawApp {
         // --- TOP PANEL: Audio Device Status & Master Summary ---
         egui::Panel::top("top_bar").show(ui, |ui| {
             ui.add_space(3.0);
-            ui.horizontal_centered(|ui| {
+            ui.horizontal(|ui| {
                 ui.add(
-                    egui::Image::new(&self.oxide_lockup).fit_to_exact_size(egui::vec2(128.0, 64.0)),
+                    egui::Image::new(&self.oxide_icon)
+                        .fit_to_exact_size(egui::vec2(48.0, 48.0)),
                 );
-                ui.separator();
+                ui.heading("OXIDE");
+                ui.add_space(8.0);
 
                 if let Some(engine) = &self.engine {
                     ui.label(format!("Device: {}", engine.device_name));
-                    ui.separator();
+                    ui.add_space(8.0);
                     ui.label(format!("Rate: {} Hz", engine.sample_rate));
-                    ui.separator();
+                    ui.add_space(8.0);
                     ui.label(format!("Channels: {}", engine.channels));
                 } else if let Some(err) = &self.engine_error {
                     ui.colored_label(egui::Color32::RED, format!("Audio Error: {err}"));

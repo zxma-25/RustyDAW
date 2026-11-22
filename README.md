@@ -106,7 +106,7 @@ src/
 └── ui/
     ├── mod.rs                # UI module exports
     ├── app.rs                # DawApp main layout, transport, view routing
-    ├── logo.rs               # Oxide logo rendering, lockup, and native window icon
+    ├── logo.rs               # Rounded Oxide SVG rendering and native window icon
     └── widgets/
         ├── mod.rs            # Widget exports
         ├── arrangement.rs    # Multi-Lane ArrangementWidget & timeline lanes (Phase 8)
