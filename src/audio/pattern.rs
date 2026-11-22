@@ -1,11 +1,13 @@
 use super::arrangement::{Arrangement, ArrangementClip};
 use super::midi::MidiClip;
+use super::synth::InstrumentConfig;
 use super::track::MAX_TRACKS;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MidiPatternPart {
     pub track_idx: usize,
     pub volume: f32,
+    pub instrument: InstrumentConfig,
     pub midi_clip: MidiClip,
 }
 
@@ -28,6 +30,15 @@ impl MidiPattern {
     }
 
     pub fn add_part(&mut self, track_idx: usize, midi_clip: MidiClip) -> Result<(), String> {
+        self.add_part_with_instrument(track_idx, midi_clip, InstrumentConfig::default())
+    }
+
+    pub fn add_part_with_instrument(
+        &mut self,
+        track_idx: usize,
+        midi_clip: MidiClip,
+        instrument: InstrumentConfig,
+    ) -> Result<(), String> {
         if track_idx >= MAX_TRACKS {
             return Err(format!(
                 "MIDI patterns must use a mixer track from 1 through {MAX_TRACKS}."
@@ -43,6 +54,7 @@ impl MidiPattern {
         self.parts.push(MidiPatternPart {
             track_idx,
             volume: 1.0,
+            instrument,
             midi_clip,
         });
         Ok(())
@@ -57,14 +69,17 @@ impl MidiPattern {
         arrangement.loop_end_bar = bars.saturating_add(1);
         for (index, part) in self.parts.iter().enumerate() {
             let lane_idx = (index + 1).min(arrangement.lane_count - 1);
-            arrangement.add_clip(ArrangementClip::new_midi(
+            let mut clip = ArrangementClip::new_midi(
                 0,
                 format!("{} · {}", self.name, part.midi_clip.name),
                 lane_idx,
                 0.0,
                 part.midi_clip.clone(),
                 (35, 185, 210),
-            ));
+            );
+            clip.mixer_track_idx = part.track_idx;
+            clip.midi_gain = part.volume;
+            arrangement.add_clip(clip);
         }
         arrangement
     }
@@ -159,8 +174,10 @@ mod tests {
         let mut pattern = MidiPattern::new(1, "Mixer routing");
         pattern.add_part(0, MidiClip::new("MIDI", 4.0)).unwrap();
         assert_eq!(pattern.parts[0].track_idx, 0);
-        assert!(pattern
-            .add_part(MAX_TRACKS, MidiClip::new("Out of range", 4.0))
-            .is_err());
+        assert!(
+            pattern
+                .add_part(MAX_TRACKS, MidiClip::new("Out of range", 4.0))
+                .is_err()
+        );
     }
 }

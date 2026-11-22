@@ -2,7 +2,8 @@ use super::arrangement::{Arrangement, ArrangementClipKind};
 use super::clock::TransportClock;
 use super::effects::TrackEffects;
 use super::messages::{AudioCommand, AudioTelemetry, PlaybackSource};
-use super::track::{is_track_active, TrackChannelStrip, MAX_TRACKS};
+use super::synth::{MidiEvent, SynthVoice};
+use super::track::{MAX_TRACKS, TrackChannelStrip, is_track_active};
 use rtrb::{Consumer, Producer};
 use std::f32::consts::PI;
 use std::sync::Arc;
@@ -45,6 +46,11 @@ pub struct AudioProcessor {
     // Multi-Lane Arrangement State (Phase 8)
     playlist_arrangement: Option<Arc<Arrangement>>,
     pattern_arrangement: Option<Arc<Arrangement>>,
+    playlist_midi_events: Arc<[MidiEvent]>,
+    pattern_midi_events: Arc<[MidiEvent]>,
+    midi_event_cursor: usize,
+    last_midi_beat: f64,
+    synth_voices: [SynthVoice; 128],
 
     cmd_consumer: Consumer<AudioCommand>,
     telemetry_producer: Producer<AudioTelemetry>,
@@ -99,6 +105,11 @@ impl AudioProcessor {
 
             playlist_arrangement: None,
             pattern_arrangement: None,
+            playlist_midi_events: Arc::from([]),
+            pattern_midi_events: Arc::from([]),
+            midi_event_cursor: 0,
+            last_midi_beat: -1.0,
+            synth_voices: [SynthVoice::default(); 128],
 
             cmd_consumer,
             telemetry_producer,
@@ -119,6 +130,16 @@ impl AudioProcessor {
         self.click_phase = 0.0;
     }
 
+    fn reset_midi_playback(&mut self, beat: f64) {
+        let events = match self.playback_source {
+            PlaybackSource::Playlist => &self.playlist_midi_events,
+            PlaybackSource::Pattern => &self.pattern_midi_events,
+        };
+        self.midi_event_cursor = events.partition_point(|event| event.start_beat < beat);
+        self.synth_voices.fill(SynthVoice::default());
+        self.last_midi_beat = beat;
+    }
+
     /// Process incoming commands without blocking or allocating.
     #[inline]
     fn process_commands(&mut self) {
@@ -131,6 +152,7 @@ impl AudioProcessor {
                     self.playhead_frame = 0;
                     self.prev_beat_index = usize::MAX;
                     self.prev_bar_index = usize::MAX;
+                    self.reset_midi_playback(0.0);
                 }
                 AudioCommand::Seek(frame) => {
                     self.playhead_frame = if self.clip_frames > 0 {
@@ -140,6 +162,9 @@ impl AudioProcessor {
                     };
                     self.prev_beat_index = usize::MAX;
                     self.prev_bar_index = usize::MAX;
+                    self.reset_midi_playback(
+                        self.playhead_frame as f64 / self.clock.frames_per_beat(),
+                    );
                 }
                 AudioCommand::SetVolume(v) => self.target_volume = v.clamp(0.0, 1.0),
                 AudioCommand::SetPlaybackSource(src) => {
@@ -148,6 +173,7 @@ impl AudioProcessor {
                         self.playhead_frame = 0;
                         self.prev_beat_index = usize::MAX;
                         self.prev_bar_index = usize::MAX;
+                        self.reset_midi_playback(0.0);
                     }
                 }
                 AudioCommand::SetLooping(l) => self.is_looping = l,
@@ -208,13 +234,23 @@ impl AudioProcessor {
                         self.track_effects[track_idx].set_config(config, self.sample_rate);
                     }
                 }
-
                 // Arrangement Commands (Phase 8)
                 AudioCommand::UpdateArrangement(arr) => {
                     self.playlist_arrangement = Some(arr);
                 }
                 AudioCommand::UpdatePatternArrangement(arr) => {
                     self.pattern_arrangement = Some(arr);
+                }
+                AudioCommand::UpdateMidiEvents { source, events } => {
+                    match source {
+                        PlaybackSource::Playlist => self.playlist_midi_events = events,
+                        PlaybackSource::Pattern => self.pattern_midi_events = events,
+                    }
+                    if source == self.playback_source {
+                        self.reset_midi_playback(
+                            self.playhead_frame as f64 / self.clock.frames_per_beat(),
+                        );
+                    }
                 }
             }
         }
@@ -259,6 +295,9 @@ impl AudioProcessor {
 
                 // 2. Arrangement & Clip Playback (Phase 8 Multi-Lane Summing)
                 let total_beats = self.playhead_frame as f64 / frames_per_beat;
+                if total_beats + 1e-8 < self.last_midi_beat {
+                    self.reset_midi_playback(total_beats);
+                }
                 let mut raw_track_l = [0.0f32; MAX_TRACKS];
                 let mut raw_track_r = [0.0f32; MAX_TRACKS];
                 let mut arrangement_has_audio = false;
@@ -291,6 +330,44 @@ impl AudioProcessor {
                                 }
                             }
                         }
+                    }
+                }
+
+                let midi_events = match self.playback_source {
+                    PlaybackSource::Playlist => &self.playlist_midi_events,
+                    PlaybackSource::Pattern => &self.pattern_midi_events,
+                };
+                while self.midi_event_cursor < midi_events.len()
+                    && midi_events[self.midi_event_cursor].start_beat <= total_beats + 1e-8
+                {
+                    let event = midi_events[self.midi_event_cursor];
+                    if event.end_beat > total_beats && event.track_idx < MAX_TRACKS {
+                        let voice_idx = self
+                            .synth_voices
+                            .iter()
+                            .position(|voice| !voice.active)
+                            .unwrap_or_else(|| {
+                                self.synth_voices
+                                    .iter()
+                                    .enumerate()
+                                    .min_by(|(_, left), (_, right)| {
+                                        left.event.end_beat.total_cmp(&right.event.end_beat)
+                                    })
+                                    .map(|(index, _)| index)
+                                    .unwrap_or(0)
+                            });
+                        self.synth_voices[voice_idx].start(event, self.sample_rate);
+                    }
+                    self.midi_event_cursor += 1;
+                }
+                self.last_midi_beat = total_beats;
+                for voice in &mut self.synth_voices {
+                    if voice.active {
+                        let track_idx = voice.event.track_idx;
+                        let sample =
+                            voice.sample(voice.event.instrument.synth, total_beats, self.clock.bpm);
+                        raw_track_l[track_idx] += sample;
+                        raw_track_r[track_idx] += sample;
                     }
                 }
 
@@ -366,6 +443,7 @@ impl AudioProcessor {
                     } else {
                         self.is_playing = false;
                         self.playhead_frame = 0;
+                        self.reset_midi_playback(0.0);
                     }
                 }
 
@@ -430,6 +508,7 @@ impl AudioProcessor {
 mod tests {
     use super::*;
     use crate::audio::clip::AudioClip;
+    use crate::audio::synth::{InstrumentConfig, MidiEvent};
     use rtrb::RingBuffer;
 
     #[test]
@@ -459,29 +538,86 @@ mod tests {
         ));
         arrangement.find_clip_mut(clip_id).unwrap().mixer_track_idx = 2;
         for track_idx in 0..MAX_TRACKS {
-            assert!(commands
-                .push(AudioCommand::SetTrackMute {
-                    track_idx,
-                    muted: track_idx != 2,
-                })
-                .is_ok());
+            assert!(
+                commands
+                    .push(AudioCommand::SetTrackMute {
+                        track_idx,
+                        muted: track_idx != 2,
+                    })
+                    .is_ok()
+            );
         }
-        assert!(commands
-            .push(AudioCommand::UpdateArrangement(Arc::new(arrangement)))
-            .is_ok());
-        assert!(commands
-            .push(AudioCommand::SetPlaybackSource(PlaybackSource::Pattern))
-            .is_ok());
+        assert!(
+            commands
+                .push(AudioCommand::UpdateArrangement(Arc::new(arrangement)))
+                .is_ok()
+        );
+        assert!(
+            commands
+                .push(AudioCommand::SetPlaybackSource(PlaybackSource::Pattern))
+                .is_ok()
+        );
         assert!(commands.push(AudioCommand::Play).is_ok());
 
         let mut output = [0.0; 512];
         processor.process_buffer(&mut output);
         assert!(output.iter().all(|sample| *sample == 0.0));
 
-        assert!(commands
-            .push(AudioCommand::SetPlaybackSource(PlaybackSource::Playlist))
-            .is_ok());
+        assert!(
+            commands
+                .push(AudioCommand::SetPlaybackSource(PlaybackSource::Playlist))
+                .is_ok()
+        );
         processor.process_buffer(&mut output);
         assert!(output.iter().any(|sample| sample.abs() > 0.0));
+    }
+
+    #[test]
+    fn midi_events_render_through_their_instrument() {
+        let (mut commands, command_consumer) = RingBuffer::<AudioCommand>::new(64);
+        let (telemetry_producer, _telemetry_consumer) = RingBuffer::<AudioTelemetry>::new(8);
+        let (disposal_producer, _disposal_consumer) = RingBuffer::<Arc<[f32]>>::new(8);
+        let mut processor = AudioProcessor::new(
+            44_100.0,
+            2,
+            command_consumer,
+            telemetry_producer,
+            disposal_producer,
+        );
+        let events: Arc<[MidiEvent]> = Arc::from(vec![MidiEvent {
+            start_beat: 0.0,
+            end_beat: 1.0,
+            pitch: 48,
+            velocity: 127,
+            track_idx: 0,
+            gain: 1.0,
+            instrument: InstrumentConfig::default(),
+        }]);
+        commands
+            .push(AudioCommand::UpdateMidiEvents {
+                source: PlaybackSource::Playlist,
+                events: Arc::clone(&events),
+            })
+            .unwrap();
+        commands
+            .push(AudioCommand::UpdateMidiEvents {
+                source: PlaybackSource::Pattern,
+                events,
+            })
+            .unwrap();
+        commands.push(AudioCommand::Play).unwrap();
+
+        let mut output = [0.0; 2048];
+        processor.process_buffer(&mut output);
+        assert!(output.iter().any(|sample| sample.abs() > 0.001));
+
+        commands.push(AudioCommand::Stop).unwrap();
+        commands
+            .push(AudioCommand::SetPlaybackSource(PlaybackSource::Pattern))
+            .unwrap();
+        commands.push(AudioCommand::Play).unwrap();
+        output.fill(0.0);
+        processor.process_buffer(&mut output);
+        assert!(output.iter().any(|sample| sample.abs() > 0.001));
     }
 }

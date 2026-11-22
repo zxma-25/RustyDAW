@@ -1,5 +1,5 @@
 use crate::audio::{AudioClip, TransportClock};
-use egui::{pos2, vec2, Color32, Rect, Response, Sense, Stroke, Ui};
+use egui::{Color32, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
 
 pub struct TimelineView<'a> {
     clip: &'a AudioClip,

@@ -9,7 +9,7 @@
   - Compose songs from audio clips and reusable patterns; both types can share any lane.
   - Each pattern is a named container of independent MIDI patterns. For example, a **Drums** pattern can contain separate **Kick**, **Snare**, and **Hats** MIDI patterns, each with its own notes and mixer-track route.
   - A Playlist pattern stays a single movable/duplicable clip and keeps its MIDI patterns linked. Double-click the clip or choose **Edit Pattern** to open its Pattern view, which shows aligned rows with each MIDI pattern's name, note preview, volume control, and mixer-track assignment.
-  - MIDI pattern volume and mixer routing are saved with the project. MIDI is currently silent until instrument/VST playback is implemented.
+  - MIDI pattern volume, mixer routing, and instrument settings are saved with the project. Standalone Playlist MIDI clips use the default Oxide Synth.
   - Place WAV or MP3 audio in the Playlist, then route each audio clip to a mixer track independently of its lane; audio clip duration is mapped to the current tempo.
   - Arrangement clip management:
     - Position and drag Audio Clips, MIDI Clips, and Patterns across musical time.
@@ -24,7 +24,7 @@
     - Audio clips render miniature waveform envelopes.
     - MIDI clips render miniature horizontal piano roll note previews; pattern clips show a row preview for each MIDI part.
   - Playlist lanes are structural only; mixer routing and Mute/Solo controls live on mixer tracks.
-  - Lock-free real-time playback targets either the Playlist or the selected pattern. MIDI remains editable and exportable but is silent until instrument/VST support is added.
+  - Lock-free real-time playback targets either the Playlist or the selected pattern, including synthesized MIDI.
 
 - **Transport & Tempo Handling**:
   - Sample-accurate `TransportClock` mapping sample frames to musical time (bars, beats, 16ths).
@@ -49,6 +49,13 @@
   - Effect parameters are bounded and applied on the audio thread through the existing lock-free command queue.
   - DSP buffers are allocated before audio processing begins; the callback performs no effect-related allocations or locking.
 
+- **Built-in Oxide Synth (Phase 13)**:
+  - Each MIDI pattern part can select its own instrument when it is added to a pattern; right-click its name to rename, delete, open the Piano Roll, or replace its plugin.
+  - Click the plugin name in Pattern view to edit its three configurable oscillators and dedicated bass oscillator.
+  - Oscillators provide sine, triangle, saw, and square waveforms, semitone tuning, and level controls.
+  - MIDI pattern parts keep their own plugin settings while routing to their assigned mixer track. Standalone Playlist MIDI clips use the default Oxide Synth.
+  - Per-part synth settings are saved with the project and included in offline WAV exports.
+
 - **Standard MIDI File Import & Export (Phase 10)**:
   - Import and export Standard MIDI Files (`.mid`, `.midi`) from the piano-roll editor.
   - Direct path fields are available when the desktop file chooser is unavailable.
@@ -58,14 +65,14 @@
 - **Oxide Project Files (Phase 11)**:
   - Open and save versioned `.oxide` projects from the **File** menu (`Ctrl+O`, `Ctrl+S`, `Ctrl+Shift+S`).
   - Direct project paths are available in the **File** menu when the desktop chooser is unavailable.
-  - Project files use the `com.oxide.daw.project` format identifier and a schema version.
-  - Playlist lanes and clips, audio-to-mixer routing, MIDI notes and patterns, tempo/time signature, mixer/effects state, and playhead position are restored on open.
+  - Project files use the `com.oxide.daw.project` format identifier and a versioned schema.
+  - Playlist lanes and clips, audio-to-mixer routing, MIDI notes and patterns, tempo/time signature, mixer/effects/per-pattern instrument state, and playhead position are restored on open.
   - Audio assets are embedded as stereo float samples, so projects do not depend on external audio-file paths.
   - Opening a project with unsaved changes asks before replacing the current session.
 
 - **Offline WAV Mixdown (Phase 12)**:
   - Export the arrangement from the **File** menu as stereo 44.1 kHz, 16-bit PCM WAV.
-  - The offline renderer reuses the DAW audio processor, including Playlist audio, mixer levels and pans, mute/solo, and track effects. MIDI clips render silently until instruments are available.
+  - The offline renderer reuses the DAW audio processor, including Playlist audio and MIDI, mixer levels and pans, mute/solo, track effects, and per-pattern built-in synth instruments.
   - A three-second tail is rendered for effect decay; export runs in the background without requiring an audio device.
   - A direct output path is available when the system file chooser is unavailable.
 - **FL Studio-inspired workflow**:
@@ -116,6 +123,7 @@ src/
 │   ├── midi.rs               # MidiNote, MidiClip, quantize, transpose
 │   ├── render.rs             # Offline WAV rendering through the audio processor
 │   ├── settings.rs           # DawSettings persistence (settings.toml)
+│   ├── synth.rs              # Built-in 3-oscillator and bass MIDI synthesizer
 │   ├── pattern.rs            # Multilane MIDI pattern model and Playlist placement
 │   └── track.rs              # TrackChannelStrip, constant-power panning, mute/solo
 └── ui/

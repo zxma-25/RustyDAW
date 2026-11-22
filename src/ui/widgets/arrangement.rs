@@ -1,9 +1,9 @@
 use crate::audio::pattern::MidiPattern;
 use crate::audio::{
-    Arrangement, ArrangementClip, ArrangementClipKind, SnapGrid, TrackMetadata, TransportClock,
-    MAX_TRACKS,
+    Arrangement, ArrangementClip, ArrangementClipKind, MAX_TRACKS, SnapGrid, TrackMetadata,
+    TransportClock,
 };
-use egui::{pos2, vec2, Color32, CursorIcon, Rect, Sense, Stroke, Ui};
+use egui::{Color32, CursorIcon, Rect, Sense, Stroke, Ui, pos2, vec2};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ArrangementDragMode {

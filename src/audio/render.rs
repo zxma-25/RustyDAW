@@ -3,7 +3,9 @@ use super::callback::AudioProcessor;
 use super::clip::AudioClip;
 use super::effects::TrackEffectsConfig;
 use super::messages::{AudioCommand, AudioTelemetry, PlaybackSource};
-use super::track::{TrackChannelStrip, MAX_TRACKS};
+use super::pattern::MidiPattern;
+use super::synth::compile_midi_events;
+use super::track::{MAX_TRACKS, TrackChannelStrip};
 use rtrb::RingBuffer;
 use std::path::Path;
 use std::sync::Arc;
@@ -22,6 +24,7 @@ pub struct OfflineRenderConfig {
     pub tracks: [TrackChannelStrip; MAX_TRACKS],
     pub effects: [TrackEffectsConfig; MAX_TRACKS],
     pub arrangement: Arrangement,
+    pub patterns: Vec<MidiPattern>,
 }
 
 pub fn render_to_wav(config: OfflineRenderConfig, path: impl AsRef<Path>) -> Result<(), String> {
@@ -71,6 +74,7 @@ pub fn render_to_wav(config: OfflineRenderConfig, path: impl AsRef<Path>) -> Res
         disposal_producer,
     );
 
+    let midi_events = compile_midi_events(&config.arrangement, &config.patterns);
     let mut commands = vec![
         AudioCommand::SetBpm(config.bpm),
         AudioCommand::SetTimeSignature {
@@ -82,6 +86,10 @@ pub fn render_to_wav(config: OfflineRenderConfig, path: impl AsRef<Path>) -> Res
         AudioCommand::SetLooping(false),
         AudioCommand::SetPlaybackSource(PlaybackSource::Playlist),
         AudioCommand::UpdateArrangement(Arc::new(config.arrangement)),
+        AudioCommand::UpdateMidiEvents {
+            source: PlaybackSource::Playlist,
+            events: Arc::from(midi_events),
+        },
     ];
     if let Some(clip) = config.active_audio_clip {
         commands.push(AudioCommand::LoadClip {
@@ -144,8 +152,8 @@ pub fn render_to_wav(config: OfflineRenderConfig, path: impl AsRef<Path>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::arrangement::ArrangementClip;
     use crate::audio::MidiClip;
+    use crate::audio::arrangement::ArrangementClip;
 
     fn test_config() -> OfflineRenderConfig {
         let mut arrangement = Arrangement::new(4);
@@ -170,6 +178,7 @@ mod tests {
             tracks: std::array::from_fn(|_| TrackChannelStrip::default()),
             effects: [TrackEffectsConfig::default(); MAX_TRACKS],
             arrangement,
+            patterns: Vec::new(),
         }
     }
 
@@ -198,7 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn offline_render_keeps_midi_clips_silent_without_instruments() {
+    fn offline_render_plays_midi_through_the_builtin_synth() {
         let path = std::env::temp_dir().join(format!(
             "oxide-offline-midi-render-{}.wav",
             std::process::id()
@@ -217,7 +226,7 @@ mod tests {
         ));
         render_to_wav(config, &path).unwrap();
         let mut reader = hound::WavReader::open(&path).unwrap();
-        assert!(reader.samples::<i16>().all(|sample| sample.unwrap() == 0));
+        assert!(reader.samples::<i16>().any(|sample| sample.unwrap() != 0));
         drop(reader);
         std::fs::remove_file(path).unwrap();
     }

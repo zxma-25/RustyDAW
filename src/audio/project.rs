@@ -7,7 +7,8 @@ use super::effects::TrackEffectsConfig;
 use super::messages::PlaybackSource;
 use super::midi::MidiClip;
 use super::pattern::MidiPattern;
-use super::track::{TrackChannelStrip, MAX_TRACKS};
+use super::synth::InstrumentConfig;
+use super::track::{MAX_TRACKS, TrackChannelStrip};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -16,7 +17,7 @@ use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"OXIDEPRJ";
 const FORMAT_IDENTIFIER: &str = "com.oxide.daw.project";
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 5;
 const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 const SAMPLE_BUFFER_SIZE: usize = 4096;
 
@@ -27,6 +28,10 @@ pub struct TrackProject {
     pub muted: bool,
     pub soloed: bool,
     pub effects: TrackEffectsConfig,
+}
+
+fn default_midi_gain() -> f32 {
+    1.0
 }
 
 impl Default for TrackProject {
@@ -142,6 +147,8 @@ pub struct ArrangementClipProject {
     pub mixer_track_idx: Option<usize>,
     pub start_beat: f64,
     pub length_beats: f64,
+    #[serde(default = "default_midi_gain")]
+    pub midi_gain: f32,
     pub color_rgb: (u8, u8, u8),
     pub content: ClipContentProject,
 }
@@ -179,6 +186,8 @@ pub struct PatternPartProject {
     pub track_idx: usize,
     #[serde(default = "default_pattern_part_volume")]
     pub volume: f32,
+    #[serde(default)]
+    pub instrument: InstrumentConfig,
     pub midi_clip: MidiClipProject,
 }
 
@@ -206,6 +215,7 @@ impl From<&MidiPattern> for MidiPatternProject {
                 .map(|part| PatternPartProject {
                     track_idx: part.track_idx,
                     volume: part.volume,
+                    instrument: part.instrument,
                     midi_clip: MidiClipProject::from(&part.midi_clip),
                 })
                 .collect(),
@@ -223,12 +233,14 @@ impl MidiPatternProject {
             if part.track_idx >= MAX_TRACKS
                 || !part.volume.is_finite()
                 || !(0.0..=2.0).contains(&part.volume)
+                || !part.instrument.synth.is_valid()
             {
                 return Err("Project pattern references an invalid track.".into());
             }
             pattern.add_part(part.track_idx, part.midi_clip.restore()?)?;
             if let Some(restored) = pattern.parts.last_mut() {
                 restored.volume = part.volume;
+                restored.instrument = part.instrument;
             }
         }
         pattern.length_beats = self.length_beats.max(pattern.length_beats);
@@ -346,6 +358,7 @@ impl ProjectSnapshot {
                     .then_some(clip.mixer_track_idx),
                 start_beat: clip.start_beat,
                 length_beats: clip.length_beats,
+                midi_gain: clip.midi_gain,
                 color_rgb: clip.color_rgb,
                 content,
             });
@@ -542,14 +555,18 @@ impl ProjectSnapshot {
         arrangement.loop_end_bar = document.arrangement.loop_end_bar;
         for clip in &document.arrangement.clips {
             let restored = match &clip.content {
-                ClipContentProject::Midi { clip: midi } => ArrangementClip::new_midi(
-                    clip.id,
-                    &clip.name,
-                    clip.lane_idx,
-                    clip.start_beat,
-                    midi.restore()?,
-                    clip.color_rgb,
-                ),
+                ClipContentProject::Midi { clip: midi } => {
+                    let mut restored = ArrangementClip::new_midi(
+                        clip.id,
+                        &clip.name,
+                        clip.lane_idx,
+                        clip.start_beat,
+                        midi.restore()?,
+                        clip.color_rgb,
+                    );
+                    restored.midi_gain = clip.midi_gain;
+                    restored
+                }
                 ClipContentProject::Pattern { pattern_id } => ArrangementClip::new_pattern(
                     clip.id,
                     *pattern_id,
@@ -634,7 +651,7 @@ fn validate_document(document: &ProjectDocument) -> Result<(), String> {
     if document.format_identifier != FORMAT_IDENTIFIER {
         return Err("This Oxide project uses an unknown format identifier.".into());
     }
-    if !matches!(document.schema_version, 1 | 2 | SCHEMA_VERSION) {
+    if !matches!(document.schema_version, 1 | 2 | 3 | 4 | SCHEMA_VERSION) {
         return Err(format!(
             "Unsupported Oxide project schema version {} (supported version: {}).",
             document.schema_version, SCHEMA_VERSION
@@ -729,6 +746,8 @@ fn validate_document(document: &ProjectDocument) -> Result<(), String> {
             || clip.start_beat < 0.0
             || !clip.length_beats.is_finite()
             || clip.length_beats <= 0.0
+            || !clip.midi_gain.is_finite()
+            || !(0.0..=2.0).contains(&clip.midi_gain)
         {
             return Err("Project contains invalid arrangement clip data.".into());
         }
@@ -841,6 +860,9 @@ mod tests {
         kick.name = "Kick".into();
         pattern.add_part(1, kick).unwrap();
         pattern.parts[0].volume = 0.75;
+        pattern.parts[0].instrument.synth.oscillators[1].waveform =
+            super::super::synth::Waveform::Triangle;
+        pattern.parts[0].instrument.synth.bass.level = 0.3;
         pattern.add_part(2, MidiClip::new("Snare", 4.0)).unwrap();
         pattern.parts[1].volume = 1.25;
         pattern.add_part(3, MidiClip::new("Hats", 4.0)).unwrap();
@@ -908,16 +930,23 @@ mod tests {
         assert_eq!(loaded.patterns[0].parts[1].midi_clip.name, "Snare");
         assert_eq!(loaded.patterns[0].parts[2].midi_clip.name, "Hats");
         assert_eq!(loaded.patterns[0].parts[0].volume, 0.75);
+        assert_eq!(
+            loaded.patterns[0].parts[0].instrument.synth.oscillators[1].waveform,
+            super::super::synth::Waveform::Triangle
+        );
+        assert_eq!(loaded.patterns[0].parts[0].instrument.synth.bass.level, 0.3);
         assert_eq!(loaded.patterns[0].parts[1].volume, 1.25);
         assert_eq!(loaded.patterns[0].parts[2].volume, 0.5);
         assert_eq!(loaded.selected_pattern_id, Some(1));
         assert!(loaded.arrangement.clips.iter().any(|clip| {
             clip.kind == ArrangementClipKind::Pattern && clip.pattern_id == Some(1)
         }));
-        assert!(loaded
-            .active_audio_clip
-            .as_ref()
-            .is_some_and(|audio| audio.frames > 0));
+        assert!(
+            loaded
+                .active_audio_clip
+                .as_ref()
+                .is_some_and(|audio| audio.frames > 0)
+        );
         assert!(loaded.arrangement.clips.iter().any(|clip| {
             clip.kind == ArrangementClipKind::Audio
                 && clip
