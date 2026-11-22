@@ -59,6 +59,12 @@
   - Arrangement clips, MIDI notes, tempo/time signature, synth settings, mixer/effects state, and playhead position are restored on open.
   - Audio assets are embedded as stereo float samples, so projects do not depend on external WAV paths.
   - Opening a project with unsaved changes asks before replacing the current session.
+
+- **Offline WAV Mixdown (Phase 12)**:
+  - Export the arrangement from the **File** menu as stereo 44.1 kHz, 16-bit PCM WAV.
+  - The offline renderer reuses the DAW audio processor, including arrangement playback, synths, mixer levels and pans, mute/solo, and track effects.
+  - A three-second tail is rendered for effect decay; export runs in the background without requiring an audio device.
+  - A direct output path is available when the system file chooser is unavailable.
 - **FL Studio-inspired workflow**:
   - Space toggles playback; `F5` opens Playlist, `F6` Audio Editor, `F7` Piano Roll, and `F9` Mixer.
 
@@ -116,6 +122,7 @@ src/
 │   ├── effects.rs            # Real-time per-track EQ, delay, reverb, and compressor
 │   ├── messages.rs           # AudioCommand & AudioTelemetry lock-free messages
 │   ├── midi.rs               # MidiNote, MidiClip, quantize, transpose
+│   ├── render.rs             # Offline WAV rendering through the audio processor
 │   ├── settings.rs           # DawSettings persistence (settings.toml)
 │   ├── synth.rs              # AdsrEnvelope, SynthVoice, PolySynth & voice stealing
 │   └── track.rs              # TrackChannelStrip, constant-power panning, mute/solo
@@ -142,8 +149,8 @@ cargo run --release
 cargo test
 ```
 
-## What's Next (Phase 12+)
+## What's Next
 
-- Offline WAV bouncing/exporting.
+- Additional production and workflow improvements.
 
 Standard MIDI files remain interoperable `.mid`/`.midi` files and are distinct from native `.oxide` projects.

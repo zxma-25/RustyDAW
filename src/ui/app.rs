@@ -3,6 +3,7 @@ use crate::audio::{
     AudioEngineHandle, AudioTelemetry, DawSettings, MAX_TRACKS, MidiClip, PlaybackSource, SnapGrid,
     TrackChannelStrip, TrackEffectsConfig, TrackMetadata, TransportClock, Waveform,
     project::{LoadedProject, ProjectCapture, ProjectSnapshot, SynthProject},
+    render::{OfflineRenderConfig, SynthRenderConfig, render_to_wav},
 };
 use crate::ui::widgets::{
     ArrangementState, ArrangementWidget, MixerConsole, PeakMeter, PianoRollState, PianoRollWidget,
@@ -90,6 +91,9 @@ pub struct DawApp {
     pending_project_open: Option<PendingProjectOpen>,
     project_open_rx: Option<Receiver<Result<Option<(PathBuf, LoadedProject)>, String>>>,
     project_save_rx: Option<Receiver<Result<Option<(PathBuf, u64)>, String>>>,
+    export_path_input: String,
+    export_status_message: Option<String>,
+    export_wav_rx: Option<Receiver<Result<Option<PathBuf>, String>>>,
 
     // Multi-Lane Arrangement (Phase 8)
     arrangement: Arrangement,
@@ -181,6 +185,9 @@ impl DawApp {
             pending_project_open: None,
             project_open_rx: None,
             project_save_rx: None,
+            export_path_input: String::new(),
+            export_status_message: None,
+            export_wav_rx: None,
             arrangement,
             arrangement_state: ArrangementState::default(),
             editing_arrangement_clip_id: None,
@@ -340,12 +347,35 @@ impl DawApp {
         })
     }
 
+    fn capture_render_config(&self) -> OfflineRenderConfig {
+        OfflineRenderConfig {
+            bpm: self.bpm,
+            time_signature: [self.time_sig_num, self.time_sig_den],
+            master_volume: self.volume,
+            master_muted: self.muted,
+            synth: SynthRenderConfig {
+                waveform: self.synth_waveform,
+                attack: self.synth_attack,
+                decay: self.synth_decay,
+                sustain: self.synth_sustain,
+                release: self.synth_release,
+                cutoff: self.synth_cutoff,
+            },
+            active_midi_clip: self.active_midi_clip.clone(),
+            active_audio_clip: self.active_clip.clone(),
+            tracks: self.track_strips,
+            effects: self.track_effects,
+            arrangement: self.arrangement.clone(),
+        }
+    }
+
     fn has_pending_file_operation(&self) -> bool {
         self.file_dialog_rx.is_some()
             || self.midi_import_rx.is_some()
             || self.midi_export_rx.is_some()
             || self.project_open_rx.is_some()
             || self.project_save_rx.is_some()
+            || self.export_wav_rx.is_some()
     }
 
     fn open_project_dialog(&mut self, frame: &eframe::Frame) {
@@ -484,6 +514,62 @@ impl DawApp {
         self.project_status_message = Some("Saving Oxide project...".to_string());
         std::thread::spawn(move || {
             let result = snapshot.save(&path).map(|()| Some((path, revision)));
+            let _ = tx.send(result);
+        });
+    }
+
+    fn export_wav_dialog(&mut self, frame: &eframe::Frame) {
+        if self.export_wav_rx.is_some() {
+            return;
+        }
+        let render_config = self.capture_render_config();
+        let (tx, rx) = channel();
+        self.export_wav_rx = Some(rx);
+        self.export_status_message =
+            Some("Choose a destination for the WAV mixdown...".to_string());
+        let dialog = rfd::FileDialog::new()
+            .add_filter("WAV Audio", &["wav"])
+            .set_file_name("Oxide-Mixdown.wav")
+            .set_title("Export WAV Mixdown")
+            .set_parent(frame);
+        std::thread::spawn(move || {
+            let result = dialog
+                .save_file()
+                .map(|mut path| {
+                    if path.extension().and_then(|extension| extension.to_str()) != Some("wav") {
+                        path.set_extension("wav");
+                    }
+                    render_to_wav(render_config, &path).map(|()| path)
+                })
+                .transpose();
+            let _ = tx.send(result);
+        });
+    }
+
+    fn export_wav_to_path(&mut self) {
+        if self.export_wav_rx.is_some() {
+            return;
+        }
+        let mut path = PathBuf::from(self.export_path_input.trim());
+        if path.as_os_str().is_empty() {
+            self.export_status_message = Some("Enter a WAV output path.".to_string());
+            return;
+        }
+        if path.extension().and_then(|extension| extension.to_str()) != Some("wav") {
+            path.set_extension("wav");
+            self.export_path_input = path.to_string_lossy().to_string();
+        }
+        if path.exists() {
+            self.export_status_message =
+                Some("That WAV file already exists; choose a different path or use Export WAV… to confirm overwrite.".to_string());
+            return;
+        }
+        let render_config = self.capture_render_config();
+        let (tx, rx) = channel();
+        self.export_wav_rx = Some(rx);
+        self.export_status_message = Some("Rendering WAV mixdown...".to_string());
+        std::thread::spawn(move || {
+            let result = render_to_wav(render_config, &path).map(|()| Some(path));
             let _ = tx.send(result);
         });
     }
@@ -838,6 +924,32 @@ impl DawApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+
+        if let Some(rx) = &self.export_wav_rx {
+            match rx.try_recv() {
+                Ok(Ok(Some(path))) => {
+                    self.export_wav_rx = None;
+                    self.export_path_input = path.to_string_lossy().to_string();
+                    self.export_status_message =
+                        Some(format!("WAV mixdown exported to {}.", path.display()));
+                }
+                Ok(Ok(None)) => {
+                    self.export_wav_rx = None;
+                    self.export_status_message =
+                        Some("No WAV destination was selected; the chooser was cancelled or unavailable.".to_string());
+                }
+                Ok(Err(error)) => {
+                    self.export_wav_rx = None;
+                    self.export_status_message = Some(format!("WAV export failed: {error}"));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.export_wav_rx = None;
+                    self.export_status_message =
+                        Some("WAV export stopped before it could finish.".to_string());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
     }
 
     fn open_wav_dialog(&mut self, frame: &eframe::Frame) {
@@ -1140,7 +1252,12 @@ impl eframe::App for DawApp {
                         ui.close();
                     }
                     ui.separator();
-                    ui.label("Use a path if the system chooser is unavailable:");
+                    if ui.button("Export WAV Mixdown…").clicked() {
+                        self.export_wav_dialog(frame);
+                        ui.close();
+                    }
+                    ui.separator();
+                    ui.label("Project path (chooser fallback):");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.project_path_input)
                             .desired_width(300.0)
@@ -1156,6 +1273,17 @@ impl eframe::App for DawApp {
                             ui.close();
                         }
                     });
+                    ui.separator();
+                    ui.label("WAV output path (44.1 kHz, stereo, 16-bit PCM):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.export_path_input)
+                            .desired_width(300.0)
+                            .hint_text("/path/to/mixdown.wav"),
+                    );
+                    if ui.button("Render WAV to Path").clicked() {
+                        self.export_wav_to_path();
+                        ui.close();
+                    }
                 });
                 ui.separator();
                 ui.label(
@@ -1173,6 +1301,15 @@ impl eframe::App for DawApp {
                             egui::Color32::from_rgb(150, 195, 205)
                         };
                         ui.label(egui::RichText::new(message).small().color(color));
+                    });
+                }
+                if let Some(message) = &self.export_status_message {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(message)
+                                .small()
+                                .color(egui::Color32::from_rgb(130, 205, 235)),
+                        );
                     });
                 }
             });
