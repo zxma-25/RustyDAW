@@ -1459,7 +1459,7 @@ impl eframe::App for DawApp {
         // --- TOP PANEL: Audio Device Status & Master Summary ---
         egui::Panel::top("top_bar").show(ui, |ui| {
             ui.add_space(3.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::Image::new(&self.oxide_icon).fit_to_exact_size(egui::vec2(48.0, 48.0)),
                 );
@@ -1476,7 +1476,7 @@ impl eframe::App for DawApp {
                     ui.colored_label(egui::Color32::RED, format!("Audio Error: {err}"));
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.menu_button("File", |ui| {
                     if ui.button("Open Project…   Ctrl+O").clicked() {
                         self.open_project_dialog(frame);
@@ -1533,23 +1533,22 @@ impl eframe::App for DawApp {
                         .unwrap_or("Untitled Project"),
                 );
                 if let Some(message) = &self.project_status_message {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let color = if self.project_dirty {
-                            egui::Color32::from_rgb(240, 180, 90)
-                        } else {
-                            egui::Color32::from_rgb(150, 195, 205)
-                        };
-                        ui.label(egui::RichText::new(message).small().color(color));
-                    });
+                    ui.label(
+                        egui::RichText::new(message)
+                            .small()
+                            .color(if self.project_dirty {
+                                egui::Color32::from_rgb(240, 180, 90)
+                            } else {
+                                egui::Color32::from_rgb(150, 195, 205)
+                            }),
+                    );
                 }
                 if let Some(message) = &self.export_status_message {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(message)
-                                .small()
-                                .color(egui::Color32::from_rgb(130, 205, 235)),
-                        );
-                    });
+                    ui.label(
+                        egui::RichText::new(message)
+                            .small()
+                            .color(egui::Color32::from_rgb(130, 205, 235)),
+                    );
                 }
             });
             ui.add_space(3.0);
@@ -1557,6 +1556,12 @@ impl eframe::App for DawApp {
 
         // --- CENTRAL PANEL ---
         egui::CentralPanel::default().show(ui, |ui| {
+            let app_viewport_height = ui.available_height();
+            egui::ScrollArea::both()
+                .id_salt("main_workspace_scroll")
+                .auto_shrink([false, false])
+                .max_height(app_viewport_height)
+                .show(ui, |ui| {
             ui.add_space(3.0);
 
             // Drag-and-drop visual hover feedback
@@ -1980,8 +1985,10 @@ impl eframe::App for DawApp {
                     ui.add_space(2.0);
 
                     // Render Arrangement Scrollable Grid
-                    egui::ScrollArea::horizontal()
+                    let playlist_viewport_height = ui.available_height();
+                    egui::ScrollArea::both()
                         .auto_shrink([false, false])
+                        .max_height(playlist_viewport_height)
                         .show(ui, |ui| {
                             let out = ArrangementWidget::new(
                                 &mut self.arrangement,
@@ -2766,6 +2773,7 @@ impl eframe::App for DawApp {
             }
 
 
+                });
                 });
 
         if self.pending_project_open.is_some() {
