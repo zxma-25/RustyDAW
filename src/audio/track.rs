@@ -5,16 +5,14 @@ pub const MAX_TRACKS: usize = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackType {
     Audio,
-    Synth,
-    ToneGen,
+    Midi,
 }
 
 impl TrackType {
     pub fn name(&self) -> &'static str {
         match self {
             TrackType::Audio => "AUDIO",
-            TrackType::Synth => "SYNTH",
-            TrackType::ToneGen => "TONE",
+            TrackType::Midi => "MIDI",
         }
     }
 }
@@ -123,26 +121,26 @@ impl TrackMetadata {
         [
             TrackMetadata {
                 id: 0,
-                name: "Drums & Loop".to_string(),
+                name: "Audio".to_string(),
                 track_type: TrackType::Audio,
                 color_rgb: (240, 140, 40), // Amber
             },
             TrackMetadata {
                 id: 1,
-                name: "Synth Lead".to_string(),
-                track_type: TrackType::Synth,
+                name: "MIDI 1".to_string(),
+                track_type: TrackType::Midi,
                 color_rgb: (0, 210, 220), // Cyan
             },
             TrackMetadata {
                 id: 2,
-                name: "Synth Bass".to_string(),
-                track_type: TrackType::Synth,
+                name: "MIDI 2".to_string(),
+                track_type: TrackType::Midi,
                 color_rgb: (170, 100, 240), // Purple
             },
             TrackMetadata {
                 id: 3,
-                name: "Tone Gen".to_string(),
-                track_type: TrackType::ToneGen,
+                name: "MIDI 3".to_string(),
+                track_type: TrackType::Midi,
                 color_rgb: (60, 210, 110), // Green
             },
         ]

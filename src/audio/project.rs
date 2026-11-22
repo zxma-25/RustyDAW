@@ -1,8 +1,9 @@
 use super::arrangement::{Arrangement, ArrangementClip, ArrangementClipKind};
 use super::clip::AudioClip;
 use super::effects::TrackEffectsConfig;
-use super::messages::{PlaybackSource, Waveform};
+use super::messages::PlaybackSource;
 use super::midi::MidiClip;
+use super::pattern::MidiPattern;
 use super::track::{MAX_TRACKS, TrackChannelStrip};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -15,16 +16,6 @@ const FORMAT_IDENTIFIER: &str = "com.oxide.daw.project";
 pub const SCHEMA_VERSION: u32 = 1;
 const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 const SAMPLE_BUFFER_SIZE: usize = 4096;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SynthProject {
-    pub waveform: Waveform,
-    pub attack: f32,
-    pub decay: f32,
-    pub sustain: f32,
-    pub release: f32,
-    pub cutoff: f32,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackProject {
@@ -118,6 +109,7 @@ pub struct AudioAssetProject {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClipContentProject {
     Midi { clip: MidiClipProject },
+    Pattern { pattern_id: u64 },
     Audio { asset_index: usize },
 }
 
@@ -142,6 +134,69 @@ pub struct ArrangementProject {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PatternPartProject {
+    pub track_idx: usize,
+    #[serde(default = "default_pattern_part_volume")]
+    pub volume: f32,
+    pub midi_clip: MidiClipProject,
+}
+
+fn default_pattern_part_volume() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MidiPatternProject {
+    pub id: u64,
+    pub name: String,
+    pub length_beats: f64,
+    pub parts: Vec<PatternPartProject>,
+}
+
+impl From<&MidiPattern> for MidiPatternProject {
+    fn from(pattern: &MidiPattern) -> Self {
+        Self {
+            id: pattern.id,
+            name: pattern.name.clone(),
+            length_beats: pattern.length_beats,
+            parts: pattern
+                .parts
+                .iter()
+                .map(|part| PatternPartProject {
+                    track_idx: part.track_idx,
+                    volume: part.volume,
+                    midi_clip: MidiClipProject::from(&part.midi_clip),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl MidiPatternProject {
+    fn restore(&self) -> Result<MidiPattern, String> {
+        if self.id == 0 || !self.length_beats.is_finite() || self.length_beats <= 0.0 {
+            return Err("Project contains invalid MIDI pattern data.".into());
+        }
+        let mut pattern = MidiPattern::new(self.id, &self.name);
+        for part in &self.parts {
+            if part.track_idx == 0
+                || part.track_idx >= MAX_TRACKS
+                || !part.volume.is_finite()
+                || !(0.0..=2.0).contains(&part.volume)
+            {
+                return Err("Project pattern references an invalid track.".into());
+            }
+            pattern.add_part(part.track_idx, part.midi_clip.restore()?)?;
+            if let Some(restored) = pattern.parts.last_mut() {
+                restored.volume = part.volume;
+            }
+        }
+        pattern.length_beats = self.length_beats.max(pattern.length_beats);
+        Ok(pattern)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectDocument {
     pub format_identifier: String,
     pub schema_version: u32,
@@ -154,12 +209,15 @@ pub struct ProjectDocument {
     pub playback_source: PlaybackSource,
     pub metronome_enabled: bool,
     pub metronome_volume: f32,
-    pub synth: SynthProject,
     pub active_midi_clip: MidiClipProject,
     pub active_audio_asset: Option<usize>,
     pub audio_assets: Vec<AudioAssetProject>,
     pub tracks: [TrackProject; MAX_TRACKS],
     pub arrangement: ArrangementProject,
+    #[serde(default)]
+    pub patterns: Vec<MidiPatternProject>,
+    #[serde(default)]
+    pub selected_pattern_id: Option<u64>,
 }
 
 pub struct ProjectCapture<'a> {
@@ -172,12 +230,13 @@ pub struct ProjectCapture<'a> {
     pub playback_source: PlaybackSource,
     pub metronome_enabled: bool,
     pub metronome_volume: f32,
-    pub synth: SynthProject,
     pub active_midi_clip: &'a MidiClip,
     pub active_audio_clip: Option<&'a AudioClip>,
     pub tracks: &'a [TrackChannelStrip; MAX_TRACKS],
     pub effects: &'a [TrackEffectsConfig; MAX_TRACKS],
     pub arrangement: &'a Arrangement,
+    pub patterns: &'a [MidiPattern],
+    pub selected_pattern_id: Option<u64>,
 }
 
 pub struct ProjectSnapshot {
@@ -195,11 +254,12 @@ pub struct LoadedProject {
     pub playback_source: PlaybackSource,
     pub metronome_enabled: bool,
     pub metronome_volume: f32,
-    pub synth: SynthProject,
     pub active_midi_clip: MidiClip,
     pub active_audio_clip: Option<AudioClip>,
     pub tracks: [TrackProject; MAX_TRACKS],
     pub arrangement: Arrangement,
+    pub patterns: Vec<MidiPattern>,
+    pub selected_pattern_id: Option<u64>,
 }
 
 impl ProjectSnapshot {
@@ -219,6 +279,11 @@ impl ProjectSnapshot {
                     clip: MidiClipProject::from(clip.midi_clip.as_ref().ok_or_else(|| {
                         format!("Arrangement clip '{}' has no MIDI content.", clip.name)
                     })?),
+                },
+                ArrangementClipKind::Pattern => ClipContentProject::Pattern {
+                    pattern_id: clip.pattern_id.ok_or_else(|| {
+                        format!("Arrangement clip '{}' has no pattern reference.", clip.name)
+                    })?,
                 },
                 ArrangementClipKind::Audio => {
                     let audio = clip.audio_clip.as_deref().ok_or_else(|| {
@@ -261,7 +326,6 @@ impl ProjectSnapshot {
                 playback_source: capture.playback_source,
                 metronome_enabled: capture.metronome_enabled,
                 metronome_volume: capture.metronome_volume,
-                synth: capture.synth,
                 active_midi_clip: MidiClipProject::from(capture.active_midi_clip),
                 active_audio_asset,
                 audio_assets: assets,
@@ -273,6 +337,12 @@ impl ProjectSnapshot {
                     loop_end_bar: capture.arrangement.loop_end_bar,
                     clips,
                 },
+                patterns: capture
+                    .patterns
+                    .iter()
+                    .map(MidiPatternProject::from)
+                    .collect(),
+                selected_pattern_id: capture.selected_pattern_id,
             },
             audio_samples: samples,
         })
@@ -421,6 +491,15 @@ impl ProjectSnapshot {
                     midi.restore()?,
                     clip.color_rgb,
                 ),
+                ClipContentProject::Pattern { pattern_id } => ArrangementClip::new_pattern(
+                    clip.id,
+                    *pattern_id,
+                    &clip.name,
+                    clip.track_idx,
+                    clip.start_beat,
+                    clip.length_beats,
+                    clip.color_rgb,
+                ),
                 ClipContentProject::Audio { asset_index } => ArrangementClip::new_audio(
                     clip.id,
                     &clip.name,
@@ -433,6 +512,11 @@ impl ProjectSnapshot {
             };
             arrangement.add_clip(restored);
         }
+        let patterns = document
+            .patterns
+            .iter()
+            .map(MidiPatternProject::restore)
+            .collect::<Result<Vec<_>, _>>()?;
 
         Ok(LoadedProject {
             bpm: document.bpm,
@@ -444,11 +528,12 @@ impl ProjectSnapshot {
             playback_source: document.playback_source,
             metronome_enabled: document.metronome_enabled,
             metronome_volume: document.metronome_volume,
-            synth: document.synth,
             active_midi_clip: document.active_midi_clip.restore()?,
             active_audio_clip,
             tracks: document.tracks,
             arrangement,
+            patterns,
+            selected_pattern_id: document.selected_pattern_id,
         })
     }
 }
@@ -495,16 +580,22 @@ fn validate_document(document: &ProjectDocument) -> Result<(), String> {
     }
     validate_unit_interval("master volume", document.master_volume)?;
     validate_unit_interval("metronome volume", document.metronome_volume)?;
-    for (name, value, min, max) in [
-        ("synth attack", document.synth.attack, 0.001, 5.0),
-        ("synth decay", document.synth.decay, 0.001, 5.0),
-        ("synth sustain", document.synth.sustain, 0.0, 1.0),
-        ("synth release", document.synth.release, 0.001, 5.0),
-        ("synth cutoff", document.synth.cutoff, 100.0, 20_000.0),
-    ] {
-        if !value.is_finite() || !(min..=max).contains(&value) {
-            return Err(format!("Project {name} is outside its supported range."));
+    let mut pattern_ids = std::collections::HashSet::with_capacity(document.patterns.len());
+    for pattern in &document.patterns {
+        if pattern.id == 0
+            || !pattern_ids.insert(pattern.id)
+            || !pattern.length_beats.is_finite()
+            || pattern.length_beats <= 0.0
+        {
+            return Err("Project contains invalid MIDI pattern data.".into());
         }
+        pattern.clone().restore()?;
+    }
+    if document
+        .selected_pattern_id
+        .is_some_and(|id| !pattern_ids.contains(&id))
+    {
+        return Err("Project references a missing selected pattern.".into());
     }
     if document.tracks.iter().any(|track| {
         !track.volume.is_finite()
@@ -555,6 +646,10 @@ fn validate_document(document: &ProjectDocument) -> Result<(), String> {
                 return Err("Project references a missing audio asset.".into());
             }
             ClipContentProject::Audio { .. } => {}
+            ClipContentProject::Pattern { pattern_id } if !pattern_ids.contains(pattern_id) => {
+                return Err("Project Playlist clip references a missing MIDI pattern.".into());
+            }
+            ClipContentProject::Pattern { .. } => {}
         }
     }
     document.active_midi_clip.restore()?;
@@ -609,10 +704,45 @@ mod tests {
     use super::*;
     use crate::audio::TrackChannelStrip;
 
+    #[test]
+    fn older_pattern_parts_default_to_unity_volume() {
+        let part: PatternPartProject = serde_json::from_str(
+            r#"{"track_idx":1,"midi_clip":{"name":"Kick","length_beats":4.0,"notes":[]}}"#,
+        )
+        .unwrap();
+        assert_eq!(part.volume, 1.0);
+    }
+
     fn demo_snapshot() -> ProjectSnapshot {
-        let arrangement = Arrangement::create_demo_project(8_000);
+        let mut arrangement = Arrangement::create_demo_project(8_000);
         let active_midi_clip = MidiClip::generate_demo_arpeggio();
-        let active_audio_clip = arrangement.clips[0].audio_clip.as_deref().unwrap().clone();
+        let active_audio_clip =
+            AudioClip::from_stereo_samples("Test audio", 8_000, vec![0.25, -0.25].repeat(128))
+                .unwrap();
+        arrangement.add_clip(ArrangementClip::new_audio(
+            0,
+            "Playlist audio",
+            0,
+            0.0,
+            4.0,
+            Arc::new(active_audio_clip.clone()),
+            (240, 140, 40),
+        ));
+        let mut pattern = MidiPattern::new(1, "Verse");
+        let mut kick = active_midi_clip.clone();
+        kick.name = "Kick".into();
+        pattern.add_part(1, kick).unwrap();
+        pattern.parts[0].volume = 0.75;
+        pattern
+            .add_part(2, MidiClip::new("Snare", 4.0))
+            .unwrap();
+        pattern.parts[1].volume = 1.25;
+        pattern.add_part(3, MidiClip::new("Hats", 4.0)).unwrap();
+        pattern.parts[2].volume = 0.5;
+        pattern
+            .add_to_playlist(&mut arrangement, 32.0, 4)
+            .unwrap();
+        let patterns = vec![pattern];
         let mut tracks =
             std::array::from_fn(|index| TrackChannelStrip::new(0.5 + index as f32 * 0.1, 0.0));
         tracks[1].muted = true;
@@ -627,22 +757,16 @@ mod tests {
             master_volume: 0.7,
             master_muted: false,
             looping: true,
-            playback_source: PlaybackSource::All,
+            playback_source: PlaybackSource::Playlist,
             metronome_enabled: true,
             metronome_volume: 0.4,
-            synth: SynthProject {
-                waveform: Waveform::Triangle,
-                attack: 0.2,
-                decay: 0.4,
-                sustain: 0.7,
-                release: 0.8,
-                cutoff: 3200.0,
-            },
             active_midi_clip: &active_midi_clip,
             active_audio_clip: Some(&active_audio_clip),
             tracks: &tracks,
             effects: &effects,
             arrangement: &arrangement,
+            patterns: &patterns,
+            selected_pattern_id: Some(1),
         })
         .unwrap()
     }
@@ -661,7 +785,6 @@ mod tests {
         assert_eq!(loaded.bpm, 123.0);
         assert_eq!(loaded.time_signature, [4, 4]);
         assert_eq!(loaded.playhead_frame, 12_345);
-        assert_eq!(loaded.synth.waveform, Waveform::Triangle);
         assert_eq!(loaded.tracks[2].volume, 0.7);
         assert!(loaded.tracks[1].muted);
         assert!(loaded.tracks[2].soloed);
@@ -669,6 +792,19 @@ mod tests {
         assert_eq!(loaded.tracks[2].effects.eq.gain_db, 6.0);
         assert_eq!(loaded.arrangement.clips.len(), 6);
         assert_eq!(loaded.active_midi_clip.notes.len(), 36);
+        assert_eq!(loaded.patterns.len(), 1);
+        assert_eq!(loaded.patterns[0].name, "Verse");
+        assert_eq!(loaded.patterns[0].parts.len(), 3);
+        assert_eq!(loaded.patterns[0].parts[0].midi_clip.name, "Kick");
+        assert_eq!(loaded.patterns[0].parts[1].midi_clip.name, "Snare");
+        assert_eq!(loaded.patterns[0].parts[2].midi_clip.name, "Hats");
+        assert_eq!(loaded.patterns[0].parts[0].volume, 0.75);
+        assert_eq!(loaded.patterns[0].parts[1].volume, 1.25);
+        assert_eq!(loaded.patterns[0].parts[2].volume, 0.5);
+        assert_eq!(loaded.selected_pattern_id, Some(1));
+        assert!(loaded.arrangement.clips.iter().any(|clip| {
+            clip.kind == ArrangementClipKind::Pattern && clip.pattern_id == Some(1)
+        }));
         assert!(
             loaded
                 .active_audio_clip

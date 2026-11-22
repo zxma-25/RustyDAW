@@ -4,34 +4,35 @@
 
 ## Features & Implementation
 
-- **Multi-Lane Horizontal Arrangement Timeline (Phase 8)**:
-  - Full multi-track song arrangement across 4 discrete track lanes (Drums & Audio, Synth Lead, Synth Bass, Tone Gen).
+- **Playlist and MIDI Patterns**:
+  - Compose songs in the Playlist from audio clips and reusable pattern clips.
+  - Each pattern is a named container of independent MIDI patterns. For example, a **Drums** pattern can contain separate **Kick**, **Snare**, and **Hats** MIDI patterns, each with its own notes and output lane.
+  - A Playlist pattern stays a single movable/duplicable clip and keeps its MIDI patterns linked. Double-click the clip or choose **Edit Pattern** to open its Pattern view, which shows aligned rows with each MIDI pattern's name, note preview, volume control, and mixer-track assignment.
+  - MIDI pattern volume and mixer routing are saved with the project. MIDI is currently silent until instrument/VST playback is implemented.
+  - Place WAV or MP3 audio in the Playlist; audio clip duration is mapped to the current tempo.
   - Arrangement clip management:
-    - Position and drag Audio Clips and MIDI Clips across musical time.
+    - Position and drag Audio Clips, MIDI Clips, and Patterns across musical time.
     - Drag right-edge handle to resize/trim clip lengths.
     - Move clips between tracks vertically with snap alignment.
     - One-click clip duplication (`⎘ Duplicate`) and deletion (`🗑 Delete` / right-click).
-    - Bi-directional integration with Piano Roll: double-click any MIDI clip to open and edit its notes in the Piano Roll editor, syncing edits immediately back to the arrangement.
+    - Bi-directional integration with Piano Roll: edits to a Playlist pattern's MIDI parts are immediately reflected in every placement of that pattern.
   - Multi-lane interactive time ruler:
     - Musical bar lines, beat subdivisions, and time ruler seeking on click or drag.
     - Draggable loop region bracket (yellow bracket) with customizable loop start and loop end bars.
   - In-clip visualizations:
     - Audio clips render miniature waveform envelopes.
-    - MIDI clips render miniature horizontal piano roll note previews.
+    - MIDI clips render miniature horizontal piano roll note previews; pattern clips show a row preview for each MIDI part.
   - Sticky track lane headers with live Mute (`M`) and Solo (`S`) toggles, color identifiers, and dB volume readouts.
-  - Lock-free, allocation-free real-time audio playback: the audio thread sums all active arrangement audio and MIDI clips simultaneously at sample-accurate musical time.
+  - Lock-free real-time playback targets either the Playlist or the selected pattern. MIDI remains editable and exportable but is silent until instrument/VST support is added.
 
 - **Transport & Tempo Handling**:
   - Sample-accurate `TransportClock` mapping sample frames to musical time (bars, beats, 16ths).
   - High-precision BPM adjustment with interactive Tap-Tempo calculator.
   - Audible and visual metronome click with downbeat emphasis and accent flashers.
+  - Master output volume is placed beside (and visually separated from) the metronome; project mute remains a separate control.
 
 - **Multi-Track Engine & Mixer Console (Phase 7)**:
-  - 4 Discrete Audio/Instrument Tracks + Master Bus:
-    - **Track 1**: Drums & Audio Clip playback.
-    - **Track 2**: Synth Lead (polyphonic arpeggio & live chords).
-    - **Track 3**: Dedicated Synth Bass (warm low-end foundation).
-    - **Track 4**: Auxiliary Tone Generator.
+  - 4 discrete lanes plus the Master Bus: one audio lane and three MIDI lanes.
   - **Full Channel Strip DSP**:
     - Constant-power stereo panning law (`compute_pan_gains`) with 3 dB center attenuation.
     - Track Gain / Volume fader (0.0 to +3.5 dB) with dB readout and 0 dB reset button.
@@ -56,23 +57,23 @@
   - Open and save versioned `.oxide` projects from the **File** menu (`Ctrl+O`, `Ctrl+S`, `Ctrl+Shift+S`).
   - Direct project paths are available in the **File** menu when the desktop chooser is unavailable.
   - Project files use the `com.oxide.daw.project` format identifier and a schema version.
-  - Arrangement clips, MIDI notes, tempo/time signature, synth settings, mixer/effects state, and playhead position are restored on open.
-  - Audio assets are embedded as stereo float samples, so projects do not depend on external WAV paths.
+  - Playlist clips, MIDI notes and patterns, tempo/time signature, mixer/effects state, and playhead position are restored on open.
+  - Audio assets are embedded as stereo float samples, so projects do not depend on external audio-file paths.
   - Opening a project with unsaved changes asks before replacing the current session.
 
 - **Offline WAV Mixdown (Phase 12)**:
   - Export the arrangement from the **File** menu as stereo 44.1 kHz, 16-bit PCM WAV.
-  - The offline renderer reuses the DAW audio processor, including arrangement playback, synths, mixer levels and pans, mute/solo, and track effects.
+  - The offline renderer reuses the DAW audio processor, including Playlist audio, mixer levels and pans, mute/solo, and track effects. MIDI clips render silently until instruments are available.
   - A three-second tail is rendered for effect decay; export runs in the background without requiring an audio device.
   - A direct output path is available when the system file chooser is unavailable.
 - **FL Studio-inspired workflow**:
   - Space toggles playback; `F5` opens Playlist, `F6` Audio Editor, `F7` Piano Roll, and `F9` Mixer.
 
 - **Piano-Roll & MIDI Clip Editor (Phase 6)**:
-  - 88-key interactive vertical keyboard (A0 to C8) with pitch auditioning on click.
+  - 88-key interactive vertical keyboard (A0 to C8).
   - Interactive grid editing:
     - Click and drag on empty grid to create notes with configurable snap grid (`1/32`, `1/16`, `1/8`, `1/4`, `1 Bar`).
-    - Drag note body to move in time and pitch with live pitch auditioning.
+    - Drag note body to move in time and pitch.
     - Drag note right-edge handle to resize duration.
     - Right-click note to delete.
   - Dynamic red playhead tracking playback across the musical grid.
@@ -83,25 +84,13 @@
     - Transposition (`▼ -1 Oct`, `▽ -1 St`, `△ +1 St`, `▲ +1 Oct`).
     - Duplicate Loop (`⎘ 2x Loop`), Reload Demo Arpeggio (`✨ Demo Arp`), and Clear (`🗑 Clear`).
 
-- **Computer Keyboard Musical Typing**:
-  - Live note testing using standard keyboard keys:
-    - `A` (C), `W` (C#), `S` (D), `E` (D#), `D` (E), `F` (F), `T` (F#), `G` (G), `Y` (G#), `H` (A), `U` (A#), `J` (B), `K` (C+1), `O` (C#+1), `L` (D+1), `P` (D#+1).
-  - Quick octave shifts with `Z` (down) and `X` (up).
-
-- **Dual Polyphonic Synthesizers (`PolySynth`)**:
-  - Lead and dedicated bass polyphonic synthesizers (up to 32 concurrent voices).
-  - Multi-waveform generators (Sine, Sawtooth, Square, Triangle, White Noise).
-  - Per-voice 4-stage ADSR envelope (Attack, Decay, Sustain, Release) and one-pole low-pass filter.
-  - Voice stealing and voice re-triggering.
-  - Synth Presets (Default, Pluck, Pad).
-
 - **Audio Clip & Waveform Timeline**:
   - High-performance downsampled peak overview waveform rendering.
   - Interactive scrubbing and seeking with musical grid overlay.
-  - Drag-and-drop WAV loading, a direct WAV path field, and system file dialogs; Linux uses the XDG Desktop Portal with a `zenity` fallback.
+  - Drag-and-drop WAV/MP3 loading, a direct audio path field, and system file dialogs; Linux uses the XDG Desktop Portal with a `zenity` fallback.
 
 - **Settings Persistence**:
-  - Synth parameters (waveform, ADSR envelope, filter cutoff), track volumes, pans, and master tempo persist across sessions in `settings.toml`.
+  - Track volumes, pans, master volume, and tempo persist across sessions in `settings.toml`.
 
 - **Lock-Free Audio Architecture**:
   - Real-time audio processing on a dedicated audio thread using SPSC lock-free ringbuffers (`rtrb`).
@@ -116,7 +105,7 @@ src/
 │   ├── mod.rs                # Audio module exports
 │   ├── arrangement.rs        # Arrangement, ArrangementClip, SnapGrid (Phase 8)
 │   ├── callback.rs           # Real-time lock-free multi-track audio summing & DSP
-│   ├── clip.rs               # AudioClip, WAV decoding, peak generation
+│   ├── clip.rs               # AudioClip, WAV/MP3 decoding, peak generation
 │   ├── clock.rs              # TransportClock, MusicalTime & PPQ conversion
 │   ├── engine.rs             # CPAL audio stream lifecycle & ringbuffer setup
 │   ├── effects.rs            # Real-time per-track EQ, delay, reverb, and compressor
@@ -124,7 +113,7 @@ src/
 │   ├── midi.rs               # MidiNote, MidiClip, quantize, transpose
 │   ├── render.rs             # Offline WAV rendering through the audio processor
 │   ├── settings.rs           # DawSettings persistence (settings.toml)
-│   ├── synth.rs              # AdsrEnvelope, SynthVoice, PolySynth & voice stealing
+│   ├── pattern.rs            # Multilane MIDI pattern model and Playlist placement
 │   └── track.rs              # TrackChannelStrip, constant-power panning, mute/solo
 └── ui/
     ├── mod.rs                # UI module exports

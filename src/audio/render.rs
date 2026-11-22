@@ -2,8 +2,7 @@ use super::arrangement::Arrangement;
 use super::callback::AudioProcessor;
 use super::clip::AudioClip;
 use super::effects::TrackEffectsConfig;
-use super::messages::{AudioCommand, AudioTelemetry, PlaybackSource, Waveform};
-use super::midi::MidiClip;
+use super::messages::{AudioCommand, AudioTelemetry, PlaybackSource};
 use super::track::{MAX_TRACKS, TrackChannelStrip};
 use rtrb::RingBuffer;
 use std::path::Path;
@@ -19,22 +18,10 @@ pub struct OfflineRenderConfig {
     pub time_signature: [u32; 2],
     pub master_volume: f32,
     pub master_muted: bool,
-    pub synth: SynthRenderConfig,
-    pub active_midi_clip: MidiClip,
     pub active_audio_clip: Option<AudioClip>,
     pub tracks: [TrackChannelStrip; MAX_TRACKS],
     pub effects: [TrackEffectsConfig; MAX_TRACKS],
     pub arrangement: Arrangement,
-}
-
-#[derive(Clone, Copy)]
-pub struct SynthRenderConfig {
-    pub waveform: Waveform,
-    pub attack: f32,
-    pub decay: f32,
-    pub sustain: f32,
-    pub release: f32,
-    pub cutoff: f32,
 }
 
 pub fn render_to_wav(config: OfflineRenderConfig, path: impl AsRef<Path>) -> Result<(), String> {
@@ -50,18 +37,6 @@ pub fn render_to_wav(config: OfflineRenderConfig, path: impl AsRef<Path>) -> Res
     if !config.master_volume.is_finite() || !(0.0..=1.0).contains(&config.master_volume) {
         return Err("Master volume must be between 0 and 1.".into());
     }
-    for (name, value, min, max) in [
-        ("synth attack", config.synth.attack, 0.001, 5.0),
-        ("synth decay", config.synth.decay, 0.001, 5.0),
-        ("synth sustain", config.synth.sustain, 0.0, 1.0),
-        ("synth release", config.synth.release, 0.001, 5.0),
-        ("synth cutoff", config.synth.cutoff, 100.0, 20_000.0),
-    ] {
-        if !value.is_finite() || !(min..=max).contains(&value) {
-            return Err(format!("Project {name} is outside its supported range."));
-        }
-    }
-
     let sample_rate = WAV_SAMPLE_RATE;
     let frames_per_beat = 60.0 * sample_rate as f64 / config.bpm;
     let song_frames =
@@ -105,18 +80,8 @@ pub fn render_to_wav(config: OfflineRenderConfig, path: impl AsRef<Path>) -> Res
         AudioCommand::SetVolume(config.master_volume),
         AudioCommand::Mute(config.master_muted),
         AudioCommand::SetLooping(false),
-        AudioCommand::SetPlaybackSource(PlaybackSource::All),
-        AudioCommand::SetSynthParams {
-            waveform: config.synth.waveform,
-            attack: config.synth.attack,
-            decay: config.synth.decay,
-            sustain: config.synth.sustain,
-            release: config.synth.release,
-            cutoff: config.synth.cutoff,
-        },
-        AudioCommand::LoadMidiClip(Arc::new(config.active_midi_clip)),
+        AudioCommand::SetPlaybackSource(PlaybackSource::Playlist),
         AudioCommand::UpdateArrangement(Arc::new(config.arrangement)),
-        AudioCommand::SetArrangementActive(true),
     ];
     if let Some(clip) = config.active_audio_clip {
         commands.push(AudioCommand::LoadClip {
@@ -179,6 +144,7 @@ pub fn render_to_wav(config: OfflineRenderConfig, path: impl AsRef<Path>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::MidiClip;
     use crate::audio::arrangement::ArrangementClip;
 
     fn test_config() -> OfflineRenderConfig {
@@ -200,15 +166,6 @@ mod tests {
             time_signature: [1, 4],
             master_volume: 0.5,
             master_muted: false,
-            synth: SynthRenderConfig {
-                waveform: Waveform::Saw,
-                attack: 0.01,
-                decay: 0.15,
-                sustain: 0.6,
-                release: 0.25,
-                cutoff: 4500.0,
-            },
-            active_midi_clip: MidiClip::new("Test MIDI", 4.0),
             active_audio_clip: None,
             tracks: std::array::from_fn(|_| TrackChannelStrip::default()),
             effects: [TrackEffectsConfig::default(); MAX_TRACKS],
@@ -241,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn offline_render_includes_arrangement_midi() {
+    fn offline_render_keeps_midi_clips_silent_without_instruments() {
         let path = std::env::temp_dir().join(format!(
             "oxide-offline-midi-render-{}.wav",
             std::process::id()
@@ -260,7 +217,7 @@ mod tests {
         ));
         render_to_wav(config, &path).unwrap();
         let mut reader = hound::WavReader::open(&path).unwrap();
-        assert!(reader.samples::<i16>().any(|sample| sample.unwrap() != 0));
+        assert!(reader.samples::<i16>().all(|sample| sample.unwrap() == 0));
         drop(reader);
         std::fs::remove_file(path).unwrap();
     }

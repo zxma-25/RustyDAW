@@ -8,6 +8,7 @@ use std::sync::Arc;
 pub enum ArrangementClipKind {
     Audio,
     Midi,
+    Pattern,
 }
 
 #[allow(dead_code)]
@@ -16,6 +17,7 @@ impl ArrangementClipKind {
         match self {
             ArrangementClipKind::Audio => "AUDIO",
             ArrangementClipKind::Midi => "MIDI",
+            ArrangementClipKind::Pattern => "PATTERN",
         }
     }
 }
@@ -87,6 +89,7 @@ pub struct ArrangementClip {
     pub length_beats: f64,
     pub kind: ArrangementClipKind,
     pub midi_clip: Option<MidiClip>,
+    pub pattern_id: Option<u64>,
     pub audio_clip: Option<Arc<AudioClip>>,
     pub color_rgb: (u8, u8, u8),
 }
@@ -110,6 +113,30 @@ impl ArrangementClip {
             length_beats,
             kind: ArrangementClipKind::Midi,
             midi_clip: Some(midi_clip),
+            pattern_id: None,
+            audio_clip: None,
+            color_rgb,
+        }
+    }
+
+    pub fn new_pattern(
+        id: u64,
+        pattern_id: u64,
+        name: impl Into<String>,
+        track_idx: usize,
+        start_beat: f64,
+        length_beats: f64,
+        color_rgb: (u8, u8, u8),
+    ) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            track_idx: track_idx.min(MAX_TRACKS.saturating_sub(1)),
+            start_beat: start_beat.max(0.0),
+            length_beats: length_beats.max(1.0),
+            kind: ArrangementClipKind::Pattern,
+            midi_clip: None,
+            pattern_id: Some(pattern_id),
             audio_clip: None,
             color_rgb,
         }
@@ -132,6 +159,7 @@ impl ArrangementClip {
             length_beats: length_beats.max(0.5),
             kind: ArrangementClipKind::Audio,
             midi_clip: None,
+            pattern_id: None,
             audio_clip: Some(audio_clip),
             color_rgb,
         }
@@ -235,35 +263,14 @@ impl Arrangement {
         self.total_bars as f64 * beats_per_bar.max(1) as f64
     }
 
-    /// Generate an inspiring multi-track demo song arrangement
-    pub fn create_demo_project(sample_rate: u32) -> Self {
+    /// Create a MIDI-only demo arrangement; MIDI remains silent until an instrument is available.
+    pub fn create_demo_project(_sample_rate: u32) -> Self {
         let mut arr = Self::new(16); // 16 Bars
         arr.loop_enabled = true;
         arr.loop_start_bar = 1;
         arr.loop_end_bar = 9; // Loop bars 1-8 initially
 
-        // 1. Track 0 (Audio Drums & Loop): 2x 4-bar blocks
-        let demo_audio = Arc::new(AudioClip::generate_demo_loop(sample_rate));
-        arr.add_clip(ArrangementClip::new_audio(
-            0,
-            "Drums & Beat A",
-            0,
-            0.0,
-            16.0, // 4 bars = 16 beats
-            Arc::clone(&demo_audio),
-            (240, 140, 40), // Amber
-        ));
-        arr.add_clip(ArrangementClip::new_audio(
-            0,
-            "Drums & Beat B",
-            0,
-            16.0,
-            16.0, // 4 bars = 16 beats
-            Arc::clone(&demo_audio),
-            (240, 140, 40),
-        ));
-
-        // 2. Track 1 (Synth Lead): 4-bar Arpeggio progression
+        // Track 1: four-bar MIDI arpeggio progression.
         let lead_arp = MidiClip::generate_demo_arpeggio();
         arr.add_clip(ArrangementClip::new_midi(
             0,
@@ -286,7 +293,7 @@ impl Arrangement {
             (0, 210, 220),
         ));
 
-        // 3. Track 2 (Synth Bass): Driving Bassline Groove
+        // Track 2: driving MIDI bassline.
         let bass_groove = MidiClip::generate_demo_bassline();
         arr.add_clip(ArrangementClip::new_midi(
             0,
@@ -390,14 +397,23 @@ mod tests {
     fn test_arrangement_demo_project() {
         let arr = Arrangement::create_demo_project(44100);
         assert_eq!(arr.total_bars, 16);
-        assert!(arr.clips.len() >= 4);
+        assert_eq!(arr.clips.len(), 4);
 
-        // Ensure Track 0 has audio clips and Tracks 1 & 2 have midi clips
-        let has_track0_audio = arr.clips.iter().any(|c| c.track_idx == 0 && c.kind == ArrangementClipKind::Audio);
-        let has_track1_midi = arr.clips.iter().any(|c| c.track_idx == 1 && c.kind == ArrangementClipKind::Midi);
-        let has_track2_midi = arr.clips.iter().any(|c| c.track_idx == 2 && c.kind == ArrangementClipKind::Midi);
+        // The demo arrangement is MIDI-only until an instrument is available.
+        let has_audio = arr
+            .clips
+            .iter()
+            .any(|c| c.kind == ArrangementClipKind::Audio);
+        let has_track1_midi = arr
+            .clips
+            .iter()
+            .any(|c| c.track_idx == 1 && c.kind == ArrangementClipKind::Midi);
+        let has_track2_midi = arr
+            .clips
+            .iter()
+            .any(|c| c.track_idx == 2 && c.kind == ArrangementClipKind::Midi);
 
-        assert!(has_track0_audio);
+        assert!(!has_audio);
         assert!(has_track1_midi);
         assert!(has_track2_midi);
     }
