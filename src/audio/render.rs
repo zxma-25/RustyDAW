@@ -3,7 +3,7 @@ use super::callback::AudioProcessor;
 use super::clip::AudioClip;
 use super::effects::TrackEffectsConfig;
 use super::messages::{AudioCommand, AudioTelemetry, PlaybackSource};
-use super::track::{MAX_TRACKS, TrackChannelStrip};
+use super::track::{TrackChannelStrip, MAX_TRACKS};
 use rtrb::RingBuffer;
 use std::path::Path;
 use std::sync::Arc;
@@ -60,7 +60,7 @@ pub fn render_to_wav(config: OfflineRenderConfig, path: impl AsRef<Path>) -> Res
     let mut writer = hound::WavWriter::create(path, spec)
         .map_err(|error| format!("Could not create {}: {error}", path.display()))?;
 
-    let (mut cmd_producer, cmd_consumer) = RingBuffer::<AudioCommand>::new(64);
+    let (mut cmd_producer, cmd_consumer) = RingBuffer::<AudioCommand>::new(128);
     let (telemetry_producer, _telemetry_consumer) = RingBuffer::<AudioTelemetry>::new(8);
     let (disposal_producer, _disposal_consumer) = RingBuffer::<Arc<[f32]>>::new(8);
     let mut processor = AudioProcessor::new(
@@ -144,8 +144,8 @@ pub fn render_to_wav(config: OfflineRenderConfig, path: impl AsRef<Path>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::MidiClip;
     use crate::audio::arrangement::ArrangementClip;
+    use crate::audio::MidiClip;
 
     fn test_config() -> OfflineRenderConfig {
         let mut arrangement = Arrangement::new(4);

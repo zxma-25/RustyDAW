@@ -2,7 +2,7 @@ use super::arrangement::{Arrangement, ArrangementClipKind};
 use super::clock::TransportClock;
 use super::effects::TrackEffects;
 use super::messages::{AudioCommand, AudioTelemetry, PlaybackSource};
-use super::track::{MAX_TRACKS, TrackChannelStrip, is_track_active};
+use super::track::{is_track_active, TrackChannelStrip, MAX_TRACKS};
 use rtrb::{Consumer, Producer};
 use std::f32::consts::PI;
 use std::sync::Arc;
@@ -88,12 +88,13 @@ impl AudioProcessor {
             click_freq: 1200.0,
             click_amp: 0.7,
 
-            track_strips: [
-                TrackChannelStrip::new(0.85, 0.0), // Track 0: Drums & Audio
-                TrackChannelStrip::new(0.80, -0.15),
-                TrackChannelStrip::new(0.85, 0.15),
-                TrackChannelStrip::new(0.50, 0.0),
-            ],
+            track_strips: std::array::from_fn(|index| match index {
+                0 => TrackChannelStrip::new(0.85, 0.0),
+                1 => TrackChannelStrip::new(0.80, -0.15),
+                2 => TrackChannelStrip::new(0.85, 0.15),
+                3 => TrackChannelStrip::new(0.50, 0.0),
+                _ => TrackChannelStrip::default(),
+            }),
             track_effects: std::array::from_fn(|_| TrackEffects::new(sample_rate)),
 
             playlist_arrangement: None,
@@ -407,12 +408,12 @@ impl AudioProcessor {
             sixteenth: musical_time.sixteenth,
             total_beats: musical_time.total_beats,
             is_downbeat: musical_time.beat == 1 && musical_time.sixteenth == 1,
-            track_peaks: [
-                (self.track_strips[0].peak_l, self.track_strips[0].peak_r),
-                (self.track_strips[1].peak_l, self.track_strips[1].peak_r),
-                (self.track_strips[2].peak_l, self.track_strips[2].peak_r),
-                (self.track_strips[3].peak_l, self.track_strips[3].peak_r),
-            ],
+            track_peaks: std::array::from_fn(|index| {
+                (
+                    self.track_strips[index].peak_l,
+                    self.track_strips[index].peak_r,
+                )
+            }),
         };
 
         // Reset per-track peak accumulators for next buffer
@@ -455,27 +456,21 @@ mod tests {
             Arc::new(clip),
             (240, 140, 40),
         ));
-        assert!(
-            commands
-                .push(AudioCommand::UpdateArrangement(Arc::new(arrangement)))
-                .is_ok()
-        );
-        assert!(
-            commands
-                .push(AudioCommand::SetPlaybackSource(PlaybackSource::Pattern))
-                .is_ok()
-        );
+        assert!(commands
+            .push(AudioCommand::UpdateArrangement(Arc::new(arrangement)))
+            .is_ok());
+        assert!(commands
+            .push(AudioCommand::SetPlaybackSource(PlaybackSource::Pattern))
+            .is_ok());
         assert!(commands.push(AudioCommand::Play).is_ok());
 
         let mut output = [0.0; 512];
         processor.process_buffer(&mut output);
         assert!(output.iter().all(|sample| *sample == 0.0));
 
-        assert!(
-            commands
-                .push(AudioCommand::SetPlaybackSource(PlaybackSource::Playlist))
-                .is_ok()
-        );
+        assert!(commands
+            .push(AudioCommand::SetPlaybackSource(PlaybackSource::Playlist))
+            .is_ok());
         processor.process_buffer(&mut output);
         assert!(output.iter().any(|sample| sample.abs() > 0.0));
     }

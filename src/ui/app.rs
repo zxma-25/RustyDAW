@@ -1,18 +1,19 @@
 use crate::audio::{
-    Arrangement, ArrangementClip, ArrangementClipKind, AudioClip, AudioCommand, AudioEngine,
-    AudioEngineHandle, AudioTelemetry, DawSettings, MAX_TRACKS, MidiClip, PlaybackSource, SnapGrid,
-    TrackChannelStrip, TrackEffectsConfig, TrackMetadata, TransportClock,
     pattern::MidiPattern,
     project::{LoadedProject, ProjectCapture, ProjectSnapshot},
-    render::{OfflineRenderConfig, render_to_wav},
+    render::{render_to_wav, OfflineRenderConfig},
+    Arrangement, ArrangementClip, ArrangementClipKind, AudioClip, AudioCommand, AudioEngine,
+    AudioEngineHandle, AudioTelemetry, DawSettings, MidiClip, PlaybackSource, SnapGrid,
+    TrackChannelStrip, TrackEffectsConfig, TrackMetadata, TransportClock, MAX_TRACKS,
 };
 use crate::ui::widgets::{
-    ArrangementState, ArrangementWidget, MixerConsole, PianoRollState, PianoRollWidget, TimelineView,
+    ArrangementState, ArrangementWidget, MixerConsole, PianoRollState, PianoRollWidget,
+    TimelineView,
 };
 use eframe::egui;
 use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +121,8 @@ pub struct DawApp {
     tracks: [TrackMetadata; MAX_TRACKS],
     track_strips: [TrackChannelStrip; MAX_TRACKS],
     track_effects: [TrackEffectsConfig; MAX_TRACKS],
+    mixer_track_count: usize,
+    selected_mixer_track_idx: usize,
 
     // Audio Clip & Waveform Timeline
     active_clip: Option<AudioClip>,
@@ -190,12 +193,12 @@ impl DawApp {
             .expect("demo MIDI pattern can be placed");
 
         let tracks = TrackMetadata::default_tracks();
-        let track_strips = [
-            TrackChannelStrip::new(settings.track_volumes[0], settings.track_pans[0]),
-            TrackChannelStrip::new(settings.track_volumes[1], settings.track_pans[1]),
-            TrackChannelStrip::new(settings.track_volumes[2], settings.track_pans[2]),
-            TrackChannelStrip::new(settings.track_volumes[3], settings.track_pans[3]),
-        ];
+        let track_strips = std::array::from_fn(|index| {
+            TrackChannelStrip::new(
+                settings.track_volumes.get(index).copied().unwrap_or(0.8),
+                settings.track_pans.get(index).copied().unwrap_or(0.0),
+            )
+        });
 
         let mut app = Self {
             oxide_icon,
@@ -217,6 +220,8 @@ impl DawApp {
             tracks,
             track_strips,
             track_effects: [TrackEffectsConfig::default(); MAX_TRACKS],
+            mixer_track_count: 4,
+            selected_mixer_track_idx: 0,
             active_clip: None,
             clip_status_message: Some("Load a WAV or MP3 file to add audio to the Playlist.".to_string()),
             path_input: String::new(),
@@ -347,7 +352,11 @@ impl DawApp {
     }
 
     fn open_pattern_view(&mut self, pattern_id: u64) {
-        if let Some(pattern) = self.patterns.iter().find(|pattern| pattern.id == pattern_id) {
+        if let Some(pattern) = self
+            .patterns
+            .iter()
+            .find(|pattern| pattern.id == pattern_id)
+        {
             self.pattern_name_input = pattern.name.clone();
             self.selected_pattern_id = Some(pattern_id);
             self.active_view = ActiveView::Pattern;
@@ -454,8 +463,7 @@ impl DawApp {
         self.sync_arrangement_with_engine();
         self.select_pattern_part(pattern_id, part_idx);
         self.mark_project_modified();
-        self.pattern_status_message =
-            Some("Added the active MIDI clip as a MIDI pattern.".into());
+        self.pattern_status_message = Some("Added the active MIDI clip as a MIDI pattern.".into());
     }
 
     fn add_empty_midi_pattern_to_selected(&mut self) {
@@ -487,13 +495,15 @@ impl DawApp {
         self.select_pattern_part(pattern_id, part_idx);
         self.mark_project_modified();
         self.pattern_part_name_input = format!("MIDI Pattern {}", part_idx + 2);
-        self.pattern_status_message =
-            Some(format!("Added MIDI pattern '{part_name}' to the selected pattern."));
+        self.pattern_status_message = Some(format!(
+            "Added MIDI pattern '{part_name}' to the selected pattern."
+        ));
     }
 
     fn rename_selected_midi_pattern(&mut self) {
         let Some(pattern_id) = self.editing_pattern_id else {
-            self.pattern_status_message = Some("Select a MIDI pattern in the Piano Roll first.".into());
+            self.pattern_status_message =
+                Some("Select a MIDI pattern in the Piano Roll first.".into());
             return;
         };
         let name = self.pattern_part_name_input.trim().to_string();
@@ -507,7 +517,8 @@ impl DawApp {
             .find(|pattern| pattern.id == pattern_id)
             .and_then(|pattern| pattern.parts.get_mut(self.editing_pattern_part_idx))
         else {
-            self.pattern_status_message = Some("The selected MIDI pattern no longer exists.".into());
+            self.pattern_status_message =
+                Some("The selected MIDI pattern no longer exists.".into());
             return;
         };
         part.midi_clip.name = name.clone();
@@ -534,8 +545,7 @@ impl DawApp {
                 self.arrangement_state.selected_clip_id = Some(clip_id);
                 self.sync_arrangement_with_engine();
                 self.active_view = ActiveView::Arrangement;
-                self.pattern_status_message =
-                    Some("Placed pattern in the Playlist.".into());
+                self.pattern_status_message = Some("Placed pattern in the Playlist.".into());
             }
             Err(error) => self.pattern_status_message = Some(error),
         }
@@ -560,17 +570,14 @@ impl DawApp {
             .arrangement_state
             .snap_grid
             .snap(self.telemetry.total_beats);
-        let clip_id = match pattern.add_to_playlist(
-            &mut self.arrangement,
-            start_beat,
-            self.time_sig_num,
-        ) {
-            Ok(id) => id,
-            Err(error) => {
-                self.pattern_status_message = Some(error);
-                return;
-            }
-        };
+        let clip_id =
+            match pattern.add_to_playlist(&mut self.arrangement, start_beat, self.time_sig_num) {
+                Ok(id) => id,
+                Err(error) => {
+                    self.pattern_status_message = Some(error);
+                    return;
+                }
+            };
         self.next_pattern_id = self.next_pattern_id.saturating_add(1);
         self.pattern_name_input = format!("Pattern {}", self.next_pattern_id);
         self.selected_pattern_id = Some(pattern.id);
@@ -672,6 +679,7 @@ impl DawApp {
             active_audio_clip: self.active_clip.as_ref(),
             tracks: &self.track_strips,
             effects: &self.track_effects,
+            track_count: self.mixer_track_count,
             arrangement: &self.arrangement,
             patterns: &self.patterns,
             selected_pattern_id: self.selected_pattern_id,
@@ -975,6 +983,8 @@ impl DawApp {
         self.playback_source = project.playback_source;
         self.metronome_enabled = project.metronome_enabled;
         self.metronome_volume = project.metronome_volume;
+        self.mixer_track_count = project.track_count;
+        self.selected_mixer_track_idx = self.selected_mixer_track_idx.min(project.track_count - 1);
         self.active_midi_clip = project.active_midi_clip;
         self.active_clip = project.active_audio_clip;
         self.arrangement = project.arrangement;
@@ -1924,6 +1934,7 @@ impl eframe::App for DawApp {
                                 &self.tracks,
                                 &self.patterns,
                                 &mut self.track_strips,
+                                self.mixer_track_count,
                                 self.telemetry.playhead_frame,
                             )
                             .show(ui);
@@ -2193,7 +2204,11 @@ impl eframe::App for DawApp {
                                         .selected_text(&self.tracks[part_track].name)
                                         .show_ui(ui, |ui| {
                                             for (track_idx, track) in
-                                                self.tracks.iter().enumerate().skip(1)
+                                                self.tracks
+                                                    .iter()
+                                                    .take(self.mixer_track_count)
+                                                    .enumerate()
+                                                    .skip(1)
                                             {
                                                 ui.selectable_value(
                                                     &mut part_track,
@@ -2245,7 +2260,13 @@ impl eframe::App for DawApp {
                             egui::ComboBox::from_id_salt("pattern_view_track_selection")
                                 .selected_text(&self.tracks[self.pattern_track_idx].name)
                                 .show_ui(ui, |ui| {
-                                    for (index, track) in self.tracks.iter().enumerate().skip(1) {
+                                    for (index, track) in self
+                                        .tracks
+                                        .iter()
+                                        .take(self.mixer_track_count)
+                                        .enumerate()
+                                        .skip(1)
+                                    {
                                         ui.selectable_value(
                                             &mut self.pattern_track_idx,
                                             index,
@@ -2510,7 +2531,7 @@ impl eframe::App for DawApp {
                         ui.separator();
                         ui.label(
                             egui::RichText::new(
-                                "Phase 7: 4-Track Channel Strips with Stereo Pan, Mute, Solo & LED Meters",
+                                "Up to 16 tracks · Stereo pan · Mute / Solo · LED meters",
                             )
                             .small()
                             .color(egui::Color32::from_rgb(160, 200, 220)),
@@ -2527,10 +2548,36 @@ impl eframe::App for DawApp {
                         self.meter_l,
                         self.meter_r,
                         &mut self.muted,
+                        &mut self.selected_mixer_track_idx,
+                        &mut self.mixer_track_count,
                     )
                     .show(ui);
 
                     // Process Mixer User Interactions
+                    if action.add_track {
+                        let new_track_idx = self.mixer_track_count;
+                        if new_track_idx < MAX_TRACKS {
+                            self.tracks[new_track_idx] =
+                                TrackMetadata::for_index(new_track_idx);
+                            self.track_strips[new_track_idx] = TrackChannelStrip::default();
+                            self.track_effects[new_track_idx] = TrackEffectsConfig::default();
+                            self.mixer_track_count += 1;
+                            self.selected_mixer_track_idx = new_track_idx;
+                            self.send_command(AudioCommand::SetTrackVolume {
+                                track_idx: new_track_idx,
+                                volume: self.track_strips[new_track_idx].volume,
+                            });
+                            self.send_command(AudioCommand::SetTrackPan {
+                                track_idx: new_track_idx,
+                                pan: self.track_strips[new_track_idx].pan,
+                            });
+                            self.send_command(AudioCommand::SetTrackEffects {
+                                track_idx: new_track_idx,
+                                config: self.track_effects[new_track_idx],
+                            });
+                            self.mark_project_modified();
+                        }
+                    }
                     if let Some((idx, vol)) = action.volume_changed {
                         self.send_command(AudioCommand::SetTrackVolume {
                             track_idx: idx,

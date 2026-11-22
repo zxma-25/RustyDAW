@@ -1,8 +1,8 @@
+use crate::audio::pattern::MidiPattern;
 use crate::audio::{
     Arrangement, ArrangementClip, ArrangementClipKind, SnapGrid, TrackChannelStrip, TrackMetadata,
     TransportClock, MAX_TRACKS,
 };
-use crate::audio::pattern::MidiPattern;
 use egui::{pos2, vec2, Color32, CursorIcon, Rect, Sense, Stroke, Ui};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -67,6 +67,7 @@ pub struct ArrangementWidget<'a> {
     tracks: &'a [TrackMetadata; MAX_TRACKS],
     patterns: &'a [MidiPattern],
     track_strips: &'a mut [TrackChannelStrip; MAX_TRACKS],
+    track_count: usize,
     playhead_frame: usize,
 }
 
@@ -82,6 +83,7 @@ impl<'a> ArrangementWidget<'a> {
         tracks: &'a [TrackMetadata; MAX_TRACKS],
         patterns: &'a [MidiPattern],
         track_strips: &'a mut [TrackChannelStrip; MAX_TRACKS],
+        track_count: usize,
         playhead_frame: usize,
     ) -> Self {
         Self {
@@ -91,6 +93,7 @@ impl<'a> ArrangementWidget<'a> {
             tracks,
             patterns,
             track_strips,
+            track_count,
             playhead_frame,
         }
     }
@@ -102,7 +105,8 @@ impl<'a> ArrangementWidget<'a> {
         let total_beats = self.arrangement.total_beats(self.clock.time_sig_num);
         let grid_width = (total_beats as f32 * self.state.beat_width).max(400.0);
         let total_width = Self::HEADER_WIDTH + grid_width;
-        let total_height = Self::RULER_HEIGHT + (MAX_TRACKS as f32 * self.state.lane_height) + 12.0;
+        let total_height =
+            Self::RULER_HEIGHT + (self.track_count as f32 * self.state.lane_height) + 12.0;
 
         let desired_size = vec2(total_width.max(ui.available_width()), total_height);
         let (rect, response) = ui.allocate_exact_size(desired_size, Sense::click_and_drag());
@@ -163,7 +167,8 @@ impl<'a> ArrangementWidget<'a> {
                     for clip in self.arrangement.clips.iter().rev() {
                         let c_start_x =
                             grid_min_x + (clip.start_beat as f32 * self.state.beat_width);
-                        let c_end_x = c_start_x + (clip.length_beats as f32 * self.state.beat_width);
+                        let c_end_x =
+                            c_start_x + (clip.length_beats as f32 * self.state.beat_width);
                         let c_top = rect.min.y
                             + Self::RULER_HEIGHT
                             + clip.track_idx as f32 * self.state.lane_height
@@ -176,7 +181,8 @@ impl<'a> ArrangementWidget<'a> {
                             Rect::from_min_max(pos2(c_start_x, c_top), pos2(c_end_x, c_bottom));
 
                         if clip_rect.contains(mouse_pos) {
-                            let is_right_edge = (mouse_pos.x - c_end_x).abs() <= Self::RESIZE_BORDER;
+                            let is_right_edge =
+                                (mouse_pos.x - c_end_x).abs() <= Self::RESIZE_BORDER;
                             hit_clip = Some((clip, is_right_edge));
                             break;
                         }
@@ -255,7 +261,8 @@ impl<'a> ArrangementWidget<'a> {
                     }) => {
                         let delta_beats = mouse_beat - click_beat;
                         let raw_length = orig_length + delta_beats;
-                        self.arrangement.resize_clip(clip_id, raw_length, self.state.snap_grid);
+                        self.arrangement
+                            .resize_clip(clip_id, raw_length, self.state.snap_grid);
                         output.modified = true;
                     }
                     Some(ArrangementDragMode::Move {
@@ -266,12 +273,13 @@ impl<'a> ArrangementWidget<'a> {
                     }) => {
                         let delta_beats = mouse_beat - click_beat;
                         let raw_start = (orig_start_beat + delta_beats).max(0.0);
-                        self.arrangement.move_clip(clip_id, raw_start, self.state.snap_grid);
+                        self.arrangement
+                            .move_clip(clip_id, raw_start, self.state.snap_grid);
 
                         // Vertical lane movement
                         let track_y_rel = mouse_pos.y - (rect.min.y + Self::RULER_HEIGHT);
                         let target_lane = (track_y_rel / self.state.lane_height).floor() as isize;
-                        if target_lane >= 0 && target_lane < MAX_TRACKS as isize {
+                        if target_lane >= 0 && target_lane < self.track_count as isize {
                             if let Some(clip) = self.arrangement.find_clip_mut(clip_id) {
                                 if clip.track_idx != target_lane as usize {
                                     clip.track_idx = target_lane as usize;
@@ -318,8 +326,7 @@ impl<'a> ArrangementWidget<'a> {
                             if part_count > 0 {
                                 let parts_top = c_top + 17.0;
                                 let parts_height = (c_bottom - 2.0 - parts_top).max(1.0);
-                                let relative_y =
-                                    (mouse_pos.y - parts_top) / parts_height;
+                                let relative_y = (mouse_pos.y - parts_top) / parts_height;
                                 output.open_editor_pattern_part_idx = Some(
                                     ((relative_y * part_count as f32).floor() as usize)
                                         .min(part_count - 1),
@@ -389,7 +396,7 @@ impl<'a> ArrangementWidget<'a> {
         painter.rect_filled(rect, 4.0, Color32::from_rgb(18, 19, 23));
 
         // Track Lanes Backgrounds
-        for t in 0..MAX_TRACKS {
+        for t in 0..self.track_count {
             let lane_y = rect.min.y + Self::RULER_HEIGHT + t as f32 * self.state.lane_height;
             let lane_rect = Rect::from_min_max(
                 pos2(grid_min_x, lane_y),
@@ -411,7 +418,8 @@ impl<'a> ArrangementWidget<'a> {
         }
 
         // Bottom border
-        let bottom_y = rect.min.y + Self::RULER_HEIGHT + MAX_TRACKS as f32 * self.state.lane_height;
+        let bottom_y =
+            rect.min.y + Self::RULER_HEIGHT + self.track_count as f32 * self.state.lane_height;
         painter.line_segment(
             [pos2(rect.min.x, bottom_y), pos2(rect.max.x, bottom_y)],
             Stroke::new(1.0, Color32::from_rgb(42, 45, 55)),
@@ -537,7 +545,7 @@ impl<'a> ArrangementWidget<'a> {
         // 4. RENDERING CLIPS ACROSS TRACK LANES
         // -------------------------------------------------------------
         for clip in &self.arrangement.clips {
-            if clip.track_idx >= MAX_TRACKS {
+            if clip.track_idx >= self.track_count {
                 continue;
             }
 
@@ -545,9 +553,8 @@ impl<'a> ArrangementWidget<'a> {
             let c_width = (clip.length_beats as f32 * self.state.beat_width).max(8.0);
             let c_end_x = c_start_x + c_width;
 
-            let lane_y = rect.min.y
-                + Self::RULER_HEIGHT
-                + clip.track_idx as f32 * self.state.lane_height;
+            let lane_y =
+                rect.min.y + Self::RULER_HEIGHT + clip.track_idx as f32 * self.state.lane_height;
             let clip_rect = Rect::from_min_max(
                 pos2(c_start_x, lane_y + 4.0),
                 pos2(c_end_x, lane_y + self.state.lane_height - 4.0),
@@ -573,10 +580,8 @@ impl<'a> ArrangementWidget<'a> {
             painter.rect_stroke(clip_rect, 4.0, border_stroke, egui::StrokeKind::Inside);
 
             // Clip Header Bar (Dark Banner at top of clip)
-            let header_bar = Rect::from_min_max(
-                clip_rect.min,
-                pos2(clip_rect.max.x, clip_rect.min.y + 16.0),
-            );
+            let header_bar =
+                Rect::from_min_max(clip_rect.min, pos2(clip_rect.max.x, clip_rect.min.y + 16.0));
             painter.rect_filled(
                 header_bar,
                 4.0,
@@ -690,8 +695,7 @@ impl<'a> ArrangementWidget<'a> {
                                         egui::Align2::LEFT_CENTER,
                                         format!(
                                             "{} · {}",
-                                            part.midi_clip.name,
-                                            self.tracks[part.track_idx].name
+                                            part.midi_clip.name, self.tracks[part.track_idx].name
                                         ),
                                         egui::FontId::proportional(8.0),
                                         Color32::from_rgb(225, 232, 240),
@@ -713,12 +717,11 @@ impl<'a> ArrangementWidget<'a> {
                                 for note in &part.midi_clip.notes {
                                     let note_start = note.start_beat / pattern.length_beats;
                                     let note_length = note.duration_beats / pattern.length_beats;
-                                    let note_x = notes_rect.min.x
-                                        + note_start as f32 * notes_rect.width();
+                                    let note_x =
+                                        notes_rect.min.x + note_start as f32 * notes_rect.width();
                                     let note_width =
                                         (note_length as f32 * notes_rect.width()).max(2.0);
-                                    let pitch =
-                                        (note.pitch.clamp(24, 84) - 24) as f32 / 60.0;
+                                    let pitch = (note.pitch.clamp(24, 84) - 24) as f32 / 60.0;
                                     let note_y = part_rect.max.y - pitch * part_rect.height();
                                     let note_rect = Rect::from_min_size(
                                         pos2(note_x, note_y - 1.5),
@@ -728,9 +731,7 @@ impl<'a> ArrangementWidget<'a> {
                                         painter.rect_filled(
                                             note_rect,
                                             1.0,
-                                            Color32::from_rgba_unmultiplied(
-                                                255, 255, 255, 220,
-                                            ),
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 220),
                                         );
                                     }
                                 }
@@ -743,10 +744,18 @@ impl<'a> ArrangementWidget<'a> {
             // Right Edge Resize Handle Grip
             let grip_x = clip_rect.max.x - 3.0;
             painter.line_segment(
-                [pos2(grip_x, clip_rect.min.y + 18.0), pos2(grip_x, clip_rect.max.y - 4.0)],
+                [
+                    pos2(grip_x, clip_rect.min.y + 18.0),
+                    pos2(grip_x, clip_rect.max.y - 4.0),
+                ],
                 Stroke::new(
                     1.5,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, if is_selected { 140 } else { 70 }),
+                    Color32::from_rgba_unmultiplied(
+                        255,
+                        255,
+                        255,
+                        if is_selected { 140 } else { 70 },
+                    ),
                 ),
             );
         }
@@ -754,8 +763,7 @@ impl<'a> ArrangementWidget<'a> {
         // -------------------------------------------------------------
         // 5. PLAYHEAD INDICATOR (Vertical cursor line + yellow flag)
         // -------------------------------------------------------------
-        let current_playhead_beat =
-            self.playhead_frame as f64 / self.clock.frames_per_beat();
+        let current_playhead_beat = self.playhead_frame as f64 / self.clock.frames_per_beat();
         let playhead_x = grid_min_x + current_playhead_beat as f32 * self.state.beat_width;
 
         if playhead_x >= grid_min_x && playhead_x <= rect.max.x {
@@ -782,10 +790,8 @@ impl<'a> ArrangementWidget<'a> {
         // 6. LEFT TRACK HEADERS (Sticky Sidebar)
         // -------------------------------------------------------------
         // Header Top-Left Box ("TRACKS / TIME")
-        let top_left_rect = Rect::from_min_max(
-            rect.min,
-            pos2(grid_min_x, rect.min.y + Self::RULER_HEIGHT),
-        );
+        let top_left_rect =
+            Rect::from_min_max(rect.min, pos2(grid_min_x, rect.min.y + Self::RULER_HEIGHT));
         painter.rect_filled(top_left_rect, 0.0, Color32::from_rgb(30, 32, 40));
         painter.line_segment(
             [pos2(grid_min_x, rect.min.y), pos2(grid_min_x, bottom_y)],
@@ -841,14 +847,10 @@ impl<'a> ArrangementWidget<'a> {
             );
 
             // Interactive Mute & Solo Buttons in Track Header
-            let m_btn_rect = Rect::from_min_size(
-                pos2(grid_min_x - 56.0, lane_y + 8.0),
-                vec2(22.0, 20.0),
-            );
-            let s_btn_rect = Rect::from_min_size(
-                pos2(grid_min_x - 28.0, lane_y + 8.0),
-                vec2(22.0, 20.0),
-            );
+            let m_btn_rect =
+                Rect::from_min_size(pos2(grid_min_x - 56.0, lane_y + 8.0), vec2(22.0, 20.0));
+            let s_btn_rect =
+                Rect::from_min_size(pos2(grid_min_x - 28.0, lane_y + 8.0), vec2(22.0, 20.0));
 
             let is_muted = self.track_strips[i].muted;
             let is_soloed = self.track_strips[i].soloed;
@@ -879,7 +881,11 @@ impl<'a> ArrangementWidget<'a> {
                 egui::Align2::CENTER_CENTER,
                 "M",
                 egui::FontId::monospace(11.0),
-                if is_muted { Color32::WHITE } else { Color32::from_rgb(180, 185, 195) },
+                if is_muted {
+                    Color32::WHITE
+                } else {
+                    Color32::from_rgb(180, 185, 195)
+                },
             );
 
             // Draw Solo Button
@@ -894,7 +900,11 @@ impl<'a> ArrangementWidget<'a> {
                 egui::Align2::CENTER_CENTER,
                 "S",
                 egui::FontId::monospace(11.0),
-                if is_soloed { Color32::BLACK } else { Color32::from_rgb(180, 185, 195) },
+                if is_soloed {
+                    Color32::BLACK
+                } else {
+                    Color32::from_rgb(180, 185, 195)
+                },
             );
 
             // Mini Track Volume Readout

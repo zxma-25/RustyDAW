@@ -32,7 +32,8 @@
   - Master output volume is placed beside (and visually separated from) the metronome; project mute remains a separate control.
 
 - **Multi-Track Engine & Mixer Console (Phase 7)**:
-  - 4 discrete lanes plus the Master Bus: one audio lane and three MIDI lanes.
+  - Starts with 4 tracks (one audio lane and three MIDI lanes); add MIDI mixer tracks up to a total of 16.
+  - Mixer tracks map directly to Playlist lanes and MIDI pattern output assignments.
   - **Full Channel Strip DSP**:
     - Constant-power stereo panning law (`compute_pan_gains`) with 3 dB center attenuation.
     - Track Gain / Volume fader (0.0 to +3.5 dB) with dB readout and 0 dB reset button.
@@ -43,7 +44,7 @@
 
 - **Per-Track Effects Inserts (Phase 9)**:
   - Independent parametric EQ, stereo delay, reverb, and compressor on each track.
-  - Per-effect enable switches and live controls in the mixer's **Track Insert Effects** panel.
+  - Select a mixer channel to edit its effects in the panel below the channel strips; each effect has an enable switch and live controls.
   - Effect parameters are bounded and applied on the audio thread through the existing lock-free command queue.
   - DSP buffers are allocated before audio processing begins; the callback performs no effect-related allocations or locking.
 
@@ -90,7 +91,8 @@
   - Drag-and-drop WAV/MP3 loading, a direct audio path field, and system file dialogs; Linux uses the XDG Desktop Portal with a `zenity` fallback.
 
 - **Settings Persistence**:
-  - Track volumes, pans, master volume, and tempo persist across sessions in `settings.toml`.
+  - The initial four track volumes and pans, master volume, and tempo persist across sessions in `settings.toml`.
+  - Added mixer tracks and their settings persist in saved `.oxide` projects.
 
 - **Lock-Free Audio Architecture**:
   - Real-time audio processing on a dedicated audio thread using SPSC lock-free ringbuffers (`rtrb`).

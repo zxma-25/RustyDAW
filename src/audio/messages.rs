@@ -1,5 +1,6 @@
 use super::arrangement::Arrangement;
 use super::effects::TrackEffectsConfig;
+use super::track::MAX_TRACKS;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -88,7 +89,7 @@ pub struct AudioTelemetry {
     pub is_downbeat: bool,
 
     // Multi-Track Metering
-    pub track_peaks: [(f32, f32); 4],
+    pub track_peaks: [(f32, f32); MAX_TRACKS],
 }
 
 #[cfg(test)]
