@@ -10,6 +10,7 @@ pub mod pattern;
 pub mod project;
 pub mod render;
 pub mod settings;
+pub mod synth;
 pub mod track;
 
 #[allow(unused_imports)]
@@ -22,5 +23,9 @@ pub use engine::{AudioEngine, AudioEngineHandle};
 pub use messages::{AudioCommand, AudioTelemetry, PlaybackSource};
 pub use midi::{MidiClip, MidiNote};
 pub use settings::DawSettings;
+pub use synth::{
+    InstrumentConfig, InstrumentSample, PluginKind, SamplePlaybackMode, Waveform,
+    compile_midi_events,
+};
 #[allow(unused_imports)]
 pub use track::{MAX_TRACKS, TrackChannelStrip, TrackMetadata, TrackType, is_track_active};

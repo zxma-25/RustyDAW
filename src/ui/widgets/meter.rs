@@ -1,4 +1,4 @@
-use egui::{pos2, vec2, Color32, Rect, Response, Sense, Stroke, Ui, Widget};
+use egui::{Color32, Rect, Response, Sense, Stroke, Ui, Widget, pos2, vec2};
 
 pub struct PeakMeter {
     peak_l: f32,
@@ -51,7 +51,12 @@ impl Widget for PeakMeter {
 
             // Background
             painter.rect_filled(rect, 4.0, Color32::from_rgb(25, 25, 28));
-            painter.rect_stroke(rect, 4.0, Stroke::new(1.0, Color32::from_rgb(45, 45, 50)), egui::StrokeKind::Inside);
+            painter.rect_stroke(
+                rect,
+                4.0,
+                Stroke::new(1.0, Color32::from_rgb(45, 45, 50)),
+                egui::StrokeKind::Inside,
+            );
 
             let bar_width = (rect.width() - 8.0) / 2.0;
             let bar_height = rect.height() - 8.0;
@@ -82,7 +87,10 @@ impl Widget for PeakMeter {
             // Draw -6dB and 0dB guideline ticks
             let zero_db_y = rect.max.y - 4.0 - (60.0 / 66.0 * bar_height);
             painter.line_segment(
-                [pos2(rect.min.x + 1.0, zero_db_y), pos2(rect.max.x - 1.0, zero_db_y)],
+                [
+                    pos2(rect.min.x + 1.0, zero_db_y),
+                    pos2(rect.max.x - 1.0, zero_db_y),
+                ],
                 Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 60)),
             );
         }

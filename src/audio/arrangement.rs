@@ -92,6 +92,7 @@ pub struct ArrangementClip {
     pub length_beats: f64,
     pub kind: ArrangementClipKind,
     pub midi_clip: Option<MidiClip>,
+    pub midi_gain: f32,
     pub pattern_id: Option<u64>,
     pub audio_clip: Option<Arc<AudioClip>>,
     pub color_rgb: (u8, u8, u8),
@@ -117,6 +118,7 @@ impl ArrangementClip {
             length_beats,
             kind: ArrangementClipKind::Midi,
             midi_clip: Some(midi_clip),
+            midi_gain: 1.0,
             pattern_id: None,
             audio_clip: None,
             color_rgb,
@@ -141,6 +143,7 @@ impl ArrangementClip {
             length_beats: length_beats.max(1.0),
             kind: ArrangementClipKind::Pattern,
             midi_clip: None,
+            midi_gain: 1.0,
             pattern_id: Some(pattern_id),
             audio_clip: None,
             color_rgb,
@@ -165,6 +168,7 @@ impl ArrangementClip {
             length_beats: length_beats.max(0.5),
             kind: ArrangementClipKind::Audio,
             midi_clip: None,
+            midi_gain: 1.0,
             pattern_id: None,
             audio_clip: Some(audio_clip),
             color_rgb,
@@ -286,7 +290,7 @@ impl Arrangement {
         self.total_bars as f64 * beats_per_bar.max(1) as f64
     }
 
-    /// Create a MIDI-only demo arrangement; MIDI remains silent until an instrument is available.
+    /// Create a MIDI-only demo arrangement.
     pub fn create_demo_project(_sample_rate: u32) -> Self {
         let mut arr = Self::new(16); // 16 Bars
         arr.loop_enabled = true;

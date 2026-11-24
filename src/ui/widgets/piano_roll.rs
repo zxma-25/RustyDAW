@@ -1,5 +1,5 @@
 use crate::audio::{MidiClip, MidiNote};
-use egui::{pos2, vec2, Color32, CursorIcon, Rect, Sense, Stroke, Ui};
+use egui::{Color32, CursorIcon, Rect, Sense, Stroke, Ui, pos2, vec2};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DragMode {

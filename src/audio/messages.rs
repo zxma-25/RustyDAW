@@ -1,5 +1,6 @@
 use super::arrangement::Arrangement;
 use super::effects::TrackEffectsConfig;
+use super::synth::{InstrumentSample, MidiEvent};
 use super::track::MAX_TRACKS;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -61,10 +62,14 @@ pub enum AudioCommand {
         track_idx: usize,
         config: TrackEffectsConfig,
     },
-
     // Multi-Lane Arrangement (Phase 8)
     UpdateArrangement(Arc<Arrangement>),
     UpdatePatternArrangement(Arc<Arrangement>),
+    UpdateMidiEvents {
+        source: PlaybackSource,
+        events: Arc<[MidiEvent]>,
+    },
+    UpdateInstrumentSamples(Arc<[InstrumentSample]>),
 }
 
 /// Telemetry metrics sent from the real-time Audio Thread (Producer) to the UI (Consumer).
