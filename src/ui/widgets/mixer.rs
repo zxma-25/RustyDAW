@@ -1,6 +1,6 @@
-use crate::audio::{TrackChannelStrip, TrackEffectsConfig, TrackMetadata, MAX_TRACKS};
+use crate::audio::{MAX_TRACKS, TrackChannelStrip, TrackEffectsConfig, TrackMetadata};
 use crate::ui::widgets::PeakMeter;
-use egui::{vec2, Color32, Rect, Stroke, Ui};
+use egui::{Color32, Rect, Stroke, Ui, vec2};
 
 pub struct MixerAction {
     pub add_track: bool,

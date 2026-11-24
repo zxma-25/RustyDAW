@@ -3,7 +3,9 @@ use super::callback::AudioProcessor;
 use super::clip::AudioClip;
 use super::effects::TrackEffectsConfig;
 use super::messages::{AudioCommand, AudioTelemetry, PlaybackSource};
-use super::track::{TrackChannelStrip, MAX_TRACKS};
+use super::pattern::MidiPattern;
+use super::synth::{InstrumentSample, PluginKind, compile_midi_events};
+use super::track::{MAX_TRACKS, TrackChannelStrip};
 use rtrb::RingBuffer;
 use std::path::Path;
 use std::sync::Arc;
@@ -22,6 +24,8 @@ pub struct OfflineRenderConfig {
     pub tracks: [TrackChannelStrip; MAX_TRACKS],
     pub effects: [TrackEffectsConfig; MAX_TRACKS],
     pub arrangement: Arrangement,
+    pub patterns: Vec<MidiPattern>,
+    pub instrument_samples: Vec<InstrumentSample>,
 }
 
 pub fn render_to_wav(config: OfflineRenderConfig, path: impl AsRef<Path>) -> Result<(), String> {
@@ -46,9 +50,33 @@ pub fn render_to_wav(config: OfflineRenderConfig, path: impl AsRef<Path>) -> Res
     if !song_frames.is_finite() || song_frames < 1.0 || song_frames > max_wav_frames as f64 {
         return Err("Arrangement is too long to export as a standard WAV file.".into());
     }
-    let total_frames = song_frames as u64 + (sample_rate as u64 * EFFECT_TAIL_SECONDS as u64);
+    let midi_events = compile_midi_events(&config.arrangement, &config.patterns);
+    let sample_tail_frames = midi_events
+        .iter()
+        .filter(|event| event.instrument.plugin == PluginKind::AudioSampler)
+        .filter_map(|event| {
+            let sample = config.instrument_samples.iter().find(|sample| {
+                Some(sample.id) == event.instrument.sample_id
+            })?;
+            if sample.sample_rate == 0 {
+                return None;
+            }
+            let playback_rate = sample.sample_rate as f64 / sample_rate as f64
+                * 2.0_f64.powf((event.pitch as f64 - 60.0) / 12.0);
+            let frames = (sample.samples.len() / 2) as f64 / playback_rate;
+            frames.is_finite().then_some(frames.ceil() as u64)
+        })
+        .max()
+        .unwrap_or(0);
+    let total_frames = (song_frames as u64)
+        .checked_add(sample_tail_frames)
+        .and_then(|frames| frames.checked_add(sample_rate as u64 * EFFECT_TAIL_SECONDS as u64))
+        .ok_or_else(|| "Arrangement and instrument tails exceed the standard WAV file size limit.".to_string())?;
     if total_frames > max_wav_frames {
-        return Err("Arrangement and effect tail exceed the standard WAV file size limit.".into());
+        return Err(
+            "Arrangement, instrument, and effect tails exceed the standard WAV file size limit."
+                .into(),
+        );
     }
 
     let spec = hound::WavSpec {
@@ -82,6 +110,11 @@ pub fn render_to_wav(config: OfflineRenderConfig, path: impl AsRef<Path>) -> Res
         AudioCommand::SetLooping(false),
         AudioCommand::SetPlaybackSource(PlaybackSource::Playlist),
         AudioCommand::UpdateArrangement(Arc::new(config.arrangement)),
+        AudioCommand::UpdateMidiEvents {
+            source: PlaybackSource::Playlist,
+            events: Arc::from(midi_events),
+        },
+        AudioCommand::UpdateInstrumentSamples(Arc::from(config.instrument_samples.clone())),
     ];
     if let Some(clip) = config.active_audio_clip {
         commands.push(AudioCommand::LoadClip {
@@ -145,7 +178,7 @@ pub fn render_to_wav(config: OfflineRenderConfig, path: impl AsRef<Path>) -> Res
 mod tests {
     use super::*;
     use crate::audio::arrangement::ArrangementClip;
-    use crate::audio::MidiClip;
+    use crate::audio::{InstrumentSample, MidiClip, PluginKind};
 
     fn test_config() -> OfflineRenderConfig {
         let mut arrangement = Arrangement::new(4);
@@ -170,6 +203,8 @@ mod tests {
             tracks: std::array::from_fn(|_| TrackChannelStrip::default()),
             effects: [TrackEffectsConfig::default(); MAX_TRACKS],
             arrangement,
+            patterns: Vec::new(),
+            instrument_samples: Vec::new(),
         }
     }
 
@@ -198,7 +233,7 @@ mod tests {
     }
 
     #[test]
-    fn offline_render_keeps_midi_clips_silent_without_instruments() {
+    fn offline_render_plays_midi_through_the_builtin_synth() {
         let path = std::env::temp_dir().join(format!(
             "oxide-offline-midi-render-{}.wav",
             std::process::id()
@@ -217,7 +252,46 @@ mod tests {
         ));
         render_to_wav(config, &path).unwrap();
         let mut reader = hound::WavReader::open(&path).unwrap();
-        assert!(reader.samples::<i16>().all(|sample| sample.unwrap() == 0));
+        assert!(reader.samples::<i16>().any(|sample| sample.unwrap() != 0));
+        drop(reader);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn offline_render_plays_pattern_audio_sampler_samples() {
+        let path = std::env::temp_dir().join(format!(
+            "oxide-offline-sampler-render-{}.wav",
+            std::process::id()
+        ));
+        let mut config = test_config();
+        config.arrangement.clips.clear();
+        let mut pattern = MidiPattern::new(1, "Sampled");
+        let mut midi = MidiClip::new("Sample", 4.0);
+        midi.add_note(60, 0.0, 0.1, 127);
+        pattern.add_part(0, midi).unwrap();
+        pattern.parts[0].instrument.plugin = PluginKind::AudioSampler;
+        pattern.parts[0].instrument.sample_id = Some(42);
+        pattern
+            .add_to_playlist(&mut config.arrangement, 0.0, 4)
+            .unwrap();
+        config.patterns.push(pattern);
+        config.instrument_samples.push(InstrumentSample {
+            id: 42,
+            name: "Test sample".into(),
+            sample_rate: WAV_SAMPLE_RATE,
+            samples: Arc::from(vec![0.4f32; WAV_SAMPLE_RATE as usize * 2]),
+        });
+
+        render_to_wav(config, &path).unwrap();
+        let mut reader = hound::WavReader::open(&path).unwrap();
+        let samples = reader
+            .samples::<i16>()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>();
+        let after_arrangement = (WAV_SAMPLE_RATE as usize * 8 / 10) * 2;
+        assert!(samples[after_arrangement..]
+            .iter()
+            .any(|sample| *sample != 0));
         drop(reader);
         std::fs::remove_file(path).unwrap();
     }

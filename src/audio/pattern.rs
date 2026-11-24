@@ -1,11 +1,13 @@
 use super::arrangement::{Arrangement, ArrangementClip};
 use super::midi::MidiClip;
+use super::synth::InstrumentConfig;
 use super::track::MAX_TRACKS;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MidiPatternPart {
     pub track_idx: usize,
     pub volume: f32,
+    pub instrument: InstrumentConfig,
     pub midi_clip: MidiClip,
 }
 
@@ -28,6 +30,15 @@ impl MidiPattern {
     }
 
     pub fn add_part(&mut self, track_idx: usize, midi_clip: MidiClip) -> Result<(), String> {
+        self.add_part_with_instrument(track_idx, midi_clip, InstrumentConfig::default())
+    }
+
+    pub fn add_part_with_instrument(
+        &mut self,
+        track_idx: usize,
+        mut midi_clip: MidiClip,
+        instrument: InstrumentConfig,
+    ) -> Result<(), String> {
         if track_idx >= MAX_TRACKS {
             return Err(format!(
                 "MIDI patterns must use a mixer track from 1 through {MAX_TRACKS}."
@@ -40,9 +51,11 @@ impl MidiPattern {
             return Err("Pattern length must be a positive finite value.".into());
         }
         self.length_beats = self.length_beats.max(midi_clip.length_beats);
+        midi_clip.name = instrument.plugin.label().to_string();
         self.parts.push(MidiPatternPart {
             track_idx,
             volume: 1.0,
+            instrument,
             midi_clip,
         });
         Ok(())
@@ -55,17 +68,15 @@ impl MidiPattern {
         arrangement.total_bars = bars;
         arrangement.loop_enabled = false;
         arrangement.loop_end_bar = bars.saturating_add(1);
-        for (index, part) in self.parts.iter().enumerate() {
-            let lane_idx = (index + 1).min(arrangement.lane_count - 1);
-            arrangement.add_clip(ArrangementClip::new_midi(
-                0,
-                format!("{} · {}", self.name, part.midi_clip.name),
-                lane_idx,
-                0.0,
-                part.midi_clip.clone(),
-                (35, 185, 210),
-            ));
-        }
+        arrangement.add_clip(ArrangementClip::new_pattern(
+            0,
+            self.id,
+            &self.name,
+            0,
+            0.0,
+            self.length_beats,
+            (35, 185, 210),
+        ));
         arrangement
     }
 
@@ -123,7 +134,7 @@ mod tests {
                 .iter()
                 .map(|part| part.midi_clip.name.as_str())
                 .collect::<Vec<_>>(),
-            ["Kick", "Snare", "Hats"]
+            ["Oxide Synth", "Oxide Synth", "Oxide Synth"]
         );
         assert_eq!(pattern.parts[0].midi_clip.notes[0].pitch, 36);
         assert_eq!(pattern.parts[1].midi_clip.notes[0].pitch, 38);
@@ -159,8 +170,56 @@ mod tests {
         let mut pattern = MidiPattern::new(1, "Mixer routing");
         pattern.add_part(0, MidiClip::new("MIDI", 4.0)).unwrap();
         assert_eq!(pattern.parts[0].track_idx, 0);
-        assert!(pattern
-            .add_part(MAX_TRACKS, MidiClip::new("Out of range", 4.0))
-            .is_err());
+        assert!(
+            pattern
+                .add_part(MAX_TRACKS, MidiClip::new("Out of range", 4.0))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn pattern_part_name_comes_from_its_instrument_plugin() {
+        let mut pattern = MidiPattern::new(1, "Drums");
+        pattern
+            .add_part_with_instrument(
+                0,
+                MidiClip::new("Imported MIDI", 4.0),
+                InstrumentConfig::default(),
+            )
+            .unwrap();
+
+        assert_eq!(pattern.parts[0].midi_clip.name, "Oxide Synth");
+    }
+
+    #[test]
+    fn pattern_to_arrangement_compiles_events_with_their_instruments() {
+        use super::super::synth::{PluginKind, compile_midi_events};
+
+        let mut pattern = MidiPattern::new(1, "Beat");
+        let mut synth_clip = MidiClip::new("Synth", 4.0);
+        synth_clip.add_note(60, 0.0, 1.0, 100);
+        pattern
+            .add_part_with_instrument(1, synth_clip, InstrumentConfig::default())
+            .unwrap();
+
+        let mut sampler_clip = MidiClip::new("Sampler", 4.0);
+        sampler_clip.add_note(36, 1.0, 0.5, 120);
+        let sampler_instrument = InstrumentConfig {
+            plugin: PluginKind::AudioSampler,
+            sample_id: Some(42),
+            ..InstrumentConfig::default()
+        };
+        pattern
+            .add_part_with_instrument(2, sampler_clip, sampler_instrument)
+            .unwrap();
+
+        let arr = pattern.to_arrangement(4);
+        let events = compile_midi_events(&arr, &[pattern]);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].instrument.plugin, PluginKind::OxideSynth);
+        assert_eq!(events[0].track_idx, 1);
+        assert_eq!(events[1].instrument.plugin, PluginKind::AudioSampler);
+        assert_eq!(events[1].instrument.sample_id, Some(42));
+        assert_eq!(events[1].track_idx, 2);
     }
 }
