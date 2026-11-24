@@ -62,6 +62,7 @@ pub enum AudioCommand {
         track_idx: usize,
         config: TrackEffectsConfig,
     },
+    SetMasterEffects(TrackEffectsConfig),
     // Multi-Lane Arrangement (Phase 8)
     UpdateArrangement(Arc<Arrangement>),
     UpdatePatternArrangement(Arc<Arrangement>),

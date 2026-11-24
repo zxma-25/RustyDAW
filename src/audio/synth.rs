@@ -1,9 +1,90 @@
 use super::arrangement::{Arrangement, ArrangementClipKind};
+use super::effects::EffectPluginKind;
 use super::midi::MidiNote;
 use super::pattern::MidiPattern;
 use super::track::MAX_TRACKS;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PluginCategory {
+    Generative,
+    Effect,
+}
+
+#[allow(dead_code)]
+impl PluginCategory {
+    pub const ALL: [Self; 2] = [Self::Generative, Self::Effect];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Generative => "Generative",
+            Self::Effect => "Effect",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Generative => {
+                "Generates audio from MIDI notes, synthesis waveforms, or sample playback"
+            }
+            Self::Effect => {
+                "Processes and shapes audio signals on mixer track inserts and the master bus"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DawPlugin {
+    Generative(PluginKind),
+    Effect(EffectPluginKind),
+}
+
+#[allow(dead_code)]
+impl DawPlugin {
+    pub const ALL_GENERATIVE: [DawPlugin; 2] = [
+        DawPlugin::Generative(PluginKind::OxideSynth),
+        DawPlugin::Generative(PluginKind::AudioSampler),
+    ];
+
+    pub const ALL_EFFECTS: [DawPlugin; 5] = [
+        DawPlugin::Effect(EffectPluginKind::OxideLimiter),
+        DawPlugin::Effect(EffectPluginKind::ParametricEq),
+        DawPlugin::Effect(EffectPluginKind::StereoDelay),
+        DawPlugin::Effect(EffectPluginKind::Reverb),
+        DawPlugin::Effect(EffectPluginKind::Compressor),
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Generative(g) => g.label(),
+            Self::Effect(e) => e.label(),
+        }
+    }
+
+    pub fn category(self) -> PluginCategory {
+        match self {
+            Self::Generative(g) => g.category(),
+            Self::Effect(e) => e.category(),
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Generative(g) => g.description(),
+            Self::Effect(e) => e.description(),
+        }
+    }
+
+    pub fn is_generative(self) -> bool {
+        matches!(self.category(), PluginCategory::Generative)
+    }
+
+    pub fn is_effect(self) -> bool {
+        matches!(self.category(), PluginCategory::Effect)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Waveform {
@@ -136,6 +217,31 @@ impl PluginKind {
         match self {
             Self::OxideSynth => "Oxide Synth",
             Self::AudioSampler => "Audio Sampler",
+        }
+    }
+
+    pub fn category(self) -> PluginCategory {
+        PluginCategory::Generative
+    }
+
+    #[allow(dead_code)]
+    pub fn is_generative(self) -> bool {
+        true
+    }
+
+    #[allow(dead_code)]
+    pub fn is_effect(self) -> bool {
+        false
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::OxideSynth => {
+                "Multi-oscillator generative synthesizer with subtractive oscillators"
+            }
+            Self::AudioSampler => {
+                "Generative sampler playing back and pitch-tracking loaded audio samples"
+            }
         }
     }
 
@@ -401,8 +507,8 @@ impl SynthVoice {
             }
             let attack_beats = (bpm / 6000.0).clamp(0.001, 0.05);
             let attack = ((beat - self.event.start_beat) / attack_beats).clamp(0.0, 1.0) as f32;
-            let release =
-                ((self.event.end_beat + release_beats - beat) / release_beats).clamp(0.0, 1.0) as f32;
+            let release = ((self.event.end_beat + release_beats - beat) / release_beats)
+                .clamp(0.0, 1.0) as f32;
             let envelope = attack.min(release);
             let velocity = self.event.velocity as f32 / 127.0;
             let phase = self.phases[0];
@@ -568,5 +674,33 @@ mod tests {
         );
         let sample = voice.sample(&[], 0.5, 120.0);
         assert_eq!(sample, (0.0, 0.0));
+    }
+
+    #[test]
+    fn plugin_differentiation_and_categorization() {
+        assert_eq!(
+            PluginKind::OxideSynth.category(),
+            PluginCategory::Generative
+        );
+        assert!(PluginKind::OxideSynth.is_generative());
+        assert!(!PluginKind::OxideSynth.is_effect());
+
+        assert_eq!(
+            PluginKind::AudioSampler.category(),
+            PluginCategory::Generative
+        );
+        assert!(PluginKind::AudioSampler.is_generative());
+        assert!(!PluginKind::AudioSampler.is_effect());
+
+        let gen_plugin = DawPlugin::Generative(PluginKind::OxideSynth);
+        assert_eq!(gen_plugin.category(), PluginCategory::Generative);
+        assert!(gen_plugin.is_generative());
+        assert!(!gen_plugin.is_effect());
+
+        let effect_plugin = DawPlugin::Effect(EffectPluginKind::OxideLimiter);
+        assert_eq!(effect_plugin.category(), PluginCategory::Effect);
+        assert!(effect_plugin.is_effect());
+        assert!(!effect_plugin.is_generative());
+        assert_eq!(effect_plugin.label(), "Oxide Limiter");
     }
 }

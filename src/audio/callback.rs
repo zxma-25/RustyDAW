@@ -42,6 +42,7 @@ pub struct AudioProcessor {
     // Multi-Track Mixer Channel Strips
     pub track_strips: [TrackChannelStrip; MAX_TRACKS],
     track_effects: [TrackEffects; MAX_TRACKS],
+    master_effects: TrackEffects,
 
     // Multi-Lane Arrangement State (Phase 8)
     playlist_arrangement: Option<Arc<Arrangement>>,
@@ -103,6 +104,7 @@ impl AudioProcessor {
                 _ => TrackChannelStrip::default(),
             }),
             track_effects: std::array::from_fn(|_| TrackEffects::new(sample_rate)),
+            master_effects: TrackEffects::new(sample_rate),
 
             playlist_arrangement: None,
             pattern_arrangement: None,
@@ -234,7 +236,12 @@ impl AudioProcessor {
                 AudioCommand::SetTrackEffects { track_idx, config } => {
                     if track_idx < MAX_TRACKS {
                         self.track_effects[track_idx].set_config(config, self.sample_rate);
+                    } else if track_idx == MAX_TRACKS {
+                        self.master_effects.set_config(config, self.sample_rate);
                     }
+                }
+                AudioCommand::SetMasterEffects(config) => {
+                    self.master_effects.set_config(config, self.sample_rate);
                 }
                 // Arrangement Commands (Phase 8)
                 AudioCommand::UpdateArrangement(arr) => {
@@ -460,9 +467,12 @@ impl AudioProcessor {
                     }
                 }
 
-                // Apply master volume
-                let out_l = master_l * self.volume;
-                let out_r = master_r * self.volume;
+                // Apply master volume and master insert effects
+                let pre_master_l = master_l * self.volume;
+                let pre_master_r = master_r * self.volume;
+                let (out_l, out_r) = self
+                    .master_effects
+                    .process_sample(pre_master_l, pre_master_r);
 
                 let abs_l = out_l.abs();
                 let abs_r = out_r.abs();
@@ -655,7 +665,9 @@ mod tests {
             samples: Arc::from(vec![0.8f32; 1024]),
         };
         commands
-            .push(AudioCommand::UpdateInstrumentSamples(Arc::from(vec![sample])))
+            .push(AudioCommand::UpdateInstrumentSamples(Arc::from(vec![
+                sample,
+            ])))
             .unwrap();
         let events: Arc<[MidiEvent]> = Arc::from(vec![MidiEvent {
             start_beat: 0.0,
@@ -681,5 +693,71 @@ mod tests {
         let mut output = [0.0; 512];
         processor.process_buffer(&mut output);
         assert!(output.iter().any(|sample| sample.abs() > 0.001));
+    }
+
+    #[test]
+    fn master_bus_oxide_limiter_stops_clipping() {
+        use crate::audio::effects::{OxideLimiterConfig, TrackEffectsConfig};
+
+        let (mut commands, command_consumer) = RingBuffer::<AudioCommand>::new(64);
+        let (telemetry_producer, _telemetry_consumer) = RingBuffer::<AudioTelemetry>::new(8);
+        let (disposal_producer, _disposal_consumer) = RingBuffer::<Arc<[f32]>>::new(8);
+        let mut processor = AudioProcessor::new(
+            44_100.0,
+            2,
+            command_consumer,
+            telemetry_producer,
+            disposal_producer,
+        );
+
+        // Load an extremely loud clip (amplitude 5.0, which would clip severely)
+        let clip = AudioClip::from_stereo_samples("Loud clip", 44_100, vec![5.0, -5.0].repeat(512))
+            .unwrap();
+        let mut arrangement = Arrangement::new(4);
+        arrangement.add_clip(super::super::arrangement::ArrangementClip::new_audio(
+            0,
+            "Loud Audio",
+            0,
+            0.0,
+            4.0,
+            Arc::new(clip),
+            (255, 0, 0),
+        ));
+        commands
+            .push(AudioCommand::UpdateArrangement(Arc::new(arrangement)))
+            .unwrap();
+        commands
+            .push(AudioCommand::SetPlaybackSource(PlaybackSource::Playlist))
+            .unwrap();
+        commands.push(AudioCommand::SetVolume(1.0)).unwrap();
+
+        // Enable Oxide Limiter on Master Bus with ceiling of -0.2 dB
+        let limiter_config = OxideLimiterConfig {
+            enabled: true,
+            ceiling_db: -0.2,
+            threshold_db: -0.2,
+            release_ms: 50.0,
+        };
+        let master_effects = TrackEffectsConfig {
+            limiter: limiter_config,
+            ..TrackEffectsConfig::default()
+        };
+        commands
+            .push(AudioCommand::SetMasterEffects(master_effects))
+            .unwrap();
+        commands.push(AudioCommand::Play).unwrap();
+
+        let mut output = [0.0; 512];
+        processor.process_buffer(&mut output);
+
+        let ceiling_linear = 10.0_f32.powf(-0.2 / 20.0);
+        // Verify audio is playing, but all samples are strictly bounded by ceiling
+        assert!(output.iter().any(|s| s.abs() > 0.1));
+        for &s in output.iter() {
+            assert!(
+                s.abs() <= ceiling_linear + 1e-5,
+                "Sample {s} exceeded master limiter ceiling {ceiling_linear}"
+            );
+        }
     }
 }
