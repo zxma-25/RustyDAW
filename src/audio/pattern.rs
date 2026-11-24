@@ -68,20 +68,15 @@ impl MidiPattern {
         arrangement.total_bars = bars;
         arrangement.loop_enabled = false;
         arrangement.loop_end_bar = bars.saturating_add(1);
-        for (index, part) in self.parts.iter().enumerate() {
-            let lane_idx = (index + 1).min(arrangement.lane_count - 1);
-            let mut clip = ArrangementClip::new_midi(
-                0,
-                format!("{} · {}", self.name, part.midi_clip.name),
-                lane_idx,
-                0.0,
-                part.midi_clip.clone(),
-                (35, 185, 210),
-            );
-            clip.mixer_track_idx = part.track_idx;
-            clip.midi_gain = part.volume;
-            arrangement.add_clip(clip);
-        }
+        arrangement.add_clip(ArrangementClip::new_pattern(
+            0,
+            self.id,
+            &self.name,
+            0,
+            0.0,
+            self.length_beats,
+            (35, 185, 210),
+        ));
         arrangement
     }
 
@@ -194,5 +189,37 @@ mod tests {
             .unwrap();
 
         assert_eq!(pattern.parts[0].midi_clip.name, "Oxide Synth");
+    }
+
+    #[test]
+    fn pattern_to_arrangement_compiles_events_with_their_instruments() {
+        use super::super::synth::{PluginKind, compile_midi_events};
+
+        let mut pattern = MidiPattern::new(1, "Beat");
+        let mut synth_clip = MidiClip::new("Synth", 4.0);
+        synth_clip.add_note(60, 0.0, 1.0, 100);
+        pattern
+            .add_part_with_instrument(1, synth_clip, InstrumentConfig::default())
+            .unwrap();
+
+        let mut sampler_clip = MidiClip::new("Sampler", 4.0);
+        sampler_clip.add_note(36, 1.0, 0.5, 120);
+        let sampler_instrument = InstrumentConfig {
+            plugin: PluginKind::AudioSampler,
+            sample_id: Some(42),
+            ..InstrumentConfig::default()
+        };
+        pattern
+            .add_part_with_instrument(2, sampler_clip, sampler_instrument)
+            .unwrap();
+
+        let arr = pattern.to_arrangement(4);
+        let events = compile_midi_events(&arr, &[pattern]);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].instrument.plugin, PluginKind::OxideSynth);
+        assert_eq!(events[0].track_idx, 1);
+        assert_eq!(events[1].instrument.plugin, PluginKind::AudioSampler);
+        assert_eq!(events[1].instrument.sample_id, Some(42));
+        assert_eq!(events[1].track_idx, 2);
     }
 }

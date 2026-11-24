@@ -394,8 +394,22 @@ impl SynthVoice {
             .sample_index
             .and_then(|index| instrument_samples.get(index))
         else {
-            self.active = false;
-            return (0.0, 0.0);
+            let release_beats = (bpm / 600.0).clamp(0.005, 0.2);
+            if beat > self.event.end_beat + release_beats {
+                self.active = false;
+                return (0.0, 0.0);
+            }
+            let attack_beats = (bpm / 6000.0).clamp(0.001, 0.05);
+            let attack = ((beat - self.event.start_beat) / attack_beats).clamp(0.0, 1.0) as f32;
+            let release =
+                ((self.event.end_beat + release_beats - beat) / release_beats).clamp(0.0, 1.0) as f32;
+            let envelope = attack.min(release);
+            let velocity = self.event.velocity as f32 / 127.0;
+            let phase = self.phases[0];
+            let tone = (phase * std::f32::consts::TAU).sin() * 0.4;
+            self.phases[0] = (phase + self.phase_increments[0]).fract();
+            let sample = tone * velocity * self.event.gain * envelope;
+            return (sample, sample);
         };
         let frame_count = sample.samples.len() / 2;
         if self.sample_position >= frame_count as f64 {

@@ -378,8 +378,8 @@ impl DawApp {
     }
 
     fn sync_pattern_arrangement_with_engine(&mut self) {
-        let pattern_arrangement = self
-            .selected_pattern_id
+        let pattern_id = self.selected_pattern_id.or(self.editing_pattern_id);
+        let pattern_arrangement = pattern_id
             .and_then(|id| self.patterns.iter().find(|pattern| pattern.id == id))
             .map(|pattern| pattern.to_arrangement(self.time_sig_num))
             .unwrap_or_else(|| Arrangement::new(4));
@@ -423,6 +423,8 @@ impl DawApp {
             self.pattern_name_input = pattern.name.clone();
             self.selected_pattern_id = Some(pattern_id);
             self.active_view = ActiveView::Pattern;
+            self.playback_source = PlaybackSource::Pattern;
+            self.send_command(AudioCommand::SetPlaybackSource(self.playback_source));
             self.sync_pattern_arrangement_with_engine();
         }
     }
@@ -430,10 +432,14 @@ impl DawApp {
     fn open_pattern_part_in_piano_roll(&mut self, pattern_id: u64, part_idx: usize) {
         self.select_pattern_part(pattern_id, part_idx);
         self.active_view = ActiveView::PianoRoll;
+        self.playback_source = PlaybackSource::Pattern;
+        self.send_command(AudioCommand::SetPlaybackSource(self.playback_source));
+        self.sync_pattern_arrangement_with_engine();
     }
 
     fn commit_active_midi_clip(&mut self) {
-        if let Some(pattern_id) = self.editing_pattern_id {
+        let pattern_id_opt = self.editing_pattern_id.or(self.selected_pattern_id);
+        if let Some(pattern_id) = pattern_id_opt {
             if let Some(pattern) = self
                 .patterns
                 .iter_mut()
@@ -453,6 +459,7 @@ impl DawApp {
                     }
                 }
             }
+            self.selected_pattern_id = Some(pattern_id);
             self.sync_pattern_arrangement_with_engine();
             self.sync_arrangement_with_engine();
         } else if let Some(clip_id) = self.editing_arrangement_clip_id {
@@ -750,6 +757,8 @@ impl DawApp {
         match pattern.add_to_playlist(&mut self.arrangement, start_beat, self.time_sig_num) {
             Ok(clip_id) => {
                 self.arrangement_state.selected_clip_id = Some(clip_id);
+                self.playback_source = PlaybackSource::Playlist;
+                self.send_command(AudioCommand::SetPlaybackSource(self.playback_source));
                 self.sync_arrangement_with_engine();
                 self.active_view = ActiveView::Arrangement;
                 self.pattern_status_message = Some("Placed pattern in the Playlist.".into());
@@ -1748,6 +1757,15 @@ impl eframe::App for DawApp {
             if self.playing {
                 self.send_command(AudioCommand::Pause);
             } else {
+                if (self.active_view == ActiveView::PianoRoll || self.active_view == ActiveView::Pattern)
+                    && (self.editing_pattern_id.is_some() || self.selected_pattern_id.is_some())
+                {
+                    if self.playback_source != PlaybackSource::Pattern {
+                        self.playback_source = PlaybackSource::Pattern;
+                        self.send_command(AudioCommand::SetPlaybackSource(self.playback_source));
+                        self.sync_pattern_arrangement_with_engine();
+                    }
+                }
                 self.send_command(AudioCommand::Play);
             }
         }
@@ -1916,6 +1934,15 @@ impl eframe::App for DawApp {
                         if self.playing {
                             self.send_command(AudioCommand::Pause);
                         } else {
+                            if (self.active_view == ActiveView::PianoRoll || self.active_view == ActiveView::Pattern)
+                                && (self.editing_pattern_id.is_some() || self.selected_pattern_id.is_some())
+                            {
+                                if self.playback_source != PlaybackSource::Pattern {
+                                    self.playback_source = PlaybackSource::Pattern;
+                                    self.send_command(AudioCommand::SetPlaybackSource(self.playback_source));
+                                    self.sync_pattern_arrangement_with_engine();
+                                }
+                            }
                             self.send_command(AudioCommand::Play);
                         }
                     }
@@ -1937,6 +1964,44 @@ impl eframe::App for DawApp {
                     {
                         self.looping = !self.looping;
                         self.send_command(AudioCommand::SetLooping(self.looping));
+                        self.mark_project_modified();
+                    }
+
+                    ui.separator();
+                    let pat_active = self.playback_source == PlaybackSource::Pattern;
+                    let song_active = self.playback_source == PlaybackSource::Playlist;
+                    if ui
+                        .add_sized(
+                            [50.0, 30.0],
+                            egui::Button::new(egui::RichText::new("PAT").strong()).fill(if pat_active {
+                                egui::Color32::from_rgb(235, 140, 20)
+                            } else {
+                                egui::Color32::from_rgb(50, 52, 58)
+                            }),
+                        )
+                        .on_hover_text("Pattern mode: Play active pattern")
+                        .clicked()
+                    {
+                        self.playback_source = PlaybackSource::Pattern;
+                        self.send_command(AudioCommand::SetPlaybackSource(self.playback_source));
+                        self.sync_pattern_arrangement_with_engine();
+                        self.mark_project_modified();
+                    }
+                    if ui
+                        .add_sized(
+                            [56.0, 30.0],
+                            egui::Button::new(egui::RichText::new("SONG").strong()).fill(if song_active {
+                                egui::Color32::from_rgb(35, 130, 220)
+                            } else {
+                                egui::Color32::from_rgb(50, 52, 58)
+                            }),
+                        )
+                        .on_hover_text("Song mode: Play Playlist arrangement")
+                        .clicked()
+                    {
+                        self.playback_source = PlaybackSource::Playlist;
+                        self.send_command(AudioCommand::SetPlaybackSource(self.playback_source));
+                        self.sync_arrangement_with_engine();
                         self.mark_project_modified();
                     }
 
@@ -2055,6 +2120,8 @@ impl eframe::App for DawApp {
                     .clicked()
                 {
                     self.active_view = ActiveView::Arrangement;
+                    self.playback_source = PlaybackSource::Playlist;
+                    self.send_command(AudioCommand::SetPlaybackSource(self.playback_source));
                 }
                 if self
                     .selected_pattern_id
@@ -2079,6 +2146,11 @@ impl eframe::App for DawApp {
                     .clicked()
                 {
                     self.active_view = ActiveView::PianoRoll;
+                    if self.editing_pattern_id.is_some() || self.selected_pattern_id.is_some() {
+                        self.playback_source = PlaybackSource::Pattern;
+                        self.send_command(AudioCommand::SetPlaybackSource(self.playback_source));
+                        self.sync_pattern_arrangement_with_engine();
+                    }
                 }
                 if ui
                     .selectable_label(
@@ -2514,10 +2586,15 @@ impl eframe::App for DawApp {
                                                 && self.editing_pattern_part_idx == index;
                                         let mut part_volume = part.volume;
                                         let mut part_track = part.track_idx;
+                                        let display_name = if part.instrument.plugin == PluginKind::AudioSampler && part.instrument.sample_id.is_none() {
+                                            format!("{} (No sample)", part.midi_clip.name)
+                                        } else {
+                                            part.midi_clip.name.clone()
+                                        };
                                         let name_response = ui.add_sized(
                                             [180.0, 42.0],
                                             egui::Button::new(
-                                                egui::RichText::new(&part.midi_clip.name).strong(),
+                                                egui::RichText::new(&display_name).strong(),
                                             )
                                             .fill(if is_selected {
                                                 egui::Color32::from_rgb(35, 115, 135)
@@ -2828,7 +2905,10 @@ impl eframe::App for DawApp {
                                     }
                                 });
                                 if instrument.sample_id.is_none() {
-                                    ui.label("Load an audio file to use this pattern instrument.");
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(230, 160, 40),
+                                        "⚠ No audio sample loaded yet (Click 'Choose Audio...' to load a WAV or MP3). Playing preview tone.",
+                                    );
                                 }
                             } else {
                                 ui.horizontal(|ui| {
