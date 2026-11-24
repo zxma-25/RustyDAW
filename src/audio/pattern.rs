@@ -36,7 +36,7 @@ impl MidiPattern {
     pub fn add_part_with_instrument(
         &mut self,
         track_idx: usize,
-        midi_clip: MidiClip,
+        mut midi_clip: MidiClip,
         instrument: InstrumentConfig,
     ) -> Result<(), String> {
         if track_idx >= MAX_TRACKS {
@@ -51,6 +51,7 @@ impl MidiPattern {
             return Err("Pattern length must be a positive finite value.".into());
         }
         self.length_beats = self.length_beats.max(midi_clip.length_beats);
+        midi_clip.name = instrument.plugin.label().to_string();
         self.parts.push(MidiPatternPart {
             track_idx,
             volume: 1.0,
@@ -138,7 +139,7 @@ mod tests {
                 .iter()
                 .map(|part| part.midi_clip.name.as_str())
                 .collect::<Vec<_>>(),
-            ["Kick", "Snare", "Hats"]
+            ["Oxide Synth", "Oxide Synth", "Oxide Synth"]
         );
         assert_eq!(pattern.parts[0].midi_clip.notes[0].pitch, 36);
         assert_eq!(pattern.parts[1].midi_clip.notes[0].pitch, 38);
@@ -179,5 +180,19 @@ mod tests {
                 .add_part(MAX_TRACKS, MidiClip::new("Out of range", 4.0))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn pattern_part_name_comes_from_its_instrument_plugin() {
+        let mut pattern = MidiPattern::new(1, "Drums");
+        pattern
+            .add_part_with_instrument(
+                0,
+                MidiClip::new("Imported MIDI", 4.0),
+                InstrumentConfig::default(),
+            )
+            .unwrap();
+
+        assert_eq!(pattern.parts[0].midi_clip.name, "Oxide Synth");
     }
 }

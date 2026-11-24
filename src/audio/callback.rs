@@ -2,7 +2,7 @@ use super::arrangement::{Arrangement, ArrangementClipKind};
 use super::clock::TransportClock;
 use super::effects::TrackEffects;
 use super::messages::{AudioCommand, AudioTelemetry, PlaybackSource};
-use super::synth::{MidiEvent, SynthVoice};
+use super::synth::{InstrumentSample, MidiEvent, SynthVoice};
 use super::track::{MAX_TRACKS, TrackChannelStrip, is_track_active};
 use rtrb::{Consumer, Producer};
 use std::f32::consts::PI;
@@ -51,6 +51,7 @@ pub struct AudioProcessor {
     midi_event_cursor: usize,
     last_midi_beat: f64,
     synth_voices: [SynthVoice; 128],
+    instrument_samples: Arc<[InstrumentSample]>,
 
     cmd_consumer: Consumer<AudioCommand>,
     telemetry_producer: Producer<AudioTelemetry>,
@@ -110,6 +111,7 @@ impl AudioProcessor {
             midi_event_cursor: 0,
             last_midi_beat: -1.0,
             synth_voices: [SynthVoice::default(); 128],
+            instrument_samples: Arc::from([]),
 
             cmd_consumer,
             telemetry_producer,
@@ -252,6 +254,9 @@ impl AudioProcessor {
                         );
                     }
                 }
+                AudioCommand::UpdateInstrumentSamples(samples) => {
+                    self.instrument_samples = samples;
+                }
             }
         }
     }
@@ -356,7 +361,11 @@ impl AudioProcessor {
                                     .map(|(index, _)| index)
                                     .unwrap_or(0)
                             });
-                        self.synth_voices[voice_idx].start(event, self.sample_rate);
+                        self.synth_voices[voice_idx].start(
+                            event,
+                            self.sample_rate,
+                            &self.instrument_samples,
+                        );
                     }
                     self.midi_event_cursor += 1;
                 }
@@ -364,10 +373,10 @@ impl AudioProcessor {
                 for voice in &mut self.synth_voices {
                     if voice.active {
                         let track_idx = voice.event.track_idx;
-                        let sample =
-                            voice.sample(voice.event.instrument.synth, total_beats, self.clock.bpm);
-                        raw_track_l[track_idx] += sample;
-                        raw_track_r[track_idx] += sample;
+                        let (sample_l, sample_r) =
+                            voice.sample(&self.instrument_samples, total_beats, self.clock.bpm);
+                        raw_track_l[track_idx] += sample_l;
+                        raw_track_r[track_idx] += sample_r;
                     }
                 }
 
@@ -440,6 +449,10 @@ impl AudioProcessor {
                         self.playhead_frame = loop_start_frame;
                         self.prev_beat_index = usize::MAX;
                         self.prev_bar_index = usize::MAX;
+                        let loop_start_beat = loop_start_frame as f64 / frames_per_beat;
+                        self.reset_midi_playback(loop_start_beat);
+                    } else if self.synth_voices.iter().any(|voice| voice.active) {
+                        self.midi_event_cursor = midi_events.len();
                     } else {
                         self.is_playing = false;
                         self.playhead_frame = 0;
@@ -617,6 +630,55 @@ mod tests {
             .unwrap();
         commands.push(AudioCommand::Play).unwrap();
         output.fill(0.0);
+        processor.process_buffer(&mut output);
+        assert!(output.iter().any(|sample| sample.abs() > 0.001));
+    }
+
+    #[test]
+    fn midi_events_render_through_sampler() {
+        use super::super::synth::{PluginKind, SamplePlaybackMode, SynthConfig};
+
+        let (mut commands, command_consumer) = RingBuffer::<AudioCommand>::new(64);
+        let (telemetry_producer, _telemetry_consumer) = RingBuffer::<AudioTelemetry>::new(8);
+        let (disposal_producer, _disposal_consumer) = RingBuffer::<Arc<[f32]>>::new(8);
+        let mut processor = AudioProcessor::new(
+            44_100.0,
+            2,
+            command_consumer,
+            telemetry_producer,
+            disposal_producer,
+        );
+        let sample = InstrumentSample {
+            id: 10,
+            name: "Kick".into(),
+            sample_rate: 44_100,
+            samples: Arc::from(vec![0.8f32; 1024]),
+        };
+        commands
+            .push(AudioCommand::UpdateInstrumentSamples(Arc::from(vec![sample])))
+            .unwrap();
+        let events: Arc<[MidiEvent]> = Arc::from(vec![MidiEvent {
+            start_beat: 0.0,
+            end_beat: 1.0,
+            pitch: 60,
+            velocity: 127,
+            track_idx: 0,
+            gain: 1.0,
+            instrument: InstrumentConfig {
+                plugin: PluginKind::AudioSampler,
+                sample_id: Some(10),
+                sample_playback_mode: SamplePlaybackMode::OneShot,
+                synth: SynthConfig::default(),
+            },
+        }]);
+        commands
+            .push(AudioCommand::UpdateMidiEvents {
+                source: PlaybackSource::Playlist,
+                events,
+            })
+            .unwrap();
+        commands.push(AudioCommand::Play).unwrap();
+        let mut output = [0.0; 512];
         processor.process_buffer(&mut output);
         assert!(output.iter().any(|sample| sample.abs() > 0.001));
     }

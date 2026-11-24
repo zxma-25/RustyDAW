@@ -3,6 +3,7 @@ use super::midi::MidiNote;
 use super::pattern::MidiPattern;
 use super::track::MAX_TRACKS;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Waveform {
@@ -127,22 +128,54 @@ impl SynthConfig {
 pub enum PluginKind {
     #[default]
     OxideSynth,
+    AudioSampler,
 }
 
 impl PluginKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::OxideSynth => "Oxide Synth",
+            Self::AudioSampler => "Audio Sampler",
         }
     }
 
-    pub const ALL: [Self; 1] = [Self::OxideSynth];
+    pub const ALL: [Self; 2] = [Self::OxideSynth, Self::AudioSampler];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SamplePlaybackMode {
+    #[default]
+    OneShot,
+    NoteGated,
+}
+
+impl SamplePlaybackMode {
+    pub const ALL: [Self; 2] = [Self::OneShot, Self::NoteGated];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OneShot => "Play full sample",
+            Self::NoteGated => "Stop with MIDI note",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct InstrumentSample {
+    pub id: u64,
+    pub name: String,
+    pub sample_rate: u32,
+    pub samples: Arc<[f32]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct InstrumentConfig {
     pub plugin: PluginKind,
     pub synth: SynthConfig,
+    #[serde(default)]
+    pub sample_id: Option<u64>,
+    #[serde(default)]
+    pub sample_playback_mode: SamplePlaybackMode,
 }
 
 impl Default for InstrumentConfig {
@@ -150,6 +183,8 @@ impl Default for InstrumentConfig {
         Self {
             plugin: PluginKind::OxideSynth,
             synth: SynthConfig::default(),
+            sample_id: None,
+            sample_playback_mode: SamplePlaybackMode::default(),
         }
     }
 }
@@ -240,6 +275,9 @@ pub(crate) struct SynthVoice {
     pub event: MidiEvent,
     phases: [f32; 4],
     phase_increments: [f32; 4],
+    sample_index: Option<usize>,
+    sample_position: f64,
+    sample_step: f64,
 }
 
 impl Default for SynthVoice {
@@ -257,15 +295,36 @@ impl Default for SynthVoice {
             },
             phases: [0.0; 4],
             phase_increments: [0.0; 4],
+            sample_index: None,
+            sample_position: 0.0,
+            sample_step: 1.0,
         }
     }
 }
 
 impl SynthVoice {
-    pub fn start(&mut self, event: MidiEvent, sample_rate: f32) {
+    pub fn start(
+        &mut self,
+        event: MidiEvent,
+        sample_rate: f32,
+        instrument_samples: &[InstrumentSample],
+    ) {
         self.active = true;
         self.event = event;
         self.phases = [0.0; 4];
+        self.sample_position = 0.0;
+        self.sample_index = event.instrument.sample_id.and_then(|sample_id| {
+            instrument_samples
+                .iter()
+                .position(|sample| sample.id == sample_id)
+        });
+        if let Some(sample) = self
+            .sample_index
+            .and_then(|index| instrument_samples.get(index))
+        {
+            self.sample_step = sample.sample_rate as f64 / sample_rate as f64
+                * 2.0_f64.powf((event.pitch as f64 - 60.0) / 12.0);
+        }
         let config = event.instrument.synth;
         let fundamental = 440.0 * 2.0_f32.powf((self.event.pitch as f32 - 69.0) / 12.0);
         for (index, oscillator) in config
@@ -279,18 +338,28 @@ impl SynthVoice {
         }
     }
 
-    pub fn sample(&mut self, config: SynthConfig, beat: f64, bpm: f64) -> f32 {
+    pub fn sample(
+        &mut self,
+        instrument_samples: &[InstrumentSample],
+        beat: f64,
+        bpm: f64,
+    ) -> (f32, f32) {
         if !self.active {
-            return 0.0;
+            return (0.0, 0.0);
         }
 
+        if self.event.instrument.plugin == PluginKind::AudioSampler {
+            return self.sample_instrument(instrument_samples, beat, bpm);
+        }
+
+        let config = self.event.instrument.synth;
         let release_beats = (bpm / 600.0).clamp(0.005, 0.2);
         if beat > self.event.end_beat + release_beats {
             self.active = false;
-            return 0.0;
+            return (0.0, 0.0);
         }
         if !config.enabled || self.event.track_idx >= MAX_TRACKS {
-            return 0.0;
+            return (0.0, 0.0);
         }
         let attack_beats = (bpm / 6000.0).clamp(0.001, 0.05);
         let attack = ((beat - self.event.start_beat) / attack_beats).clamp(0.0, 1.0) as f32;
@@ -311,7 +380,57 @@ impl SynthVoice {
             self.phases[index] = (phase + self.phase_increments[index]).fract();
         }
         let normalization = total_level.max(1.0);
-        mixed / normalization * velocity * self.event.gain * envelope
+        let sample = mixed / normalization * velocity * self.event.gain * envelope;
+        (sample, sample)
+    }
+
+    fn sample_instrument(
+        &mut self,
+        instrument_samples: &[InstrumentSample],
+        beat: f64,
+        bpm: f64,
+    ) -> (f32, f32) {
+        let Some(sample) = self
+            .sample_index
+            .and_then(|index| instrument_samples.get(index))
+        else {
+            self.active = false;
+            return (0.0, 0.0);
+        };
+        let frame_count = sample.samples.len() / 2;
+        if self.sample_position >= frame_count as f64 {
+            self.active = false;
+            return (0.0, 0.0);
+        }
+
+        let release_beats = (bpm / 600.0).clamp(0.005, 0.2);
+        if self.event.instrument.sample_playback_mode == SamplePlaybackMode::NoteGated
+            && beat > self.event.end_beat + release_beats
+        {
+            self.active = false;
+            return (0.0, 0.0);
+        }
+
+        let frame = self.sample_position as usize;
+        let next_frame = (frame + 1).min(frame_count.saturating_sub(1));
+        let fraction = (self.sample_position - frame as f64) as f32;
+        let left = sample.samples[frame * 2]
+            + (sample.samples[next_frame * 2] - sample.samples[frame * 2]) * fraction;
+        let right = sample.samples[frame * 2 + 1]
+            + (sample.samples[next_frame * 2 + 1] - sample.samples[frame * 2 + 1]) * fraction;
+        let velocity = self.event.velocity as f32 / 127.0;
+        let mut envelope = velocity * self.event.gain;
+        let attack_frames = (sample.sample_rate as f32 * 0.003).max(1.0) as f64;
+        envelope *= (self.sample_position / attack_frames).clamp(0.0, 1.0) as f32;
+        if self.event.instrument.sample_playback_mode == SamplePlaybackMode::NoteGated
+            && beat > self.event.end_beat
+        {
+            let remaining =
+                ((self.event.end_beat + release_beats - beat) / release_beats).clamp(0.0, 1.0);
+            envelope *= remaining as f32;
+        }
+        self.sample_position += self.sample_step;
+        (left * envelope, right * envelope)
     }
 }
 
@@ -367,12 +486,73 @@ mod tests {
                 instrument: InstrumentConfig::default(),
             },
             44_100.0,
+            &[],
         );
-        let config = InstrumentConfig::default().synth;
         let samples = (0..256)
-            .map(|index| voice.sample(config, index as f64 / 256.0, 120.0))
+            .map(|index| voice.sample(&[], index as f64 / 256.0, 120.0))
             .collect::<Vec<_>>();
-        assert!(samples.iter().any(|sample| sample.abs() > 0.01));
-        assert!(samples.iter().all(|sample| sample.is_finite()));
+        assert!(samples.iter().any(|sample| sample.0.abs() > 0.01));
+        assert!(
+            samples
+                .iter()
+                .all(|sample| sample.0.is_finite() && sample.1.is_finite())
+        );
+    }
+
+    #[test]
+    fn sampler_plays_full_sample_or_stops_with_midi_note() {
+        let sample = InstrumentSample {
+            id: 7,
+            name: "test".into(),
+            sample_rate: 1_000,
+            samples: Arc::from(vec![0.5; 16]),
+        };
+        let samples = [sample];
+        let make_event = |mode| MidiEvent {
+            start_beat: 0.0,
+            end_beat: 0.1,
+            pitch: 60,
+            velocity: 127,
+            track_idx: 0,
+            gain: 1.0,
+            instrument: InstrumentConfig {
+                plugin: PluginKind::AudioSampler,
+                sample_id: Some(7),
+                sample_playback_mode: mode,
+                ..InstrumentConfig::default()
+            },
+        };
+
+        let mut one_shot = SynthVoice::default();
+        one_shot.start(make_event(SamplePlaybackMode::OneShot), 1_000.0, &samples);
+        one_shot.sample(&samples, 1.0, 120.0);
+        assert!(one_shot.sample(&samples, 1.0, 120.0).0 > 0.0);
+
+        let mut gated = SynthVoice::default();
+        gated.start(make_event(SamplePlaybackMode::NoteGated), 1_000.0, &samples);
+        gated.sample(&samples, 1.0, 120.0);
+        assert!(!gated.active);
+    }
+
+    #[test]
+    fn disabled_synth_voice_generates_silence() {
+        let mut voice = SynthVoice::default();
+        let mut instrument = InstrumentConfig::default();
+        instrument.synth.enabled = false;
+        voice.start(
+            MidiEvent {
+                start_beat: 0.0,
+                end_beat: 1.0,
+                pitch: 60,
+                velocity: 127,
+                track_idx: 0,
+                gain: 1.0,
+                instrument,
+            },
+            44_100.0,
+            &[],
+        );
+        let sample = voice.sample(&[], 0.5, 120.0);
+        assert_eq!(sample, (0.0, 0.0));
     }
 }

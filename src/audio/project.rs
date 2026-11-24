@@ -7,7 +7,7 @@ use super::effects::TrackEffectsConfig;
 use super::messages::PlaybackSource;
 use super::midi::MidiClip;
 use super::pattern::MidiPattern;
-use super::synth::InstrumentConfig;
+use super::synth::{InstrumentConfig, InstrumentSample, PluginKind};
 use super::track::{MAX_TRACKS, TrackChannelStrip};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"OXIDEPRJ";
 const FORMAT_IDENTIFIER: &str = "com.oxide.daw.project";
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 const SAMPLE_BUFFER_SIZE: usize = 4096;
 
@@ -32,6 +32,21 @@ pub struct TrackProject {
 
 fn default_midi_gain() -> f32 {
     1.0
+}
+
+fn patterns_refer_to_missing_samples(
+    patterns: &[MidiPatternProject],
+    sample_ids: &std::collections::HashSet<u64>,
+) -> bool {
+    patterns.iter().any(|pattern| {
+        pattern.parts.iter().any(|part| {
+            part.instrument.plugin == PluginKind::AudioSampler
+                && part
+                    .instrument
+                    .sample_id
+                    .is_some_and(|sample_id| !sample_ids.contains(&sample_id))
+        })
+    })
 }
 
 impl Default for TrackProject {
@@ -127,6 +142,8 @@ pub struct AudioAssetProject {
     pub name: String,
     pub sample_rate: u32,
     pub frames: usize,
+    #[serde(default)]
+    pub instrument_sample_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -241,6 +258,7 @@ impl MidiPatternProject {
             if let Some(restored) = pattern.parts.last_mut() {
                 restored.volume = part.volume;
                 restored.instrument = part.instrument;
+                restored.midi_clip.name = part.instrument.plugin.label().to_string();
             }
         }
         pattern.length_beats = self.length_beats.max(pattern.length_beats);
@@ -291,6 +309,7 @@ pub struct ProjectCapture<'a> {
     pub track_count: usize,
     pub arrangement: &'a Arrangement,
     pub patterns: &'a [MidiPattern],
+    pub instrument_samples: &'a [InstrumentSample],
     pub selected_pattern_id: Option<u64>,
 }
 
@@ -315,6 +334,7 @@ pub struct LoadedProject {
     pub track_count: usize,
     pub arrangement: Arrangement,
     pub patterns: Vec<MidiPattern>,
+    pub instrument_samples: Vec<InstrumentSample>,
     pub selected_pattern_id: Option<u64>,
 }
 
@@ -326,6 +346,9 @@ impl ProjectSnapshot {
 
         if let Some(clip) = capture.active_audio_clip {
             active_audio_asset = Some(register_audio_asset(clip, &mut assets, &mut samples));
+        }
+        for instrument_sample in capture.instrument_samples {
+            register_instrument_sample(instrument_sample, &mut assets, &mut samples);
         }
 
         let mut clips = Vec::with_capacity(capture.arrangement.clips.len());
@@ -595,6 +618,26 @@ impl ProjectSnapshot {
             };
             arrangement.add_clip(restored);
         }
+        let instrument_samples: Vec<InstrumentSample> = document
+            .audio_assets
+            .iter()
+            .zip(audio_assets.iter())
+            .filter_map(|(asset, clip)| {
+                asset.instrument_sample_id.map(|id| InstrumentSample {
+                    id,
+                    name: clip.name.clone(),
+                    sample_rate: clip.sample_rate,
+                    samples: Arc::clone(&clip.samples),
+                })
+            })
+            .collect();
+        let instrument_sample_ids = instrument_samples
+            .iter()
+            .map(|sample| sample.id)
+            .collect::<std::collections::HashSet<_>>();
+        if patterns_refer_to_missing_samples(&document.patterns, &instrument_sample_ids) {
+            return Err("Project pattern references a missing instrument sample.".into());
+        }
         let patterns = document
             .patterns
             .iter()
@@ -619,6 +662,7 @@ impl ProjectSnapshot {
             track_count: document.track_count,
             arrangement,
             patterns,
+            instrument_samples,
             selected_pattern_id: document.selected_pattern_id,
         })
     }
@@ -642,8 +686,33 @@ fn register_audio_asset(
         name: clip.name.clone(),
         sample_rate: clip.sample_rate,
         frames: clip.frames,
+        instrument_sample_id: None,
     });
     samples.push(Arc::clone(&clip.samples));
+    index
+}
+
+fn register_instrument_sample(
+    sample: &InstrumentSample,
+    assets: &mut Vec<AudioAssetProject>,
+    samples: &mut Vec<Arc<[f32]>>,
+) -> usize {
+    if let Some(index) = samples.iter().enumerate().position(|(index, existing)| {
+        Arc::ptr_eq(existing, &sample.samples)
+            && assets[index].name == sample.name
+            && assets[index].sample_rate == sample.sample_rate
+            && assets[index].instrument_sample_id == Some(sample.id)
+    }) {
+        return index;
+    }
+    let index = samples.len();
+    assets.push(AudioAssetProject {
+        name: sample.name.clone(),
+        sample_rate: sample.sample_rate,
+        frames: sample.samples.len() / 2,
+        instrument_sample_id: Some(sample.id),
+    });
+    samples.push(Arc::clone(&sample.samples));
     index
 }
 
@@ -651,7 +720,7 @@ fn validate_document(document: &ProjectDocument) -> Result<(), String> {
     if document.format_identifier != FORMAT_IDENTIFIER {
         return Err("This Oxide project uses an unknown format identifier.".into());
     }
-    if !matches!(document.schema_version, 1 | 2 | 3 | 4 | SCHEMA_VERSION) {
+    if !matches!(document.schema_version, 1 | 2 | 3 | 4 | 5 | SCHEMA_VERSION) {
         return Err(format!(
             "Unsupported Oxide project schema version {} (supported version: {}).",
             document.schema_version, SCHEMA_VERSION
@@ -672,6 +741,23 @@ fn validate_document(document: &ProjectDocument) -> Result<(), String> {
         return Err("Project mixer track count is invalid.".into());
     }
     let mut pattern_ids = std::collections::HashSet::with_capacity(document.patterns.len());
+    let instrument_sample_ids = document
+        .audio_assets
+        .iter()
+        .filter_map(|asset| asset.instrument_sample_id)
+        .collect::<std::collections::HashSet<_>>();
+    if instrument_sample_ids.contains(&0) {
+        return Err("Project contains an invalid instrument sample identifier.".into());
+    }
+    if instrument_sample_ids.len()
+        != document
+            .audio_assets
+            .iter()
+            .filter(|asset| asset.instrument_sample_id.is_some())
+            .count()
+    {
+        return Err("Project contains duplicate instrument sample identifiers.".into());
+    }
     for pattern in &document.patterns {
         if pattern.id == 0
             || !pattern_ids.insert(pattern.id)
@@ -686,6 +772,10 @@ fn validate_document(document: &ProjectDocument) -> Result<(), String> {
             .any(|part| part.track_idx >= document.track_count)
         {
             return Err("Project pattern references a mixer track that is not available.".into());
+        }
+        if patterns_refer_to_missing_samples(std::slice::from_ref(pattern), &instrument_sample_ids)
+        {
+            return Err("Project pattern references a missing instrument sample.".into());
         }
         pattern.clone().restore()?;
     }
@@ -863,6 +953,9 @@ mod tests {
         pattern.parts[0].instrument.synth.oscillators[1].waveform =
             super::super::synth::Waveform::Triangle;
         pattern.parts[0].instrument.synth.bass.level = 0.3;
+        pattern.parts[0].instrument.plugin = PluginKind::AudioSampler;
+        pattern.parts[0].instrument.sample_id = Some(99);
+        pattern.parts[0].midi_clip.name = PluginKind::AudioSampler.label().to_string();
         pattern.add_part(2, MidiClip::new("Snare", 4.0)).unwrap();
         pattern.parts[1].volume = 1.25;
         pattern.add_part(3, MidiClip::new("Hats", 4.0)).unwrap();
@@ -895,6 +988,12 @@ mod tests {
             track_count: 6,
             arrangement: &arrangement,
             patterns: &patterns,
+            instrument_samples: &[InstrumentSample {
+                id: 99,
+                name: active_audio_clip.name.clone(),
+                sample_rate: active_audio_clip.sample_rate,
+                samples: Arc::clone(&active_audio_clip.samples),
+            }],
             selected_pattern_id: Some(1),
         })
         .unwrap()
@@ -926,9 +1025,13 @@ mod tests {
         assert_eq!(loaded.patterns.len(), 1);
         assert_eq!(loaded.patterns[0].name, "Verse");
         assert_eq!(loaded.patterns[0].parts.len(), 3);
-        assert_eq!(loaded.patterns[0].parts[0].midi_clip.name, "Kick");
-        assert_eq!(loaded.patterns[0].parts[1].midi_clip.name, "Snare");
-        assert_eq!(loaded.patterns[0].parts[2].midi_clip.name, "Hats");
+        assert_eq!(loaded.patterns[0].parts[0].midi_clip.name, "Audio Sampler");
+        assert_eq!(loaded.patterns[0].parts[1].midi_clip.name, "Oxide Synth");
+        assert_eq!(loaded.patterns[0].parts[2].midi_clip.name, "Oxide Synth");
+        assert_eq!(loaded.instrument_samples.len(), 1);
+        assert_eq!(loaded.instrument_samples[0].id, 99);
+        assert_eq!(loaded.instrument_samples[0].samples.len(), 256);
+        assert_eq!(loaded.patterns[0].parts[0].instrument.sample_id, Some(99));
         assert_eq!(loaded.patterns[0].parts[0].volume, 0.75);
         assert_eq!(
             loaded.patterns[0].parts[0].instrument.synth.oscillators[1].waveform,

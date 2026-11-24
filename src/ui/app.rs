@@ -1,8 +1,8 @@
 use crate::audio::{
     Arrangement, ArrangementClip, ArrangementClipKind, AudioClip, AudioCommand, AudioEngine,
-    AudioEngineHandle, AudioTelemetry, DawSettings, InstrumentConfig, MAX_TRACKS, MidiClip,
-    PlaybackSource, PluginKind, SnapGrid, TrackChannelStrip, TrackEffectsConfig, TrackMetadata,
-    TransportClock, Waveform, compile_midi_events,
+    AudioEngineHandle, AudioTelemetry, DawSettings, InstrumentConfig, InstrumentSample, MAX_TRACKS,
+    MidiClip, PlaybackSource, PluginKind, SamplePlaybackMode, SnapGrid, TrackChannelStrip,
+    TrackEffectsConfig, TrackMetadata, TransportClock, Waveform, compile_midi_events,
     pattern::MidiPattern,
     project::{LoadedProject, ProjectCapture, ProjectSnapshot},
     render::{OfflineRenderConfig, render_to_wav},
@@ -12,7 +12,7 @@ use crate::ui::widgets::{
     TimelineView,
 };
 use eframe::egui;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
@@ -121,6 +121,17 @@ fn pattern_volume_knob(ui: &mut egui::Ui, value: &mut f32) -> bool {
     *value != original_value
 }
 
+fn load_instrument_audio(path: &Path) -> Result<AudioClip, String> {
+    let clip = AudioClip::from_audio_file(path)?;
+    if clip.frames == 0 {
+        return Err("The selected audio file contains no samples.".into());
+    }
+    if clip.samples.iter().any(|sample| !sample.is_finite()) {
+        return Err("The selected audio file contains invalid sample values.".into());
+    }
+    Ok(clip)
+}
+
 pub struct DawApp {
     oxide_icon: egui::TextureHandle,
     engine: Option<AudioEngineHandle>,
@@ -176,6 +187,8 @@ pub struct DawApp {
     export_path_input: String,
     export_status_message: Option<String>,
     export_wav_rx: Option<Receiver<Result<Option<PathBuf>, String>>>,
+    instrument_sample_load_rx:
+        Option<Receiver<Result<Option<(u64, usize, PathBuf, AudioClip)>, String>>>,
 
     // Multi-Lane Arrangement (Phase 8)
     arrangement: Arrangement,
@@ -191,10 +204,12 @@ pub struct DawApp {
     pattern_track_idx: usize,
     pattern_status_message: Option<String>,
     midi_part_dialog: Option<(u64, usize)>,
-    midi_part_rename_input: String,
     plugin_picker_target: Option<PluginPickerTarget>,
     plugin_picker_selection: PluginKind,
     plugin_editor_part: Option<(u64, usize)>,
+    instrument_samples: Vec<InstrumentSample>,
+    next_instrument_sample_id: u64,
+    instrument_sample_path_input: String,
 
     // Metering & Telemetry
     meter_l: f32,
@@ -275,6 +290,7 @@ impl DawApp {
             export_path_input: String::new(),
             export_status_message: None,
             export_wav_rx: None,
+            instrument_sample_load_rx: None,
             arrangement,
             arrangement_state: ArrangementState::default(),
             editing_arrangement_clip_id: None,
@@ -291,10 +307,12 @@ impl DawApp {
             pattern_track_idx: 1,
             pattern_status_message: None,
             midi_part_dialog: None,
-            midi_part_rename_input: String::new(),
             plugin_picker_target: None,
             plugin_picker_selection: PluginKind::OxideSynth,
             plugin_editor_part: None,
+            instrument_samples: Vec::new(),
+            next_instrument_sample_id: 1,
+            instrument_sample_path_input: String::new(),
             meter_l: 0.0,
             meter_r: 0.0,
             telemetry: AudioTelemetry::default(),
@@ -354,6 +372,9 @@ impl DawApp {
             source: PlaybackSource::Playlist,
             events: Arc::from(midi_events),
         });
+        self.send_command(AudioCommand::UpdateInstrumentSamples(Arc::from(
+            self.instrument_samples.clone(),
+        )));
     }
 
     fn sync_pattern_arrangement_with_engine(&mut self) {
@@ -363,6 +384,9 @@ impl DawApp {
             .map(|pattern| pattern.to_arrangement(self.time_sig_num))
             .unwrap_or_else(|| Arrangement::new(4));
         let midi_events = compile_midi_events(&pattern_arrangement, &self.patterns);
+        self.send_command(AudioCommand::UpdateInstrumentSamples(Arc::from(
+            self.instrument_samples.clone(),
+        )));
         self.send_command(AudioCommand::UpdatePatternArrangement(Arc::new(
             pattern_arrangement,
         )));
@@ -440,34 +464,6 @@ impl DawApp {
         } else {
             self.mark_project_modified();
         }
-    }
-
-    fn rename_midi_pattern(&mut self, pattern_id: u64, part_idx: usize) {
-        let name = self.midi_part_rename_input.trim().to_string();
-        if name.is_empty() {
-            self.pattern_status_message = Some("A MIDI pattern name cannot be empty.".into());
-            return;
-        }
-        let Some(part) = self
-            .patterns
-            .iter_mut()
-            .find(|pattern| pattern.id == pattern_id)
-            .and_then(|pattern| pattern.parts.get_mut(part_idx))
-        else {
-            self.pattern_status_message =
-                Some("The selected MIDI pattern no longer exists.".into());
-            return;
-        };
-        part.midi_clip.name = name.clone();
-        if self.editing_pattern_id == Some(pattern_id) && self.editing_pattern_part_idx == part_idx
-        {
-            self.active_midi_clip.name = name.clone();
-        }
-        self.sync_pattern_arrangement_with_engine();
-        self.sync_arrangement_with_engine();
-        self.mark_project_modified();
-        self.pattern_status_message = Some(format!("Renamed MIDI pattern to '{name}'."));
-        self.midi_part_dialog = None;
     }
 
     fn delete_midi_pattern(&mut self, pattern_id: u64, part_idx: usize) {
@@ -555,6 +551,7 @@ impl DawApp {
                     return;
                 }
                 self.select_pattern_part(pattern_id, part_idx);
+                self.plugin_editor_part = Some((pattern_id, part_idx));
                 self.sync_arrangement_with_engine();
                 self.mark_project_modified();
                 self.pattern_status_message = Some(format!(
@@ -593,6 +590,7 @@ impl DawApp {
                     clip.length_beats = clip.length_beats.max(updated_length);
                 }
                 self.select_pattern_part(pattern_id, part_idx);
+                self.plugin_editor_part = Some((pattern_id, part_idx));
                 self.sync_arrangement_with_engine();
                 self.mark_project_modified();
                 self.pattern_status_message = Some(format!(
@@ -615,8 +613,10 @@ impl DawApp {
                 self.next_pattern_id = self.next_pattern_id.saturating_add(1);
                 self.selected_pattern_id = Some(pattern.id);
                 self.pattern_name_input = pattern.name.clone();
+                self.active_midi_clip = pattern.parts[0].midi_clip.clone();
                 self.editing_pattern_id = Some(pattern.id);
                 self.editing_pattern_part_idx = 0;
+                self.plugin_editor_part = Some((pattern.id, 0));
                 self.patterns.push(pattern);
                 self.sync_pattern_arrangement_with_engine();
                 self.active_view = ActiveView::Pattern;
@@ -654,6 +654,7 @@ impl DawApp {
                 self.next_pattern_id = self.next_pattern_id.saturating_add(1);
                 self.pattern_name_input = format!("Pattern {}", self.next_pattern_id);
                 self.selected_pattern_id = Some(pattern.id);
+                self.plugin_editor_part = Some((pattern.id, 0));
                 self.patterns.push(pattern);
                 self.arrangement_state.selected_clip_id = Some(clip_id);
                 self.sync_pattern_arrangement_with_engine();
@@ -680,6 +681,13 @@ impl DawApp {
                     return;
                 };
                 part.instrument = instrument;
+                part.midi_clip.name = instrument.plugin.label().to_string();
+                if self.editing_pattern_id == Some(pattern_id)
+                    && self.editing_pattern_part_idx == part_idx
+                {
+                    self.active_midi_clip.name = part.midi_clip.name.clone();
+                }
+                self.plugin_editor_part = Some((pattern_id, part_idx));
                 self.sync_pattern_arrangement_with_engine();
                 self.sync_arrangement_with_engine();
                 self.mark_project_modified();
@@ -843,6 +851,67 @@ impl DawApp {
         }
     }
 
+    fn attach_instrument_sample(
+        &mut self,
+        pattern_id: u64,
+        part_idx: usize,
+        path: PathBuf,
+        clip: AudioClip,
+    ) {
+        let Some(part) = self
+            .patterns
+            .iter_mut()
+            .find(|pattern| pattern.id == pattern_id)
+            .and_then(|pattern| pattern.parts.get_mut(part_idx))
+        else {
+            self.pattern_status_message =
+                Some("The MIDI pattern no longer exists; sample was not assigned.".into());
+            return;
+        };
+        let sample_id = self.next_instrument_sample_id;
+        self.next_instrument_sample_id = sample_id.saturating_add(1).max(1);
+        part.instrument.plugin = PluginKind::AudioSampler;
+        part.instrument.sample_id = Some(sample_id);
+        part.midi_clip.name = part.instrument.plugin.label().to_string();
+        self.instrument_samples.push(InstrumentSample {
+            id: sample_id,
+            name: clip.name.clone(),
+            sample_rate: clip.sample_rate,
+            samples: Arc::clone(&clip.samples),
+        });
+        if self.editing_pattern_id == Some(pattern_id) && self.editing_pattern_part_idx == part_idx
+        {
+            self.active_midi_clip.name = part.midi_clip.name.clone();
+        }
+        self.instrument_sample_path_input = path.to_string_lossy().to_string();
+        self.sync_pattern_arrangement_with_engine();
+        self.sync_arrangement_with_engine();
+        self.mark_project_modified();
+        self.pattern_status_message = Some(format!(
+            "Loaded '{}' as an Audio Sampler instrument.",
+            clip.name
+        ));
+    }
+
+    fn load_instrument_sample_from_path(&mut self, pattern_id: u64, part_idx: usize) {
+        if self.instrument_sample_load_rx.is_some() {
+            return;
+        }
+        let path = PathBuf::from(self.instrument_sample_path_input.trim());
+        if path.as_os_str().is_empty() {
+            self.pattern_status_message = Some("Enter an audio sample path.".into());
+            return;
+        }
+        let (tx, rx) = channel();
+        self.instrument_sample_load_rx = Some(rx);
+        self.pattern_status_message = Some("Loading instrument sample...".into());
+        std::thread::spawn(move || {
+            let result =
+                load_instrument_audio(&path).map(|clip| Some((pattern_id, part_idx, path, clip)));
+            let _ = tx.send(result);
+        });
+    }
+
     fn capture_project(&self) -> Result<ProjectSnapshot, String> {
         ProjectSnapshot::capture(ProjectCapture {
             bpm: self.bpm,
@@ -861,6 +930,7 @@ impl DawApp {
             track_count: self.mixer_track_count,
             arrangement: &self.arrangement,
             patterns: &self.patterns,
+            instrument_samples: &self.instrument_samples,
             selected_pattern_id: self.selected_pattern_id,
         })
     }
@@ -876,6 +946,7 @@ impl DawApp {
             effects: self.track_effects,
             arrangement: self.arrangement.clone(),
             patterns: self.patterns.clone(),
+            instrument_samples: self.instrument_samples.clone(),
         }
     }
 
@@ -883,6 +954,7 @@ impl DawApp {
         self.file_dialog_rx.is_some()
             || self.midi_import_rx.is_some()
             || self.midi_export_rx.is_some()
+            || self.instrument_sample_load_rx.is_some()
             || self.project_open_rx.is_some()
             || self.project_save_rx.is_some()
             || self.export_wav_rx.is_some()
@@ -1169,6 +1241,15 @@ impl DawApp {
         self.active_clip = project.active_audio_clip;
         self.arrangement = project.arrangement;
         self.patterns = project.patterns;
+        self.instrument_samples = project.instrument_samples;
+        self.next_instrument_sample_id = self
+            .instrument_samples
+            .iter()
+            .map(|sample| sample.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+            .max(1);
         self.midi_part_dialog = None;
         self.plugin_picker_target = None;
         self.plugin_editor_part = None;
@@ -1309,6 +1390,33 @@ impl DawApp {
                     self.file_dialog_rx = None;
                     self.clip_status_message =
                         Some("Audio file chooser stopped before it could finish.".to_string());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = &self.instrument_sample_load_rx {
+            match rx.try_recv() {
+                Ok(Ok(Some((pattern_id, part_idx, path, clip)))) => {
+                    self.instrument_sample_load_rx = None;
+                    self.attach_instrument_sample(pattern_id, part_idx, path, clip);
+                }
+                Ok(Ok(None)) => {
+                    self.instrument_sample_load_rx = None;
+                    self.pattern_status_message = Some(
+                        "No sample was selected; the chooser was cancelled or unavailable."
+                            .to_string(),
+                    );
+                }
+                Ok(Err(error)) => {
+                    self.instrument_sample_load_rx = None;
+                    self.pattern_status_message =
+                        Some(format!("Could not load instrument sample: {error}"));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.instrument_sample_load_rx = None;
+                    self.pattern_status_message =
+                        Some("Instrument sample loading stopped before it could finish.".into());
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -1478,6 +1586,33 @@ impl DawApp {
 
         std::thread::spawn(move || {
             let _ = tx.send(dialog.pick_file());
+        });
+    }
+
+    fn open_instrument_sample_dialog(
+        &mut self,
+        frame: &eframe::Frame,
+        pattern_id: u64,
+        part_idx: usize,
+    ) {
+        if self.instrument_sample_load_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        self.instrument_sample_load_rx = Some(rx);
+        self.pattern_status_message = Some("Choose an instrument sample...".to_string());
+        let dialog = rfd::FileDialog::new()
+            .add_filter("Audio", &["wav", "wave", "mp3"])
+            .set_title("Select Instrument Sample")
+            .set_parent(frame);
+        std::thread::spawn(move || {
+            let result = dialog
+                .pick_file()
+                .map(|path| {
+                    load_instrument_audio(&path).map(|clip| (pattern_id, part_idx, path, clip))
+                })
+                .transpose();
+            let _ = tx.send(result);
         });
     }
 
@@ -2345,14 +2480,14 @@ impl eframe::App for DawApp {
                         } else {
                             let mut part_updates = Vec::new();
                             egui::Grid::new(("pattern_parts_grid", pattern.id))
-                                .num_columns(5)
+                                .num_columns(4)
                                 .spacing(egui::vec2(10.0, 4.0))
                                 .striped(true)
                                 .show(ui, |ui| {
                                     ui.add_sized(
                                         [180.0, 42.0],
                                         egui::Label::new(
-                                            egui::RichText::new("MIDI Pattern").strong(),
+                                            egui::RichText::new("Instrument / MIDI Pattern").strong(),
                                         ),
                                     );
                                     ui.add_sized(
@@ -2370,10 +2505,6 @@ impl eframe::App for DawApp {
                                         egui::Label::new(
                                             egui::RichText::new("Mixer Track").strong(),
                                         ),
-                                    );
-                                    ui.add_sized(
-                                        [120.0, 42.0],
-                                        egui::Label::new(egui::RichText::new("Plugin").strong()),
                                     );
                                     ui.end_row();
 
@@ -2397,11 +2528,16 @@ impl eframe::App for DawApp {
                                         if name_response.clicked() {
                                             self.select_pattern_part(pattern.id, index);
                                         }
+                                        if name_response.double_clicked() {
+                                            self.select_pattern_part(pattern.id, index);
+                                            self.plugin_editor_part = Some((pattern.id, index));
+                                        }
                                         if name_response.secondary_clicked() {
-                                            self.midi_part_rename_input =
-                                                part.midi_clip.name.clone();
                                             self.midi_part_dialog = Some((pattern.id, index));
                                         }
+                                        name_response.on_hover_text(
+                                            "Double-click for instrument settings; right-click for pattern actions.",
+                                        );
                                         let (preview_rect, _) = ui.allocate_exact_size(
                                             egui::vec2(180.0, 42.0),
                                             egui::Sense::hover(),
@@ -2469,15 +2605,6 @@ impl eframe::App for DawApp {
                                                 );
                                             }
                                         });
-                                        if ui
-                                            .add_sized(
-                                                [120.0, 24.0],
-                                                egui::Button::new(part.instrument.plugin.label()),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.plugin_editor_part = Some((pattern.id, index));
-                                        }
                                         if part_volume != part.volume
                                             || part_track != part.track_idx
                                         {
@@ -2552,20 +2679,19 @@ impl eframe::App for DawApp {
             }
 
             if let Some((pattern_id, part_idx)) = self.midi_part_dialog {
-                let mut rename = false;
                 let mut delete = false;
                 let mut open_piano_roll = false;
                 let mut replace_plugin = false;
+                let mut open_instrument_settings = false;
                 let mut dialog_open = true;
                 egui::Window::new("MIDI Pattern Options")
                     .collapsible(false)
                     .open(&mut dialog_open)
                     .show(ui.ctx(), |ui| {
-                        ui.label("Rename, edit, or manage this MIDI pattern.");
-                        ui.text_edit_singleline(&mut self.midi_part_rename_input);
+                        ui.label("Manage this MIDI pattern.");
                         ui.horizontal(|ui| {
-                            if ui.button("Rename").clicked() {
-                                rename = true;
+                            if ui.button("Instrument Settings").clicked() {
+                                open_instrument_settings = true;
                             }
                             if ui.button("Piano Roll").clicked() {
                                 open_piano_roll = true;
@@ -2580,8 +2706,9 @@ impl eframe::App for DawApp {
                     });
                 if !dialog_open {
                     self.midi_part_dialog = None;
-                } else if rename {
-                    self.rename_midi_pattern(pattern_id, part_idx);
+                } else if open_instrument_settings {
+                    self.midi_part_dialog = None;
+                    self.plugin_editor_part = Some((pattern_id, part_idx));
                 } else if delete {
                     self.delete_midi_pattern(pattern_id, part_idx);
                 } else if open_piano_roll {
@@ -2644,28 +2771,132 @@ impl eframe::App for DawApp {
                     .map(|part| part.instrument);
                 if let Some(instrument) = instrument.as_mut() {
                     let mut changed = false;
+                    let mut choose_sample = false;
+                    let mut load_sample = false;
                     let mut editor_open = true;
                     egui::Window::new(format!("{} Settings", instrument.plugin.label()))
                         .open(&mut editor_open)
                         .show(ui.ctx(), |ui| {
-                            ui.label("Oscillator Settings");
-                            for (index, oscillator) in
-                                instrument.synth.oscillators.iter_mut().enumerate()
-                            {
+                            if instrument.plugin == PluginKind::AudioSampler {
+                                let sample_name = instrument
+                                    .sample_id
+                                    .and_then(|sample_id| {
+                                        self.instrument_samples
+                                            .iter()
+                                            .find(|sample| sample.id == sample_id)
+                                    })
+                                    .map(|sample| sample.name.as_str())
+                                    .unwrap_or("No audio file loaded");
+                                ui.label(format!("Sample: {sample_name}"));
+                                ui.label("C4 (MIDI 60) is the sample's original pitch.");
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            self.instrument_sample_load_rx.is_none(),
+                                            egui::Button::new("Choose Audio..."),
+                                        )
+                                        .clicked()
+                                    {
+                                        choose_sample = true;
+                                    }
+                                    if ui.button("Load Path").clicked() {
+                                        load_sample = true;
+                                    }
+                                });
+                                ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.instrument_sample_path_input,
+                                    )
+                                    .desired_width(320.0)
+                                    .hint_text("/path/to/instrument.wav or .mp3"),
+                                );
+                                egui::ComboBox::from_id_salt((
+                                    "sample_playback_mode",
+                                    pattern_id,
+                                    part_idx,
+                                ))
+                                .selected_text(instrument.sample_playback_mode.label())
+                                .show_ui(ui, |ui| {
+                                    for mode in SamplePlaybackMode::ALL {
+                                        changed |= ui
+                                            .selectable_value(
+                                                &mut instrument.sample_playback_mode,
+                                                mode,
+                                                mode.label(),
+                                            )
+                                            .changed();
+                                    }
+                                });
+                                if instrument.sample_id.is_none() {
+                                    ui.label("Load an audio file to use this pattern instrument.");
+                                }
+                            } else {
+                                ui.horizontal(|ui| {
+                                    changed |= ui
+                                        .checkbox(&mut instrument.synth.enabled, "Enabled")
+                                        .changed();
+                                    if ui.button("Reset Defaults").clicked() {
+                                        instrument.synth = crate::audio::synth::SynthConfig::default();
+                                        changed = true;
+                                    }
+                                });
+                                ui.label("Oscillator Settings");
+                                for (index, oscillator) in
+                                    instrument.synth.oscillators.iter_mut().enumerate()
+                                {
+                                    ui.group(|ui| {
+                                        ui.label(format!("Oscillator {}", index + 1));
+                                        egui::ComboBox::from_id_salt((
+                                            "oscillator_waveform",
+                                            pattern_id,
+                                            part_idx,
+                                            index,
+                                        ))
+                                        .selected_text(oscillator.waveform.label())
+                                        .show_ui(ui, |ui| {
+                                            for waveform in Waveform::ALL {
+                                                changed |= ui
+                                                    .selectable_value(
+                                                        &mut oscillator.waveform,
+                                                        waveform,
+                                                        waveform.label(),
+                                                    )
+                                                    .changed();
+                                            }
+                                        });
+                                        changed |= ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut oscillator.semitones,
+                                                    -24..=24,
+                                                )
+                                                .text("Semitones"),
+                                            )
+                                            .changed();
+                                        changed |= ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut oscillator.level,
+                                                    0.0..=1.0,
+                                                )
+                                                .text("Level"),
+                                            )
+                                            .changed();
+                                    });
+                                }
                                 ui.group(|ui| {
-                                    ui.label(format!("Oscillator {}", index + 1));
+                                    ui.label("Bass Oscillator");
                                     egui::ComboBox::from_id_salt((
-                                        "oscillator_waveform",
+                                        "bass_waveform",
                                         pattern_id,
                                         part_idx,
-                                        index,
                                     ))
-                                    .selected_text(oscillator.waveform.label())
+                                    .selected_text(instrument.synth.bass.waveform.label())
                                     .show_ui(ui, |ui| {
                                         for waveform in Waveform::ALL {
                                             changed |= ui
                                                 .selectable_value(
-                                                    &mut oscillator.waveform,
+                                                    &mut instrument.synth.bass.waveform,
                                                     waveform,
                                                     waveform.label(),
                                                 )
@@ -2675,7 +2906,7 @@ impl eframe::App for DawApp {
                                     changed |= ui
                                         .add(
                                             egui::Slider::new(
-                                                &mut oscillator.semitones,
+                                                &mut instrument.synth.bass.semitones,
                                                 -24..=24,
                                             )
                                             .text("Semitones"),
@@ -2683,44 +2914,15 @@ impl eframe::App for DawApp {
                                         .changed();
                                     changed |= ui
                                         .add(
-                                            egui::Slider::new(&mut oscillator.level, 0.0..=1.0)
-                                                .text("Level"),
+                                            egui::Slider::new(
+                                                &mut instrument.synth.bass.level,
+                                                0.0..=1.0,
+                                            )
+                                            .text("Level"),
                                         )
                                         .changed();
                                 });
                             }
-                            ui.group(|ui| {
-                                ui.label("Bass Oscillator");
-                                egui::ComboBox::from_id_salt((
-                                    "bass_waveform",
-                                    pattern_id,
-                                    part_idx,
-                                ))
-                                .selected_text(instrument.synth.bass.waveform.label())
-                                .show_ui(ui, |ui| {
-                                    for waveform in Waveform::ALL {
-                                        changed |= ui
-                                            .selectable_value(
-                                                &mut instrument.synth.bass.waveform,
-                                                waveform,
-                                                waveform.label(),
-                                            )
-                                            .changed();
-                                    }
-                                });
-                                changed |= ui
-                                    .add(egui::Slider::new(
-                                        &mut instrument.synth.bass.semitones,
-                                        -24..=24,
-                                    ).text("Semitones"))
-                                    .changed();
-                                changed |= ui
-                                    .add(egui::Slider::new(
-                                        &mut instrument.synth.bass.level,
-                                        0.0..=1.0,
-                                    ).text("Level"))
-                                    .changed();
-                            });
                         });
                     if changed {
                         instrument.synth.sanitize();
@@ -2734,6 +2936,12 @@ impl eframe::App for DawApp {
                             self.sync_pattern_arrangement_with_engine();
                             self.mark_project_modified();
                         }
+                    }
+                    if choose_sample {
+                        self.open_instrument_sample_dialog(frame, pattern_id, part_idx);
+                    }
+                    if load_sample {
+                        self.load_instrument_sample_from_path(pattern_id, part_idx);
                     }
                     if !editor_open {
                         self.plugin_editor_part = None;
@@ -2759,10 +2967,14 @@ impl eframe::App for DawApp {
                             })
                             .unwrap_or_else(|| "MIDI Clip Editor".to_string());
                         ui.heading(editor_title);
-                        if self.editing_pattern_id.is_some()
-                            && ui.button("Playlist").clicked()
-                        {
-                            self.active_view = ActiveView::Arrangement;
+                        if let Some(pattern_id) = self.editing_pattern_id {
+                            if ui.button("Playlist").clicked() {
+                                self.active_view = ActiveView::Arrangement;
+                            }
+                            if ui.button("🎹 Instrument Settings").clicked() {
+                                self.plugin_editor_part =
+                                    Some((pattern_id, self.editing_pattern_part_idx));
+                            }
                         }
                         if let Some(pattern_id) = self.editing_pattern_id {
                             let parts = self

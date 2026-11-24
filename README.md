@@ -7,8 +7,8 @@
 - **Playlist and MIDI Patterns**:
   - Start with 4 structural Playlist lanes and add lanes independently of mixer tracks.
   - Compose songs from audio clips and reusable patterns; both types can share any lane.
-  - Each pattern is a named container of independent MIDI patterns. For example, a **Drums** pattern can contain separate **Kick**, **Snare**, and **Hats** MIDI patterns, each with its own notes and mixer-track route.
-  - A Playlist pattern stays a single movable/duplicable clip and keeps its MIDI patterns linked. Double-click the clip or choose **Edit Pattern** to open its Pattern view, which shows aligned rows with each MIDI pattern's name, note preview, volume control, and mixer-track assignment.
+  - Each pattern is a named container of independent MIDI parts. Each part is named after its selected plugin, such as **Oxide Synth**, and has its own notes and mixer-track route.
+  - A Playlist pattern stays a single movable/duplicable clip and keeps its MIDI parts linked. Double-click the clip or choose **Edit Pattern** to open its Pattern view, which shows aligned rows with each part's plugin-derived name, note preview, volume control, and mixer-track assignment.
   - MIDI pattern volume, mixer routing, and instrument settings are saved with the project. Standalone Playlist MIDI clips use the default Oxide Synth.
   - Place WAV or MP3 audio in the Playlist, then route each audio clip to a mixer track independently of its lane; audio clip duration is mapped to the current tempo.
   - Arrangement clip management:
@@ -50,11 +50,12 @@
   - DSP buffers are allocated before audio processing begins; the callback performs no effect-related allocations or locking.
 
 - **Built-in Oxide Synth (Phase 13)**:
-  - Each MIDI pattern part can select its own instrument when it is added to a pattern; right-click its name to rename, delete, open the Piano Roll, or replace its plugin.
-  - Click the plugin name in Pattern view to edit its three configurable oscillators and dedicated bass oscillator.
+  - Each MIDI pattern part can select its own instrument when it is added to a pattern; double-click its plugin-derived name to open the instrument settings, or right-click it to delete, open the Piano Roll, or replace its plugin.
+  - The part name always follows its selected plugin. Oxide Synth exposes three configurable oscillators and a dedicated bass oscillator in its instrument settings.
   - Oscillators provide sine, triangle, saw, and square waveforms, semitone tuning, and level controls.
+  - The Audio Sampler plugin loads WAV or MP3 files as instruments. MIDI pitch transposes the sample relative to C4; choose full-sample one-shot or note-gated playback in the sampler settings.
   - MIDI pattern parts keep their own plugin settings while routing to their assigned mixer track. Standalone Playlist MIDI clips use the default Oxide Synth.
-  - Per-part synth settings are saved with the project and included in offline WAV exports.
+  - Per-part instrument settings and embedded samples are saved with the project and included in offline WAV exports.
 
 - **Standard MIDI File Import & Export (Phase 10)**:
   - Import and export Standard MIDI Files (`.mid`, `.midi`) from the piano-roll editor.
@@ -72,7 +73,7 @@
 
 - **Offline WAV Mixdown (Phase 12)**:
   - Export the arrangement from the **File** menu as stereo 44.1 kHz, 16-bit PCM WAV.
-  - The offline renderer reuses the DAW audio processor, including Playlist audio and MIDI, mixer levels and pans, mute/solo, track effects, and per-pattern built-in synth instruments.
+  - The offline renderer reuses the DAW audio processor, including Playlist audio and MIDI, mixer levels and pans, mute/solo, track effects, and per-pattern synth and sampler instruments.
   - A three-second tail is rendered for effect decay; export runs in the background without requiring an audio device.
   - A direct output path is available when the system file chooser is unavailable.
 - **FL Studio-inspired workflow**:
