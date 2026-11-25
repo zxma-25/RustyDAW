@@ -1,5 +1,85 @@
+use super::synth::PluginCategory;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum EffectPluginKind {
+    #[default]
+    OxideLimiter,
+    ParametricEq,
+    StereoDelay,
+    Reverb,
+    Compressor,
+}
+
+impl EffectPluginKind {
+    pub const ALL: [Self; 5] = [
+        Self::OxideLimiter,
+        Self::ParametricEq,
+        Self::StereoDelay,
+        Self::Reverb,
+        Self::Compressor,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OxideLimiter => "Oxide Limiter",
+            Self::ParametricEq => "Parametric EQ",
+            Self::StereoDelay => "Stereo Delay",
+            Self::Reverb => "Reverb",
+            Self::Compressor => "Compressor",
+        }
+    }
+
+    pub fn category(self) -> PluginCategory {
+        PluginCategory::Effect
+    }
+
+    #[allow(dead_code)]
+    pub fn is_generative(self) -> bool {
+        false
+    }
+
+    #[allow(dead_code)]
+    pub fn is_effect(self) -> bool {
+        true
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::OxideLimiter => {
+                "Brickwall peak limiter preventing digital clipping with fast attack and smooth release"
+            }
+            Self::ParametricEq => {
+                "Parametric peaking equalizer for frequency balancing and tone sculpting"
+            }
+            Self::StereoDelay => "Stereo ping-pong delay with feedback decay and wet/dry mix",
+            Self::Reverb => "Comb-filter algorithmic stereo room reverberator",
+            Self::Compressor => {
+                "Downward dynamic range compressor with threshold, ratio, attack, and release"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OxideLimiterConfig {
+    pub enabled: bool,
+    pub ceiling_db: f32,
+    pub threshold_db: f32,
+    pub release_ms: f32,
+}
+
+impl Default for OxideLimiterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ceiling_db: -0.1,
+            threshold_db: -0.1,
+            release_ms: 50.0,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct EqConfig {
@@ -85,6 +165,10 @@ pub struct TrackEffectsConfig {
     pub delay: DelayConfig,
     pub reverb: ReverbConfig,
     pub compressor: CompressorConfig,
+    #[serde(default)]
+    pub limiter: OxideLimiterConfig,
+    #[serde(default)]
+    pub added_effects: [Option<EffectPluginKind>; 5],
 }
 
 impl TrackEffectsConfig {
@@ -116,6 +200,80 @@ impl TrackEffectsConfig {
                 release_ms: bounded(self.compressor.release_ms, 120.0, 5.0, 2000.0),
                 makeup_db: bounded(self.compressor.makeup_db, 0.0, 0.0, 24.0),
             },
+            limiter: OxideLimiterConfig {
+                enabled: self.limiter.enabled,
+                ceiling_db: bounded(self.limiter.ceiling_db, -0.1, -12.0, 0.0),
+                threshold_db: bounded(self.limiter.threshold_db, -0.1, -24.0, 0.0),
+                release_ms: bounded(self.limiter.release_ms, 50.0, 1.0, 1000.0),
+            },
+            added_effects: self.added_effects,
+        }
+    }
+
+    pub fn added_plugins(&self) -> Vec<EffectPluginKind> {
+        let mut list = Vec::new();
+        for &slot in &self.added_effects {
+            if let Some(kind) = slot {
+                if !list.contains(&kind) {
+                    list.push(kind);
+                }
+            }
+        }
+        list
+    }
+
+    pub fn add_plugin(&mut self, kind: EffectPluginKind) {
+        if self.has_plugin(kind) {
+            return;
+        }
+        for slot in &mut self.added_effects {
+            if slot.is_none() {
+                *slot = Some(kind);
+                break;
+            }
+        }
+        self.set_plugin_enabled(kind, true);
+    }
+
+    pub fn remove_plugin(&mut self, kind: EffectPluginKind) {
+        for slot in &mut self.added_effects {
+            if *slot == Some(kind) {
+                *slot = None;
+            }
+        }
+        // Compact array
+        let remaining = self.added_plugins();
+        self.added_effects = [None; 5];
+        for (i, &k) in remaining.iter().enumerate() {
+            if i < 5 {
+                self.added_effects[i] = Some(k);
+            }
+        }
+        self.set_plugin_enabled(kind, false);
+    }
+
+    pub fn has_plugin(&self, kind: EffectPluginKind) -> bool {
+        self.added_effects.iter().any(|&slot| slot == Some(kind))
+    }
+
+    pub fn set_plugin_enabled(&mut self, kind: EffectPluginKind, enabled: bool) {
+        match kind {
+            EffectPluginKind::OxideLimiter => self.limiter.enabled = enabled,
+            EffectPluginKind::ParametricEq => self.eq.enabled = enabled,
+            EffectPluginKind::StereoDelay => self.delay.enabled = enabled,
+            EffectPluginKind::Reverb => self.reverb.enabled = enabled,
+            EffectPluginKind::Compressor => self.compressor.enabled = enabled,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_plugin_enabled(&self, kind: EffectPluginKind) -> bool {
+        match kind {
+            EffectPluginKind::OxideLimiter => self.limiter.enabled,
+            EffectPluginKind::ParametricEq => self.eq.enabled,
+            EffectPluginKind::StereoDelay => self.delay.enabled,
+            EffectPluginKind::Reverb => self.reverb.enabled,
+            EffectPluginKind::Compressor => self.compressor.enabled,
         }
     }
 }
@@ -322,6 +480,65 @@ impl Compressor {
     }
 }
 
+pub struct OxideLimiter {
+    envelope: f32,
+    current_gain: f32,
+    sample_rate: f32,
+}
+
+impl OxideLimiter {
+    pub fn new(sample_rate: f32) -> Self {
+        Self {
+            envelope: 0.0,
+            current_gain: 1.0,
+            sample_rate,
+        }
+    }
+
+    #[inline]
+    pub fn process(&mut self, left: f32, right: f32, config: OxideLimiterConfig) -> (f32, f32) {
+        if !config.enabled {
+            return (left, right);
+        }
+
+        let in_l = if left.is_finite() { left } else { 0.0 };
+        let in_r = if right.is_finite() { right } else { 0.0 };
+
+        let ceiling_linear = 10.0_f32.powf(config.ceiling_db / 20.0);
+        let threshold_linear = 10.0_f32.powf(config.threshold_db / 20.0);
+        let effective_threshold = threshold_linear.min(ceiling_linear);
+
+        let peak = in_l.abs().max(in_r.abs());
+
+        // Instantaneous attack catches peaks immediately to prevent clipping; smooth exponential release
+        let release_coeff = (-1.0 / (config.release_ms * 0.001 * self.sample_rate)).exp();
+        if peak > self.envelope {
+            self.envelope = peak;
+        } else {
+            self.envelope = peak + release_coeff * (self.envelope - peak);
+        }
+
+        // Calculate target gain to keep peak under ceiling
+        let target_gain = if self.envelope > effective_threshold && self.envelope > 1e-8 {
+            (ceiling_linear / self.envelope).min(1.0)
+        } else {
+            1.0
+        };
+
+        // Smooth gain transition: instantaneous drop on reduction, smooth on release
+        if target_gain < self.current_gain {
+            self.current_gain = target_gain;
+        } else {
+            self.current_gain += (1.0 - release_coeff) * (target_gain - self.current_gain);
+        }
+
+        let out_l = (in_l * self.current_gain).clamp(-ceiling_linear, ceiling_linear);
+        let out_r = (in_r * self.current_gain).clamp(-ceiling_linear, ceiling_linear);
+
+        (out_l, out_r)
+    }
+}
+
 pub struct TrackEffects {
     config: TrackEffectsConfig,
     eq_coefficients: BiquadCoefficients,
@@ -330,6 +547,7 @@ pub struct TrackEffects {
     delay: StereoDelay,
     reverb: StereoReverb,
     compressor: Compressor,
+    limiter: OxideLimiter,
 }
 
 impl TrackEffects {
@@ -343,6 +561,7 @@ impl TrackEffects {
             delay: StereoDelay::new(sample_rate),
             reverb: StereoReverb::new(sample_rate),
             compressor: Compressor::new(sample_rate),
+            limiter: OxideLimiter::new(sample_rate),
         }
     }
 
@@ -371,8 +590,13 @@ impl TrackEffects {
         } else {
             (left, right)
         };
-        if self.config.reverb.enabled {
+        let (left, right) = if self.config.reverb.enabled {
             self.reverb.process(left, right, self.config.reverb)
+        } else {
+            (left, right)
+        };
+        if self.config.limiter.enabled {
+            self.limiter.process(left, right, self.config.limiter)
         } else {
             (left, right)
         }
@@ -411,6 +635,11 @@ mod tests {
                     enabled: true,
                     ..CompressorConfig::default()
                 },
+                limiter: OxideLimiterConfig {
+                    enabled: true,
+                    ..OxideLimiterConfig::default()
+                },
+                added_effects: Default::default(),
             },
             48_000.0,
         );
@@ -450,6 +679,13 @@ mod tests {
                 release_ms: 0.0,
                 makeup_db: 30.0,
             },
+            limiter: OxideLimiterConfig {
+                enabled: true,
+                ceiling_db: 10.0,
+                threshold_db: -50.0,
+                release_ms: f32::NAN,
+            },
+            added_effects: Default::default(),
         }
         .sanitized(48_000.0);
 
@@ -466,6 +702,9 @@ mod tests {
         assert_eq!(config.compressor.attack_ms, 10.0);
         assert_eq!(config.compressor.release_ms, 5.0);
         assert_eq!(config.compressor.makeup_db, 24.0);
+        assert_eq!(config.limiter.ceiling_db, 0.0);
+        assert_eq!(config.limiter.threshold_db, -24.0);
+        assert_eq!(config.limiter.release_ms, 50.0);
     }
 
     #[test]
@@ -566,5 +805,167 @@ mod tests {
             peak = peak.max(left.abs()).max(right.abs());
         }
         assert!(peak > 0.1);
+    }
+
+    #[test]
+    fn oxide_limiter_stops_clipping_and_clamps_to_ceiling() {
+        let sample_rate = 44_100.0;
+        let mut limiter = OxideLimiter::new(sample_rate);
+        let config = OxideLimiterConfig {
+            enabled: true,
+            ceiling_db: -0.2,
+            threshold_db: -0.2,
+            release_ms: 50.0,
+        };
+
+        let ceiling_linear = 10.0_f32.powf(-0.2 / 20.0);
+
+        // Feed hot clipping signals (up to +12 dB = 4.0 linear)
+        for i in 0..1000 {
+            let in_val = if i < 100 { 3.5 } else { 1.8 };
+            let (out_l, out_r) = limiter.process(in_val, -in_val, config);
+            assert!(
+                out_l <= ceiling_linear + 1e-6,
+                "out_l {out_l} exceeded ceiling {ceiling_linear}"
+            );
+            assert!(
+                out_r >= -ceiling_linear - 1e-6,
+                "out_r {out_r} exceeded negative ceiling -{ceiling_linear}"
+            );
+            assert!(out_l.is_finite() && out_r.is_finite());
+        }
+    }
+
+    #[test]
+    fn oxide_limiter_passes_signals_below_threshold_unmodified() {
+        let sample_rate = 44_100.0;
+        let mut limiter = OxideLimiter::new(sample_rate);
+        let config = OxideLimiterConfig {
+            enabled: true,
+            ceiling_db: -0.1,
+            threshold_db: -0.1,
+            release_ms: 50.0,
+        };
+
+        // -6 dB signal (approx 0.5 linear) is well below -0.1 dB
+        let (out_l, out_r) = limiter.process(0.45, -0.35, config);
+        assert_eq!(out_l, 0.45);
+        assert_eq!(out_r, -0.35);
+    }
+
+    #[test]
+    fn effect_plugin_kind_categorization() {
+        assert_eq!(
+            EffectPluginKind::OxideLimiter.category(),
+            PluginCategory::Effect
+        );
+        assert!(EffectPluginKind::OxideLimiter.is_effect());
+        assert!(!EffectPluginKind::OxideLimiter.is_generative());
+        assert_eq!(EffectPluginKind::OxideLimiter.label(), "Oxide Limiter");
+
+        for plugin in EffectPluginKind::ALL {
+            assert_eq!(plugin.category(), PluginCategory::Effect);
+            assert!(plugin.is_effect());
+            assert!(!plugin.is_generative());
+            assert!(!plugin.description().is_empty());
+        }
+    }
+
+    #[test]
+    fn track_effects_add_remove_and_query_plugins() {
+        let mut config = TrackEffectsConfig::default();
+        assert!(config.added_plugins().is_empty());
+
+        config.add_plugin(EffectPluginKind::OxideLimiter);
+        assert_eq!(config.added_plugins(), vec![EffectPluginKind::OxideLimiter]);
+        assert!(config.limiter.enabled);
+        assert!(config.is_plugin_enabled(EffectPluginKind::OxideLimiter));
+
+        config.add_plugin(EffectPluginKind::Compressor);
+        assert_eq!(
+            config.added_plugins(),
+            vec![EffectPluginKind::OxideLimiter, EffectPluginKind::Compressor]
+        );
+        assert!(config.compressor.enabled);
+
+        config.remove_plugin(EffectPluginKind::OxideLimiter);
+        assert_eq!(config.added_plugins(), vec![EffectPluginKind::Compressor]);
+        assert!(!config.limiter.enabled);
+        assert!(config.compressor.enabled);
+    }
+
+    #[test]
+    fn all_effect_plugin_kinds_add_remove_roundtrip() {
+        let mut config = TrackEffectsConfig::default();
+        assert!(config.added_plugins().is_empty());
+
+        // Add each EffectPluginKind in order
+        for kind in EffectPluginKind::ALL {
+            assert!(!config.has_plugin(kind));
+            config.add_plugin(kind);
+            assert!(config.has_plugin(kind));
+            assert!(config.is_plugin_enabled(kind));
+        }
+
+        // Verify all 5 are present
+        assert_eq!(config.added_plugins().len(), 5);
+        assert_eq!(
+            config.added_plugins(),
+            vec![
+                EffectPluginKind::OxideLimiter,
+                EffectPluginKind::ParametricEq,
+                EffectPluginKind::StereoDelay,
+                EffectPluginKind::Reverb,
+                EffectPluginKind::Compressor,
+            ]
+        );
+
+        // Attempt duplicate addition - should be no-op
+        config.add_plugin(EffectPluginKind::OxideLimiter);
+        assert_eq!(config.added_plugins().len(), 5);
+
+        // Remove from the middle (StereoDelay)
+        config.remove_plugin(EffectPluginKind::StereoDelay);
+        assert!(!config.has_plugin(EffectPluginKind::StereoDelay));
+        assert!(!config.is_plugin_enabled(EffectPluginKind::StereoDelay));
+        assert_eq!(
+            config.added_plugins(),
+            vec![
+                EffectPluginKind::OxideLimiter,
+                EffectPluginKind::ParametricEq,
+                EffectPluginKind::Reverb,
+                EffectPluginKind::Compressor,
+            ]
+        );
+
+        // Remove from the head (OxideLimiter)
+        config.remove_plugin(EffectPluginKind::OxideLimiter);
+        assert!(!config.has_plugin(EffectPluginKind::OxideLimiter));
+        assert!(!config.is_plugin_enabled(EffectPluginKind::OxideLimiter));
+        assert_eq!(
+            config.added_plugins(),
+            vec![
+                EffectPluginKind::ParametricEq,
+                EffectPluginKind::Reverb,
+                EffectPluginKind::Compressor,
+            ]
+        );
+
+        // Remove from the tail (Compressor)
+        config.remove_plugin(EffectPluginKind::Compressor);
+        assert!(!config.has_plugin(EffectPluginKind::Compressor));
+        assert_eq!(
+            config.added_plugins(),
+            vec![EffectPluginKind::ParametricEq, EffectPluginKind::Reverb,]
+        );
+
+        // Remove remaining
+        config.remove_plugin(EffectPluginKind::ParametricEq);
+        config.remove_plugin(EffectPluginKind::Reverb);
+        assert!(config.added_plugins().is_empty());
+        for kind in EffectPluginKind::ALL {
+            assert!(!config.has_plugin(kind));
+            assert!(!config.is_plugin_enabled(kind));
+        }
     }
 }

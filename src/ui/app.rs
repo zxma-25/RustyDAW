@@ -1,8 +1,9 @@
 use crate::audio::{
     Arrangement, ArrangementClip, ArrangementClipKind, AudioClip, AudioCommand, AudioEngine,
-    AudioEngineHandle, AudioTelemetry, DawSettings, InstrumentConfig, InstrumentSample, MAX_TRACKS,
-    MidiClip, PlaybackSource, PluginKind, SamplePlaybackMode, SnapGrid, TrackChannelStrip,
-    TrackEffectsConfig, TrackMetadata, TransportClock, Waveform, compile_midi_events,
+    AudioEngineHandle, AudioTelemetry, DawSettings, EffectPluginKind, InstrumentConfig,
+    InstrumentSample, MAX_TRACKS, MidiClip, PlaybackSource, PluginKind, SamplePlaybackMode,
+    SnapGrid, TrackChannelStrip, TrackEffectsConfig, TrackMetadata, TransportClock, Waveform,
+    compile_midi_events,
     pattern::MidiPattern,
     project::{LoadedProject, ProjectCapture, ProjectSnapshot},
     render::{OfflineRenderConfig, render_to_wav},
@@ -160,6 +161,7 @@ pub struct DawApp {
     tracks: [TrackMetadata; MAX_TRACKS],
     track_strips: [TrackChannelStrip; MAX_TRACKS],
     track_effects: [TrackEffectsConfig; MAX_TRACKS],
+    master_effects: TrackEffectsConfig,
     mixer_track_count: usize,
     selected_mixer_track_idx: usize,
 
@@ -210,6 +212,9 @@ pub struct DawApp {
     instrument_samples: Vec<InstrumentSample>,
     next_instrument_sample_id: u64,
     instrument_sample_path_input: String,
+    effect_picker_target: Option<usize>,
+    effect_picker_selection: EffectPluginKind,
+    effect_editor_target: Option<(usize, EffectPluginKind)>,
 
     // Metering & Telemetry
     meter_l: f32,
@@ -260,6 +265,7 @@ impl DawApp {
             tracks,
             track_strips,
             track_effects: [TrackEffectsConfig::default(); MAX_TRACKS],
+            master_effects: TrackEffectsConfig::default(),
             mixer_track_count: 4,
             selected_mixer_track_idx: 0,
             active_clip: None,
@@ -313,6 +319,9 @@ impl DawApp {
             instrument_samples: Vec::new(),
             next_instrument_sample_id: 1,
             instrument_sample_path_input: String::new(),
+            effect_picker_target: None,
+            effect_picker_selection: EffectPluginKind::OxideLimiter,
+            effect_editor_target: None,
             meter_l: 0.0,
             meter_r: 0.0,
             telemetry: AudioTelemetry::default(),
@@ -928,6 +937,7 @@ impl DawApp {
             playhead_frame: self.telemetry.playhead_frame,
             master_volume: self.volume,
             master_muted: self.muted,
+            master_effects: self.master_effects,
             looping: self.looping,
             playback_source: self.playback_source,
             metronome_enabled: self.metronome_enabled,
@@ -950,6 +960,7 @@ impl DawApp {
             time_signature: [self.time_sig_num, self.time_sig_den],
             master_volume: self.volume,
             master_muted: self.muted,
+            master_effects: self.master_effects,
             active_audio_clip: self.active_clip.clone(),
             tracks: self.track_strips,
             effects: self.track_effects,
@@ -1262,6 +1273,9 @@ impl DawApp {
         self.midi_part_dialog = None;
         self.plugin_picker_target = None;
         self.plugin_editor_part = None;
+        self.effect_picker_target = None;
+        self.effect_picker_selection = EffectPluginKind::OxideLimiter;
+        self.effect_editor_target = None;
         self.selected_pattern_id = project.selected_pattern_id;
         self.next_pattern_id = self
             .patterns
@@ -1272,6 +1286,7 @@ impl DawApp {
             .saturating_add(1)
             .max(1);
         self.track_effects = std::array::from_fn(|index| project.tracks[index].effects);
+        self.master_effects = project.master_effects;
         for (index, saved_track) in project.tracks.iter().enumerate() {
             let strip = &mut self.track_strips[index];
             strip.volume = saved_track.volume;
@@ -1300,6 +1315,7 @@ impl DawApp {
         self.save_settings();
         self.send_command(AudioCommand::SetVolume(self.volume));
         self.send_command(AudioCommand::Mute(self.muted));
+        self.send_command(AudioCommand::SetMasterEffects(self.master_effects));
         self.send_command(AudioCommand::SetLooping(self.looping));
         self.send_command(AudioCommand::SetPlaybackSource(self.playback_source));
         self.send_command(AudioCommand::SetBpm(self.bpm));
@@ -1757,7 +1773,8 @@ impl eframe::App for DawApp {
             if self.playing {
                 self.send_command(AudioCommand::Pause);
             } else {
-                if (self.active_view == ActiveView::PianoRoll || self.active_view == ActiveView::Pattern)
+                if (self.active_view == ActiveView::PianoRoll
+                    || self.active_view == ActiveView::Pattern)
                     && (self.editing_pattern_id.is_some() || self.selected_pattern_id.is_some())
                 {
                     if self.playback_source != PlaybackSource::Pattern {
@@ -1896,11 +1913,9 @@ impl eframe::App for DawApp {
 
         // --- CENTRAL PANEL ---
         egui::CentralPanel::default().show(ui, |ui| {
-            let app_viewport_height = ui.available_height();
-            egui::ScrollArea::both()
+            egui::ScrollArea::vertical()
                 .id_salt("main_workspace_scroll")
                 .auto_shrink([false, false])
-                .max_height(app_viewport_height)
                 .show(ui, |ui| {
             ui.add_space(3.0);
 
@@ -1918,7 +1933,8 @@ impl eframe::App for DawApp {
 
             // 1. MASTER TRANSPORT & CLOCK BAR
             ui.group(|ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                     // Play / Pause
                     let play_text = if self.playing { "⏸ Pause" } else { "▶ Play" };
                     let play_color = if self.playing {
@@ -2111,7 +2127,7 @@ impl eframe::App for DawApp {
             ui.add_space(4.0);
 
             // 2. VIEW SELECTOR TABS
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .selectable_label(
                         self.active_view == ActiveView::Arrangement,
@@ -2192,7 +2208,7 @@ impl eframe::App for DawApp {
             // 2.5 ARRANGEMENT SECTION (Phase 8: Multi-Lane Horizontal Timeline)
             if self.active_view == ActiveView::Arrangement || self.active_view == ActiveView::Split {
                 ui.group(|ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.heading("🎼 Playlist");
                         ui.separator();
 
@@ -2805,22 +2821,50 @@ impl eframe::App for DawApp {
                 let mut picker_open = true;
                 let mut apply = false;
                 let mut cancel = false;
-                egui::Window::new("Choose Instrument Plugin")
+                egui::Window::new("Choose Generative Plugin")
                     .collapsible(false)
                     .open(&mut picker_open)
                     .show(ui.ctx(), |ui| {
-                        ui.label("Choose the instrument for this MIDI pattern.");
+                        ui.horizontal(|ui| {
+                            ui.label("Category:");
+                            ui.colored_label(
+                                egui::Color32::from_rgb(100, 210, 160),
+                                "[Generative / Sound Source]",
+                            );
+                        });
+                        ui.label(
+                            egui::RichText::new("Generative plugins produce audio from MIDI patterns or sample playback.")
+                                .small()
+                                .color(egui::Color32::from_rgb(170, 180, 195)),
+                        );
+                        ui.add_space(4.0);
                         egui::ComboBox::from_id_salt("pattern_plugin_selection")
-                            .selected_text(self.plugin_picker_selection.label())
+                            .selected_text(format!(
+                                "{} [{}]",
+                                self.plugin_picker_selection.label(),
+                                self.plugin_picker_selection.category().label()
+                            ))
                             .show_ui(ui, |ui| {
                                 for plugin in PluginKind::ALL {
                                     ui.selectable_value(
                                         &mut self.plugin_picker_selection,
                                         plugin,
-                                        plugin.label(),
+                                        format!(
+                                            "{} [{}] - {}",
+                                            plugin.label(),
+                                            plugin.category().label(),
+                                            plugin.description()
+                                        ),
                                     );
                                 }
                             });
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("Looking for effects? Effect plugins (Oxide Limiter, EQ, Delay, Reverb, Compressor) are hosted on mixer track inserts and the Master Bus.")
+                                .small()
+                                .color(egui::Color32::from_rgb(140, 160, 185)),
+                        );
+                        ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             if ui.button("Use Plugin").clicked() {
                                 apply = true;
@@ -2836,6 +2880,743 @@ impl eframe::App for DawApp {
                     self.plugin_picker_target = None;
                 } else {
                     self.plugin_picker_target = Some(target);
+                }
+            }
+
+            if let Some(target_track) = self.effect_picker_target {
+                let mut picker_open = true;
+                let mut apply = false;
+                let mut cancel = false;
+
+                let target_name = if target_track >= MAX_TRACKS {
+                    "Master Bus".to_string()
+                } else {
+                    format!("Track #{} ({})", target_track + 1, self.tracks[target_track].name)
+                };
+
+                egui::Window::new("Add Effect Plugin")
+                    .collapsible(false)
+                    .resizable(false)
+                    .open(&mut picker_open)
+                    .show(ui.ctx(), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Target:");
+                            ui.strong(&target_name);
+                        });
+                        ui.add_space(4.0);
+
+                        ui.label(
+                            egui::RichText::new("Choose an effect plugin to insert into the audio processing chain.")
+                                .small()
+                                .color(egui::Color32::from_rgb(170, 180, 195)),
+                        );
+                        ui.add_space(6.0);
+
+                        egui::ComboBox::from_id_salt("mixer_effect_plugin_selection")
+                            .selected_text(self.effect_picker_selection.label())
+                            .width(280.0)
+                            .show_ui(ui, |ui| {
+                                for plugin in EffectPluginKind::ALL {
+                                    let is_oxide = plugin == EffectPluginKind::OxideLimiter;
+                                    let text = if is_oxide {
+                                        format!("⚡ {} - {}", plugin.label(), plugin.description())
+                                    } else {
+                                        format!("{} - {}", plugin.label(), plugin.description())
+                                    };
+                                    ui.selectable_value(
+                                        &mut self.effect_picker_selection,
+                                        plugin,
+                                        text,
+                                    );
+                                }
+                            });
+
+                        ui.add_space(6.0);
+
+                        ui.group(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(self.effect_picker_selection.label())
+                                        .strong()
+                                        .color(if self.effect_picker_selection == EffectPluginKind::OxideLimiter {
+                                            egui::Color32::from_rgb(255, 140, 50)
+                                        } else {
+                                            egui::Color32::WHITE
+                                        }),
+                                );
+                                if self.effect_picker_selection == EffectPluginKind::OxideLimiter {
+                                    ui.colored_label(egui::Color32::from_rgb(255, 140, 50), "[Limiter]");
+                                }
+                            });
+                            ui.label(
+                                egui::RichText::new(self.effect_picker_selection.description())
+                                    .small()
+                                    .color(egui::Color32::from_rgb(190, 200, 215)),
+                            );
+                        });
+
+                        ui.add_space(8.0);
+
+                        ui.horizontal(|ui| {
+                            let current_effects = if target_track >= MAX_TRACKS {
+                                &self.master_effects
+                            } else {
+                                &self.track_effects[target_track]
+                            };
+                            let already_added = current_effects.has_plugin(self.effect_picker_selection);
+                            let full = current_effects.added_plugins().len() >= 5;
+
+                            let can_add = !already_added && !full;
+                            let add_btn = ui.add_enabled(can_add, egui::Button::new("Add"));
+                            if add_btn.clicked() {
+                                apply = true;
+                            }
+                            if already_added {
+                                ui.label(
+                                    egui::RichText::new("(Plugin already added)")
+                                        .small()
+                                        .color(egui::Color32::from_rgb(220, 160, 50)),
+                                );
+                            } else if full {
+                                ui.label(
+                                    egui::RichText::new("(Rack is full, max 5 effects)")
+                                        .small()
+                                        .color(egui::Color32::from_rgb(220, 80, 80)),
+                                );
+                            }
+
+                            if ui.button("Cancel").clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+
+                if apply {
+                    let kind = self.effect_picker_selection;
+                    if target_track >= MAX_TRACKS {
+                        self.master_effects.add_plugin(kind);
+                        self.send_command(AudioCommand::SetMasterEffects(self.master_effects));
+                        self.mark_project_modified();
+                    } else {
+                        self.track_effects[target_track].add_plugin(kind);
+                        self.send_command(AudioCommand::SetTrackEffects {
+                            track_idx: target_track,
+                            config: self.track_effects[target_track],
+                        });
+                        self.mark_project_modified();
+                    }
+                    self.effect_picker_target = None;
+                } else if !picker_open || cancel {
+                    self.effect_picker_target = None;
+                }
+            }
+
+            // Effect Plugin Editor Window (opened by clicking/double-clicking an effect chip)
+            if let Some((target_track, plugin_kind)) = self.effect_editor_target {
+                let is_master = target_track >= MAX_TRACKS;
+                let effects_config = if is_master {
+                    &mut self.master_effects
+                } else {
+                    &mut self.track_effects[target_track]
+                };
+
+                let title = if is_master {
+                    format!("{} · Master", plugin_kind.label())
+                } else {
+                    format!("{} · Track {}", plugin_kind.label(), target_track + 1)
+                };
+
+                let icon_title = match plugin_kind {
+                    EffectPluginKind::OxideLimiter => format!("⚡ {title}"),
+                    EffectPluginKind::ParametricEq => format!("📊 {title}"),
+                    EffectPluginKind::StereoDelay => format!("🔁 {title}"),
+                    EffectPluginKind::Reverb => format!("🌊 {title}"),
+                    EffectPluginKind::Compressor => format!("🔧 {title}"),
+                };
+
+                let mut editor_open = true;
+                let mut changed = false;
+
+                egui::Window::new(icon_title)
+                    .open(&mut editor_open)
+                    .resizable(true)
+                    .default_width(340.0)
+                    .show(ui.ctx(), |ui| {
+                        match plugin_kind {
+                            EffectPluginKind::OxideLimiter => {
+                                ui.label(
+                                    egui::RichText::new("Brickwall peak limiter preventing digital clipping")
+                                        .small()
+                                        .italics()
+                                        .color(egui::Color32::from_rgb(180, 180, 190)),
+                                );
+                                ui.add_space(4.0);
+                                if ui
+                                    .checkbox(&mut effects_config.limiter.enabled, "Enabled")
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.add_space(4.0);
+                                ui.label("Threshold (dB):");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut effects_config.limiter.threshold_db,
+                                            -24.0..=0.0,
+                                        )
+                                        .suffix(" dB")
+                                        .step_by(0.1),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.label("Ceiling (dB):");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut effects_config.limiter.ceiling_db,
+                                            -12.0..=0.0,
+                                        )
+                                        .suffix(" dB")
+                                        .step_by(0.01),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.label("Release (ms):");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut effects_config.limiter.release_ms,
+                                            1.0..=1000.0,
+                                        )
+                                        .suffix(" ms")
+                                        .logarithmic(true),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.add_space(6.0);
+                                ui.label("Presets:");
+                                ui.horizontal(|ui| {
+                                    if ui.button("Default −0.1 dB").clicked() {
+                                        effects_config.limiter.threshold_db = -0.1;
+                                        effects_config.limiter.ceiling_db = -0.1;
+                                        effects_config.limiter.release_ms = 50.0;
+                                        changed = true;
+                                    }
+                                    if ui.button("Mastering −0.3 dB").clicked() {
+                                        effects_config.limiter.threshold_db = -0.3;
+                                        effects_config.limiter.ceiling_db = -0.3;
+                                        effects_config.limiter.release_ms = 80.0;
+                                        changed = true;
+                                    }
+                                    if ui.button("Aggressive −3 dB").clicked() {
+                                        effects_config.limiter.threshold_db = -3.0;
+                                        effects_config.limiter.ceiling_db = -0.1;
+                                        effects_config.limiter.release_ms = 30.0;
+                                        changed = true;
+                                    }
+                                });
+
+                                // --- Transfer Curve Graph ---
+                                ui.add_space(8.0);
+                                ui.label(
+                                    egui::RichText::new("Transfer Curve")
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(220, 220, 230)),
+                                );
+                                let graph_size = egui::vec2(300.0, 200.0);
+                                let (resp, painter) = ui.allocate_painter(
+                                    graph_size,
+                                    egui::Sense::hover(),
+                                );
+                                let rect = resp.rect;
+
+                                // Background
+                                painter.rect_filled(
+                                    rect,
+                                    4.0,
+                                    egui::Color32::from_rgb(18, 18, 24),
+                                );
+                                painter.rect_stroke(
+                                    rect,
+                                    4.0,
+                                    egui::Stroke::new(1.0, egui::Color32::from_rgb(55, 58, 68)),
+                                    egui::StrokeKind::Inside,
+                                );
+
+                                // dB range for axes: -24 dB to 0 dB
+                                let db_min: f32 = -24.0;
+                                let db_max: f32 = 0.0;
+                                let db_range = db_max - db_min;
+                                let threshold = effects_config.limiter.threshold_db;
+                                let ceiling = effects_config.limiter.ceiling_db;
+
+                                // Map dB → pixel position
+                                let pad = 4.0;
+                                let inner = egui::Rect::from_min_max(
+                                    egui::pos2(rect.left() + pad, rect.top() + pad),
+                                    egui::pos2(rect.right() - pad, rect.bottom() - pad),
+                                );
+                                let x_of = |db: f32| -> f32 {
+                                    inner.left()
+                                        + (db - db_min) / db_range * inner.width()
+                                };
+                                let y_of = |db: f32| -> f32 {
+                                    inner.bottom()
+                                        - (db - db_min) / db_range * inner.height()
+                                };
+
+                                // Grid lines every 6 dB
+                                let grid_color = egui::Color32::from_rgb(40, 42, 50);
+                                let label_color = egui::Color32::from_rgb(110, 115, 125);
+                                for &db in &[-24.0_f32, -18.0, -12.0, -6.0, 0.0] {
+                                    // Vertical grid
+                                    painter.line_segment(
+                                        [
+                                            egui::pos2(x_of(db), inner.top()),
+                                            egui::pos2(x_of(db), inner.bottom()),
+                                        ],
+                                        egui::Stroke::new(0.5, grid_color),
+                                    );
+                                    // Horizontal grid
+                                    painter.line_segment(
+                                        [
+                                            egui::pos2(inner.left(), y_of(db)),
+                                            egui::pos2(inner.right(), y_of(db)),
+                                        ],
+                                        egui::Stroke::new(0.5, grid_color),
+                                    );
+                                    // Axis labels
+                                    painter.text(
+                                        egui::pos2(x_of(db), inner.bottom() + 2.0),
+                                        egui::Align2::CENTER_TOP,
+                                        format!("{db:.0}"),
+                                        egui::FontId::proportional(9.0),
+                                        label_color,
+                                    );
+                                    painter.text(
+                                        egui::pos2(inner.left() - 2.0, y_of(db)),
+                                        egui::Align2::RIGHT_CENTER,
+                                        format!("{db:.0}"),
+                                        egui::FontId::proportional(9.0),
+                                        label_color,
+                                    );
+                                }
+
+                                // Unity (1:1) line — dashed appearance via short segments
+                                let unity_color = egui::Color32::from_rgb(60, 65, 75);
+                                painter.line_segment(
+                                    [
+                                        egui::pos2(x_of(db_min), y_of(db_min)),
+                                        egui::pos2(x_of(db_max), y_of(db_max)),
+                                    ],
+                                    egui::Stroke::new(1.0, unity_color),
+                                );
+
+                                // Threshold vertical marker
+                                let thresh_color = egui::Color32::from_rgb(255, 190, 50);
+                                painter.line_segment(
+                                    [
+                                        egui::pos2(x_of(threshold), inner.top()),
+                                        egui::pos2(x_of(threshold), inner.bottom()),
+                                    ],
+                                    egui::Stroke::new(1.0, thresh_color),
+                                );
+                                painter.text(
+                                    egui::pos2(x_of(threshold) + 3.0, inner.top() + 2.0),
+                                    egui::Align2::LEFT_TOP,
+                                    "Thresh",
+                                    egui::FontId::proportional(9.0),
+                                    thresh_color,
+                                );
+
+                                // Ceiling horizontal marker
+                                let ceil_color = egui::Color32::from_rgb(255, 80, 60);
+                                painter.line_segment(
+                                    [
+                                        egui::pos2(inner.left(), y_of(ceiling)),
+                                        egui::pos2(inner.right(), y_of(ceiling)),
+                                    ],
+                                    egui::Stroke::new(1.0, ceil_color),
+                                );
+                                painter.text(
+                                    egui::pos2(inner.right() - 2.0, y_of(ceiling) - 12.0),
+                                    egui::Align2::RIGHT_TOP,
+                                    "Ceiling",
+                                    egui::FontId::proportional(9.0),
+                                    ceil_color,
+                                );
+
+                                // Transfer curve: 1:1 up to threshold, then flat at ceiling
+                                let curve_color = egui::Color32::from_rgb(80, 220, 170);
+                                let curve_width = 2.5;
+
+                                // Segment 1: db_min → threshold (unity pass-through)
+                                let seg1_start = egui::pos2(
+                                    x_of(db_min),
+                                    y_of(db_min),
+                                );
+                                let seg1_end = egui::pos2(
+                                    x_of(threshold),
+                                    y_of(threshold),
+                                );
+                                painter.line_segment(
+                                    [seg1_start, seg1_end],
+                                    egui::Stroke::new(curve_width, curve_color),
+                                );
+
+                                // Segment 2: threshold → 0 dB (clamped at ceiling)
+                                let seg2_start = egui::pos2(
+                                    x_of(threshold),
+                                    y_of(ceiling),
+                                );
+                                let seg2_end = egui::pos2(
+                                    x_of(db_max),
+                                    y_of(ceiling),
+                                );
+                                painter.line_segment(
+                                    [seg2_start, seg2_end],
+                                    egui::Stroke::new(curve_width, curve_color),
+                                );
+
+                                // Connecting vertical at threshold (from threshold output to ceiling)
+                                // This shows the "knee" transition
+                                if (threshold - ceiling).abs() > 0.01 {
+                                    let knee_points: Vec<egui::Pos2> = (0..=20)
+                                        .map(|i| {
+                                            let t = i as f32 / 20.0;
+                                            let in_db = threshold;
+                                            let out_from = threshold;
+                                            let out_to = ceiling;
+                                            let out_db = out_from + (out_to - out_from) * t;
+                                            egui::pos2(x_of(in_db), y_of(out_db))
+                                        })
+                                        .collect();
+                                    for w in knee_points.windows(2) {
+                                        painter.line_segment(
+                                            [w[0], w[1]],
+                                            egui::Stroke::new(curve_width, curve_color),
+                                        );
+                                    }
+                                }
+
+                                // Gain-reduction shaded region between unity and curve above threshold
+                                let fill_color = egui::Color32::from_rgba_premultiplied(
+                                    230, 70, 40, 25,
+                                );
+                                let steps = 60_u32;
+                                for i in 0..steps {
+                                    let t0 = i as f32 / steps as f32;
+                                    let t1 = (i + 1) as f32 / steps as f32;
+                                    let in0 = threshold + (db_max - threshold) * t0;
+                                    let in1 = threshold + (db_max - threshold) * t1;
+                                    // unity output
+                                    let unity0 = in0;
+                                    let unity1 = in1;
+                                    // limited output
+                                    let lim = ceiling;
+                                    if unity0 > lim {
+                                        let quad = [
+                                            egui::pos2(x_of(in0), y_of(unity0)),
+                                            egui::pos2(x_of(in1), y_of(unity1)),
+                                            egui::pos2(x_of(in1), y_of(lim)),
+                                            egui::pos2(x_of(in0), y_of(lim)),
+                                        ];
+                                        // Draw as two triangles
+                                        let mesh = egui::Mesh {
+                                            indices: vec![0, 1, 2, 0, 2, 3],
+                                            vertices: quad
+                                                .iter()
+                                                .map(|p| egui::epaint::Vertex {
+                                                    pos: *p,
+                                                    uv: egui::epaint::WHITE_UV,
+                                                    color: fill_color,
+                                                })
+                                                .collect(),
+                                            texture_id: egui::TextureId::default(),
+                                        };
+                                        painter.add(egui::Shape::mesh(mesh));
+                                    }
+                                }
+
+                                // Axis titles
+                                painter.text(
+                                    egui::pos2(
+                                        inner.center().x,
+                                        rect.bottom() - 1.0,
+                                    ),
+                                    egui::Align2::CENTER_BOTTOM,
+                                    "Input (dB)",
+                                    egui::FontId::proportional(10.0),
+                                    egui::Color32::from_rgb(140, 145, 155),
+                                );
+                                painter.text(
+                                    egui::pos2(rect.left() + 1.0, inner.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    "Out",
+                                    egui::FontId::proportional(10.0),
+                                    egui::Color32::from_rgb(140, 145, 155),
+                                );
+                            }
+                            EffectPluginKind::ParametricEq => {
+                                ui.label(
+                                    egui::RichText::new("Parametric peaking equalizer")
+                                        .small()
+                                        .italics()
+                                        .color(egui::Color32::from_rgb(180, 180, 190)),
+                                );
+                                ui.add_space(4.0);
+                                if ui
+                                    .checkbox(&mut effects_config.eq.enabled, "Enabled")
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.add_space(4.0);
+                                ui.label("Frequency (Hz):");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut effects_config.eq.frequency_hz,
+                                            20.0..=20000.0,
+                                        )
+                                        .suffix(" Hz")
+                                        .logarithmic(true),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.label("Gain (dB):");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut effects_config.eq.gain_db,
+                                            -18.0..=18.0,
+                                        )
+                                        .suffix(" dB")
+                                        .step_by(0.1),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.label("Q:");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut effects_config.eq.q, 0.1..=10.0)
+                                            .logarithmic(true),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                            EffectPluginKind::StereoDelay => {
+                                ui.label(
+                                    egui::RichText::new("Stereo ping-pong delay")
+                                        .small()
+                                        .italics()
+                                        .color(egui::Color32::from_rgb(180, 180, 190)),
+                                );
+                                ui.add_space(4.0);
+                                if ui
+                                    .checkbox(&mut effects_config.delay.enabled, "Enabled")
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.add_space(4.0);
+                                ui.label("Time (ms):");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut effects_config.delay.time_ms,
+                                            1.0..=2000.0,
+                                        )
+                                        .suffix(" ms")
+                                        .logarithmic(true),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.label("Feedback:");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut effects_config.delay.feedback,
+                                            0.0..=0.92,
+                                        )
+                                        .step_by(0.01),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.label("Mix:");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut effects_config.delay.mix,
+                                            0.0..=1.0,
+                                        )
+                                        .step_by(0.01),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                            EffectPluginKind::Reverb => {
+                                ui.label(
+                                    egui::RichText::new("Algorithmic stereo room reverberator")
+                                        .small()
+                                        .italics()
+                                        .color(egui::Color32::from_rgb(180, 180, 190)),
+                                );
+                                ui.add_space(4.0);
+                                if ui
+                                    .checkbox(&mut effects_config.reverb.enabled, "Enabled")
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.add_space(4.0);
+                                ui.label("Room Size:");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut effects_config.reverb.room_size,
+                                            0.1..=0.95,
+                                        )
+                                        .step_by(0.01),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.label("Mix:");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut effects_config.reverb.mix,
+                                            0.0..=1.0,
+                                        )
+                                        .step_by(0.01),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                            EffectPluginKind::Compressor => {
+                                ui.label(
+                                    egui::RichText::new("Downward dynamic range compressor")
+                                        .small()
+                                        .italics()
+                                        .color(egui::Color32::from_rgb(180, 180, 190)),
+                                );
+                                ui.add_space(4.0);
+                                if ui
+                                    .checkbox(&mut effects_config.compressor.enabled, "Enabled")
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.add_space(4.0);
+                                ui.label("Threshold (dB):");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut effects_config.compressor.threshold_db,
+                                            -60.0..=0.0,
+                                        )
+                                        .suffix(" dB"),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.label("Ratio:");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut effects_config.compressor.ratio,
+                                            1.0..=20.0,
+                                        )
+                                        .step_by(0.1),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.label("Attack (ms):");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut effects_config.compressor.attack_ms,
+                                            0.1..=200.0,
+                                        )
+                                        .suffix(" ms")
+                                        .logarithmic(true),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.label("Release (ms):");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut effects_config.compressor.release_ms,
+                                            5.0..=2000.0,
+                                        )
+                                        .suffix(" ms")
+                                        .logarithmic(true),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.label("Makeup Gain (dB):");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut effects_config.compressor.makeup_db,
+                                            0.0..=24.0,
+                                        )
+                                        .suffix(" dB")
+                                        .step_by(0.1),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    });
+
+                if changed {
+                    if is_master {
+                        self.send_command(AudioCommand::SetMasterEffects(self.master_effects));
+                    } else {
+                        self.send_command(AudioCommand::SetTrackEffects {
+                            track_idx: target_track,
+                            config: self.track_effects[target_track],
+                        });
+                    }
+                    self.mark_project_modified();
+                }
+
+                if !editor_open {
+                    self.effect_editor_target = None;
                 }
             }
 
@@ -3036,7 +3817,7 @@ impl eframe::App for DawApp {
                 ui.group(|ui| {
                     let mut active_clip_changed = false;
                     // MIDI Toolbar
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let editor_title = self
                             .editing_pattern_id
                             .and_then(|id| self.patterns.iter().find(|pattern| pattern.id == id))
@@ -3270,6 +4051,7 @@ impl eframe::App for DawApp {
                         &self.tracks,
                         &mut self.track_strips,
                         &mut self.track_effects,
+                        &mut self.master_effects,
                         &mut self.volume,
                         self.meter_l,
                         self.meter_r,
@@ -3341,6 +4123,10 @@ impl eframe::App for DawApp {
                             self.mark_project_modified();
                         }
                     }
+                    if let Some(config) = action.master_effects_changed {
+                        self.send_command(AudioCommand::SetMasterEffects(config));
+                        self.mark_project_modified();
+                    }
                     if let Some(m_vol) = action.master_volume_changed {
                         self.send_command(AudioCommand::SetVolume(m_vol));
                         self.persist_settings();
@@ -3348,6 +4134,13 @@ impl eframe::App for DawApp {
                     if let Some(m_muted) = action.master_mute_toggled {
                         self.send_command(AudioCommand::Mute(m_muted));
                         self.mark_project_modified();
+                    }
+                    if let Some(target) = action.open_effects_for_track {
+                        self.effect_picker_target = Some(target);
+                        self.effect_picker_selection = EffectPluginKind::OxideLimiter;
+                    }
+                    if let Some(target) = action.open_effect_editor {
+                        self.effect_editor_target = Some(target);
                     }
                 });
 
