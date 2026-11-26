@@ -43,6 +43,9 @@ pub struct AudioProcessor {
     pub track_strips: [TrackChannelStrip; MAX_TRACKS],
     track_effects: [TrackEffects; MAX_TRACKS],
     master_effects: TrackEffects,
+    eq_spectrum_filters: [crate::audio::effects::BiquadCoefficients; 8],
+    eq_spectrum_states: [crate::audio::effects::BiquadState; 8],
+    eq_spectrum_peaks: [f32; 8],
 
     // Multi-Lane Arrangement State (Phase 8)
     playlist_arrangement: Option<Arc<Arrangement>>,
@@ -105,6 +108,14 @@ impl AudioProcessor {
             }),
             track_effects: std::array::from_fn(|_| TrackEffects::new(sample_rate)),
             master_effects: TrackEffects::new(sample_rate),
+            eq_spectrum_filters: {
+                const CENTER_FREQS: [f32; 8] = [60.0, 120.0, 250.0, 500.0, 1000.0, 2500.0, 6000.0, 12000.0];
+                std::array::from_fn(|i| {
+                    crate::audio::effects::BiquadCoefficients::peaking(sample_rate, CENTER_FREQS[i], 0.0, 2.0)
+                })
+            },
+            eq_spectrum_states: std::array::from_fn(|_| crate::audio::effects::BiquadState::default()),
+            eq_spectrum_peaks: [0.0; 8],
 
             playlist_arrangement: None,
             pattern_arrangement: None,
@@ -483,6 +494,16 @@ impl AudioProcessor {
                     peak_r = abs_r;
                 }
 
+                // Real-time EQ activity analyzer
+                let mono_signal = (out_l + out_r) * 0.5;
+                for b in 0..8 {
+                    let band_sample = self.eq_spectrum_states[b].process(mono_signal, self.eq_spectrum_filters[b]);
+                    let abs_b = band_sample.abs();
+                    if abs_b > self.eq_spectrum_peaks[b] {
+                        self.eq_spectrum_peaks[b] = abs_b;
+                    }
+                }
+
                 if frame.len() >= 2 {
                     frame[0] = out_l;
                     frame[1] = out_r;
@@ -516,11 +537,15 @@ impl AudioProcessor {
                     self.track_strips[index].peak_r,
                 )
             }),
+            eq_spectrum: self.eq_spectrum_peaks,
         };
 
-        // Reset per-track peak accumulators for next buffer
+        // Reset per-track peak accumulators and eq spectrum peaks for next buffer
         for strip in &mut self.track_strips {
             strip.reset_peaks();
+        }
+        for peak in &mut self.eq_spectrum_peaks {
+            *peak *= 0.5;
         }
 
         let _ = self.telemetry_producer.push(telemetry);
