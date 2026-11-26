@@ -51,7 +51,7 @@ impl EffectPluginKind {
                 "Brickwall peak limiter preventing digital clipping with fast attack and smooth release"
             }
             Self::ParametricEq => {
-                "Parametric peaking equalizer for frequency balancing and tone sculpting"
+                "8-band parametric biquad equalizer with real-time response curve and filter controls"
             }
             Self::StereoDelay => "Stereo ping-pong delay with feedback decay and wet/dry mix",
             Self::Reverb => "Comb-filter algorithmic stereo room reverberator",
@@ -81,12 +81,109 @@ impl Default for OxideLimiterConfig {
     }
 }
 
+pub const NUM_EQ_BANDS: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum EqBandType {
+    LowShelf,
+    #[default]
+    Peak,
+    HighShelf,
+}
+
+impl EqBandType {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LowShelf => "Low Shelf",
+            Self::Peak => "Peak / Bell",
+            Self::HighShelf => "High Shelf",
+        }
+    }
+
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::LowShelf => "⎽",
+            Self::Peak => "⋀",
+            Self::HighShelf => "⎺",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct EqConfig {
+pub struct EqBandConfig {
     pub enabled: bool,
+    pub band_type: EqBandType,
     pub frequency_hz: f32,
     pub gain_db: f32,
     pub q: f32,
+}
+
+impl Default for EqBandConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            band_type: EqBandType::Peak,
+            frequency_hz: 1000.0,
+            gain_db: 0.0,
+            q: 0.707,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct EqConfig {
+    pub enabled: bool,
+    #[serde(default = "default_eq_frequency")]
+    pub frequency_hz: f32,
+    #[serde(default = "default_eq_gain")]
+    pub gain_db: f32,
+    #[serde(default = "default_eq_q")]
+    pub q: f32,
+    #[serde(default = "default_eq_bands")]
+    pub bands: [EqBandConfig; NUM_EQ_BANDS],
+}
+
+fn default_eq_frequency() -> f32 {
+    1000.0
+}
+
+fn default_eq_gain() -> f32 {
+    0.0
+}
+
+fn default_eq_q() -> f32 {
+    0.707
+}
+
+pub fn default_eq_bands() -> [EqBandConfig; NUM_EQ_BANDS] {
+    const DEFAULT_FREQS: [f32; NUM_EQ_BANDS] = [
+        60.0,    // Band 1: Sub / Low
+        120.0,   // Band 2: Bass
+        250.0,   // Band 3: Low Mid
+        500.0,   // Band 4: Mid
+        1000.0,  // Band 5: Center Mid
+        2500.0,  // Band 6: High Mid
+        6000.0,  // Band 7: Presence
+        12000.0, // Band 8: Treble / Air
+    ];
+
+    let mut bands = [EqBandConfig::default(); NUM_EQ_BANDS];
+    for (i, &freq) in DEFAULT_FREQS.iter().enumerate() {
+        bands[i] = EqBandConfig {
+            enabled: true,
+            band_type: if i == 0 {
+                EqBandType::LowShelf
+            } else if i == NUM_EQ_BANDS - 1 {
+                EqBandType::HighShelf
+            } else {
+                EqBandType::Peak
+            },
+            frequency_hz: freq,
+            gain_db: 0.0,
+            q: 0.707,
+        };
+    }
+    bands
 }
 
 impl Default for EqConfig {
@@ -96,6 +193,7 @@ impl Default for EqConfig {
             frequency_hz: 1000.0,
             gain_db: 0.0,
             q: 0.707,
+            bands: default_eq_bands(),
         }
     }
 }
@@ -174,12 +272,20 @@ pub struct TrackEffectsConfig {
 impl TrackEffectsConfig {
     pub fn sanitized(self, sample_rate: f32) -> Self {
         let max_frequency = (sample_rate * 0.45).max(20.0);
+        let mut sanitized_bands = self.eq.bands;
+        for band in &mut sanitized_bands {
+            band.frequency_hz = bounded(band.frequency_hz, 1000.0, 20.0, max_frequency);
+            band.gain_db = bounded(band.gain_db, 0.0, -18.0, 18.0);
+            band.q = bounded(band.q, 0.707, 0.1, 10.0);
+        }
+
         Self {
             eq: EqConfig {
                 enabled: self.eq.enabled,
                 frequency_hz: bounded(self.eq.frequency_hz, 1000.0, 20.0, max_frequency),
                 gain_db: bounded(self.eq.gain_db, 0.0, -18.0, 18.0),
                 q: bounded(self.eq.q, 0.707, 0.1, 10.0),
+                bands: sanitized_bands,
             },
             delay: DelayConfig {
                 enabled: self.delay.enabled,
@@ -286,22 +392,35 @@ fn bounded(value: f32, fallback: f32, min: f32, max: f32) -> f32 {
     }
 }
 
-#[derive(Clone, Copy)]
-struct BiquadCoefficients {
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BiquadCoefficients {
+    pub b0: f32,
+    pub b1: f32,
+    pub b2: f32,
+    pub a1: f32,
+    pub a2: f32,
 }
 
 impl BiquadCoefficients {
-    fn peaking_eq(sample_rate: f32, config: EqConfig) -> Self {
-        let omega = 2.0 * PI * config.frequency_hz / sample_rate;
+    pub fn identity() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+        }
+    }
+
+    pub fn peaking(sample_rate: f32, frequency_hz: f32, gain_db: f32, q: f32) -> Self {
+        let max_freq = (sample_rate * 0.49).min(20_000.0);
+        let freq = frequency_hz.clamp(20.0, max_freq);
+        let q = q.clamp(0.1, 10.0);
+        let omega = 2.0 * PI * freq / sample_rate;
         let sin = omega.sin();
         let cos = omega.cos();
-        let alpha = sin / (2.0 * config.q);
-        let amplitude = 10.0_f32.powf(config.gain_db / 40.0);
+        let alpha = sin / (2.0 * q);
+        let amplitude = 10.0_f32.powf(gain_db / 40.0);
         let a0 = 1.0 + alpha / amplitude;
 
         Self {
@@ -312,17 +431,103 @@ impl BiquadCoefficients {
             a2: (1.0 - alpha / amplitude) / a0,
         }
     }
+
+    pub fn low_shelf(sample_rate: f32, frequency_hz: f32, gain_db: f32, q: f32) -> Self {
+        let max_freq = (sample_rate * 0.49).min(20_000.0);
+        let freq = frequency_hz.clamp(20.0, max_freq);
+        let q = q.clamp(0.1, 10.0);
+        let omega = 2.0 * PI * freq / sample_rate;
+        let sin = omega.sin();
+        let cos = omega.cos();
+        let a = 10.0_f32.powf(gain_db / 40.0);
+        let alpha = sin / (2.0 * q);
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+
+        let a0 = (a + 1.0) + (a - 1.0) * cos + two_sqrt_a_alpha;
+        let b0 = a * ((a + 1.0) - (a - 1.0) * cos + two_sqrt_a_alpha);
+        let b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cos);
+        let b2 = a * ((a + 1.0) - (a - 1.0) * cos - two_sqrt_a_alpha);
+        let a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cos);
+        let a2 = (a + 1.0) + (a - 1.0) * cos - two_sqrt_a_alpha;
+
+        Self {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
+        }
+    }
+
+    pub fn high_shelf(sample_rate: f32, frequency_hz: f32, gain_db: f32, q: f32) -> Self {
+        let max_freq = (sample_rate * 0.49).min(20_000.0);
+        let freq = frequency_hz.clamp(20.0, max_freq);
+        let q = q.clamp(0.1, 10.0);
+        let omega = 2.0 * PI * freq / sample_rate;
+        let sin = omega.sin();
+        let cos = omega.cos();
+        let a = 10.0_f32.powf(gain_db / 40.0);
+        let alpha = sin / (2.0 * q);
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+
+        let a0 = (a + 1.0) - (a - 1.0) * cos + two_sqrt_a_alpha;
+        let b0 = a * ((a + 1.0) + (a - 1.0) * cos + two_sqrt_a_alpha);
+        let b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cos);
+        let b2 = a * ((a + 1.0) + (a - 1.0) * cos - two_sqrt_a_alpha);
+        let a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cos);
+        let a2 = (a + 1.0) - (a - 1.0) * cos - two_sqrt_a_alpha;
+
+        Self {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
+        }
+    }
+
+    pub fn from_band(sample_rate: f32, band: EqBandConfig) -> Self {
+        if !band.enabled || band.gain_db.abs() < 1e-4 {
+            return Self::identity();
+        }
+        match band.band_type {
+            EqBandType::LowShelf => Self::low_shelf(sample_rate, band.frequency_hz, band.gain_db, band.q),
+            EqBandType::Peak => Self::peaking(sample_rate, band.frequency_hz, band.gain_db, band.q),
+            EqBandType::HighShelf => Self::high_shelf(sample_rate, band.frequency_hz, band.gain_db, band.q),
+        }
+    }
+
+    pub fn magnitude_at(&self, freq_hz: f32, sample_rate: f32) -> f32 {
+        let omega = 2.0 * PI * freq_hz / sample_rate;
+        let cos1 = omega.cos();
+        let sin1 = omega.sin();
+        let cos2 = (2.0 * omega).cos();
+        let sin2 = (2.0 * omega).sin();
+
+        let num_r = self.b0 + self.b1 * cos1 + self.b2 * cos2;
+        let num_i = -self.b1 * sin1 - self.b2 * sin2;
+        let den_r = 1.0 + self.a1 * cos1 + self.a2 * cos2;
+        let den_i = -self.a1 * sin1 - self.a2 * sin2;
+
+        let num_mag_sq = num_r * num_r + num_i * num_i;
+        let den_mag_sq = den_r * den_r + den_i * den_i;
+        if den_mag_sq > 1e-12 {
+            (num_mag_sq / den_mag_sq).sqrt()
+        } else {
+            1.0
+        }
+    }
 }
 
-#[derive(Default)]
-struct BiquadState {
-    z1: f32,
-    z2: f32,
+#[derive(Default, Clone, Copy)]
+pub struct BiquadState {
+    pub z1: f32,
+    pub z2: f32,
 }
 
 impl BiquadState {
     #[inline]
-    fn process(&mut self, input: f32, coefficients: BiquadCoefficients) -> f32 {
+    pub fn process(&mut self, input: f32, coefficients: BiquadCoefficients) -> f32 {
         let output = coefficients.b0 * input + self.z1;
         self.z1 = coefficients.b1 * input - coefficients.a1 * output + self.z2;
         self.z2 = coefficients.b2 * input - coefficients.a2 * output;
@@ -541,9 +746,9 @@ impl OxideLimiter {
 
 pub struct TrackEffects {
     config: TrackEffectsConfig,
-    eq_coefficients: BiquadCoefficients,
-    eq_left: BiquadState,
-    eq_right: BiquadState,
+    eq_coefficients: [BiquadCoefficients; NUM_EQ_BANDS],
+    eq_left: [BiquadState; NUM_EQ_BANDS],
+    eq_right: [BiquadState; NUM_EQ_BANDS],
     delay: StereoDelay,
     reverb: StereoReverb,
     compressor: Compressor,
@@ -553,11 +758,14 @@ pub struct TrackEffects {
 impl TrackEffects {
     pub fn new(sample_rate: f32) -> Self {
         let config = TrackEffectsConfig::default().sanitized(sample_rate);
+        let eq_coefficients = std::array::from_fn(|i| {
+            BiquadCoefficients::from_band(sample_rate, config.eq.bands[i])
+        });
         Self {
             config,
-            eq_coefficients: BiquadCoefficients::peaking_eq(sample_rate, config.eq),
-            eq_left: BiquadState::default(),
-            eq_right: BiquadState::default(),
+            eq_coefficients,
+            eq_left: std::array::from_fn(|_| BiquadState::default()),
+            eq_right: std::array::from_fn(|_| BiquadState::default()),
             delay: StereoDelay::new(sample_rate),
             reverb: StereoReverb::new(sample_rate),
             compressor: Compressor::new(sample_rate),
@@ -567,19 +775,22 @@ impl TrackEffects {
 
     pub fn set_config(&mut self, config: TrackEffectsConfig, sample_rate: f32) {
         self.config = config.sanitized(sample_rate);
-        self.eq_coefficients = BiquadCoefficients::peaking_eq(sample_rate, self.config.eq);
+        for i in 0..NUM_EQ_BANDS {
+            self.eq_coefficients[i] = BiquadCoefficients::from_band(sample_rate, self.config.eq.bands[i]);
+        }
     }
 
     #[inline]
     pub fn process_sample(&mut self, left: f32, right: f32) -> (f32, f32) {
-        let (left, right) = if self.config.eq.enabled {
-            (
-                self.eq_left.process(left, self.eq_coefficients),
-                self.eq_right.process(right, self.eq_coefficients),
-            )
-        } else {
-            (left, right)
-        };
+        let (mut left, mut right) = (left, right);
+        if self.config.eq.enabled {
+            for i in 0..NUM_EQ_BANDS {
+                if self.config.eq.bands[i].enabled {
+                    left = self.eq_left[i].process(left, self.eq_coefficients[i]);
+                    right = self.eq_right[i].process(right, self.eq_coefficients[i]);
+                }
+            }
+        }
         let (left, right) = if self.config.compressor.enabled {
             self.compressor.process(left, right, self.config.compressor)
         } else {
@@ -659,6 +870,7 @@ mod tests {
                 frequency_hz: f32::NAN,
                 gain_db: 100.0,
                 q: 0.0,
+                ..EqConfig::default()
             },
             delay: DelayConfig {
                 enabled: true,
@@ -736,14 +948,19 @@ mod tests {
     fn eq_boosts_its_center_frequency() {
         let sample_rate = 48_000.0;
         let mut effects = TrackEffects::new(sample_rate);
+        let mut eq_config = EqConfig {
+            enabled: true,
+            frequency_hz: 1000.0,
+            gain_db: 12.0,
+            ..EqConfig::default()
+        };
+        // Ensure band 4 (1000 Hz) has 12dB boost
+        eq_config.bands[4].gain_db = 12.0;
+        eq_config.bands[4].enabled = true;
+
         effects.set_config(
             TrackEffectsConfig {
-                eq: EqConfig {
-                    enabled: true,
-                    frequency_hz: 1000.0,
-                    gain_db: 12.0,
-                    ..EqConfig::default()
-                },
+                eq: eq_config,
                 ..TrackEffectsConfig::default()
             },
             sample_rate,
@@ -967,5 +1184,139 @@ mod tests {
             assert!(!config.has_plugin(kind));
             assert!(!config.is_plugin_enabled(kind));
         }
+    }
+
+    #[test]
+    fn biquad_filters_are_stable_and_finite() {
+        let sample_rate = 48_000.0;
+        let test_bands = [
+            EqBandConfig {
+                enabled: true,
+                band_type: EqBandType::LowShelf,
+                frequency_hz: 80.0,
+                gain_db: 12.0,
+                q: 0.707,
+            },
+            EqBandConfig {
+                enabled: true,
+                band_type: EqBandType::LowShelf,
+                frequency_hz: 80.0,
+                gain_db: -12.0,
+                q: 0.707,
+            },
+            EqBandConfig {
+                enabled: true,
+                band_type: EqBandType::Peak,
+                frequency_hz: 1000.0,
+                gain_db: 18.0,
+                q: 5.0,
+            },
+            EqBandConfig {
+                enabled: true,
+                band_type: EqBandType::Peak,
+                frequency_hz: 1000.0,
+                gain_db: -18.0,
+                q: 5.0,
+            },
+            EqBandConfig {
+                enabled: true,
+                band_type: EqBandType::HighShelf,
+                frequency_hz: 10000.0,
+                gain_db: 12.0,
+                q: 0.707,
+            },
+            EqBandConfig {
+                enabled: true,
+                band_type: EqBandType::HighShelf,
+                frequency_hz: 10000.0,
+                gain_db: -12.0,
+                q: 0.707,
+            },
+        ];
+
+        for band in test_bands {
+            let coeffs = BiquadCoefficients::from_band(sample_rate, band);
+            // Stability check: poles must lie strictly inside the unit circle
+            // For biquad denominator 1 + a1*z^-1 + a2*z^-2, Jury/Schur-Cohn stability requires:
+            // |a2| < 1, 1 + a1 + a2 > 0, 1 - a1 + a2 > 0
+            assert!(coeffs.a2.abs() < 1.0, "Pole outside unit circle: a2 = {}", coeffs.a2);
+            assert!(1.0 + coeffs.a1 + coeffs.a2 > 0.0, "Stability criterion failed: 1 + a1 + a2 <= 0");
+            assert!(1.0 - coeffs.a1 + coeffs.a2 > 0.0, "Stability criterion failed: 1 - a1 + a2 <= 0");
+
+            // Process impulse through filter and verify finite bounded decay
+            let mut state = BiquadState::default();
+            let mut max_output = 0.0f32;
+            for n in 0..2000 {
+                let input = if n == 0 { 1.0 } else { 0.0 };
+                let out = state.process(input, coeffs);
+                assert!(out.is_finite(), "Output was non-finite on step {}", n);
+                max_output = max_output.max(out.abs());
+            }
+            assert!(max_output > 0.0 && max_output < 50.0);
+            // State should decay to near-zero
+            assert!(state.z1.abs() < 1e-4);
+            assert!(state.z2.abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn biquad_frequency_responses_match_expected_curves() {
+        let sample_rate = 48_000.0;
+
+        // 1. Low Shelf: +6 dB boost at DC, 0 dB at Nyquist
+        let ls = BiquadCoefficients::low_shelf(sample_rate, 200.0, 6.0, 0.707);
+        let ls_dc_mag = ls.magnitude_at(1.0, sample_rate);
+        let ls_nyq_mag = ls.magnitude_at(sample_rate * 0.499, sample_rate);
+        let ls_dc_db = 20.0 * ls_dc_mag.log10();
+        let ls_nyq_db = 20.0 * ls_nyq_mag.log10();
+        assert!((ls_dc_db - 6.0).abs() < 0.2, "Low shelf DC gain was {} dB, expected ~6 dB", ls_dc_db);
+        assert!(ls_nyq_db.abs() < 0.2, "Low shelf Nyquist gain was {} dB, expected ~0 dB", ls_nyq_db);
+
+        // 2. High Shelf: 0 dB at DC, +6 dB at Nyquist
+        let hs = BiquadCoefficients::high_shelf(sample_rate, 4000.0, 6.0, 0.707);
+        let hs_dc_mag = hs.magnitude_at(1.0, sample_rate);
+        let hs_nyq_mag = hs.magnitude_at(sample_rate * 0.499, sample_rate);
+        let hs_dc_db = 20.0 * hs_dc_mag.log10();
+        let hs_nyq_db = 20.0 * hs_nyq_mag.log10();
+        assert!(hs_dc_db.abs() < 0.2, "High shelf DC gain was {} dB, expected ~0 dB", hs_dc_db);
+        assert!((hs_nyq_db - 6.0).abs() < 0.2, "High shelf Nyquist gain was {} dB, expected ~6 dB", hs_nyq_db);
+
+        // 3. Peaking: +10 dB at 1000 Hz center frequency, ~0 dB far away
+        let pk = BiquadCoefficients::peaking(sample_rate, 1000.0, 10.0, 2.0);
+        let pk_center_mag = pk.magnitude_at(1000.0, sample_rate);
+        let pk_far_mag = pk.magnitude_at(50.0, sample_rate);
+        let pk_center_db = 20.0 * pk_center_mag.log10();
+        let pk_far_db = 20.0 * pk_far_mag.log10();
+        assert!((pk_center_db - 10.0).abs() < 0.1, "Peaking center gain was {} dB, expected 10 dB", pk_center_db);
+        assert!(pk_far_db.abs() < 0.5, "Peaking far gain was {} dB, expected ~0 dB", pk_far_db);
+    }
+
+    #[test]
+    fn eq_config_roundtrips_serialization() {
+        let mut eq = EqConfig::default();
+        eq.enabled = true;
+        eq.bands[0].band_type = EqBandType::LowShelf;
+        eq.bands[0].frequency_hz = 75.0;
+        eq.bands[0].gain_db = 4.5;
+        eq.bands[0].q = 0.8;
+        eq.bands[7].band_type = EqBandType::HighShelf;
+        eq.bands[7].frequency_hz = 14000.0;
+        eq.bands[7].gain_db = -3.0;
+
+        let json = serde_json::to_string(&eq).expect("Failed to serialize EqConfig");
+        let deserialized: EqConfig = serde_json::from_str(&json).expect("Failed to deserialize EqConfig");
+        assert_eq!(eq, deserialized);
+    }
+
+    #[test]
+    fn legacy_eq_config_without_bands_deserializes_gracefully() {
+        // Old JSON without `bands` field
+        let legacy_json = r#"{"enabled":true,"frequency_hz":1200.0,"gain_db":3.5,"q":1.2}"#;
+        let deserialized: EqConfig = serde_json::from_str(legacy_json).expect("Failed to deserialize legacy EqConfig");
+        assert!(deserialized.enabled);
+        assert_eq!(deserialized.frequency_hz, 1200.0);
+        assert_eq!(deserialized.gain_db, 3.5);
+        assert_eq!(deserialized.q, 1.2);
+        assert_eq!(deserialized.bands.len(), NUM_EQ_BANDS);
     }
 }

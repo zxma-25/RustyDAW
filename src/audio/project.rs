@@ -885,7 +885,7 @@ fn validate_document(document: &ProjectDocument) -> Result<(), String> {
 }
 
 fn valid_effects(effects: TrackEffectsConfig) -> bool {
-    let ranges = [
+    let mut ranges = vec![
         (effects.eq.frequency_hz, 20.0, 20_000.0),
         (effects.eq.gain_db, -18.0, 18.0),
         (effects.eq.q, 0.1, 10.0),
@@ -903,6 +903,11 @@ fn valid_effects(effects: TrackEffectsConfig) -> bool {
         (effects.limiter.threshold_db, -24.0, 0.0),
         (effects.limiter.release_ms, 1.0, 1000.0),
     ];
+    for band in &effects.eq.bands {
+        ranges.push((band.frequency_hz, 20.0, 20_000.0));
+        ranges.push((band.gain_db, -18.0, 18.0));
+        ranges.push((band.q, 0.1, 10.0));
+    }
     ranges
         .iter()
         .all(|(value, min, max)| value.is_finite() && (*min..=*max).contains(value))

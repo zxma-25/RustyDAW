@@ -215,6 +215,7 @@ pub struct DawApp {
     effect_picker_target: Option<usize>,
     effect_picker_selection: EffectPluginKind,
     effect_editor_target: Option<(usize, EffectPluginKind)>,
+    eq_active_band: usize,
 
     // Metering & Telemetry
     meter_l: f32,
@@ -322,6 +323,7 @@ impl DawApp {
             effect_picker_target: None,
             effect_picker_selection: EffectPluginKind::OxideLimiter,
             effect_editor_target: None,
+            eq_active_band: 0,
             meter_l: 0.0,
             meter_r: 0.0,
             telemetry: AudioTelemetry::default(),
@@ -3037,10 +3039,16 @@ impl eframe::App for DawApp {
                 let mut editor_open = true;
                 let mut changed = false;
 
+                let def_width = if plugin_kind == EffectPluginKind::ParametricEq {
+                    520.0
+                } else {
+                    340.0
+                };
+
                 egui::Window::new(icon_title)
                     .open(&mut editor_open)
                     .resizable(true)
-                    .default_width(340.0)
+                    .default_width(def_width)
                     .show(ui.ctx(), |ui| {
                         match plugin_kind {
                             EffectPluginKind::OxideLimiter => {
@@ -3365,56 +3373,19 @@ impl eframe::App for DawApp {
                                 );
                             }
                             EffectPluginKind::ParametricEq => {
-                                ui.label(
-                                    egui::RichText::new("Parametric peaking equalizer")
-                                        .small()
-                                        .italics()
-                                        .color(egui::Color32::from_rgb(180, 180, 190)),
+                                let sample_rate = self.engine.as_ref().map(|e| e.sample_rate as f32).unwrap_or(44100.0);
+                                let spectrum = if self.playing {
+                                    Some(&self.telemetry.eq_spectrum)
+                                } else {
+                                    None
+                                };
+                                let mut eq_view = crate::ui::widgets::ParametricEqView::new(
+                                    &mut effects_config.eq,
+                                    &mut self.eq_active_band,
+                                    sample_rate,
+                                    spectrum,
                                 );
-                                ui.add_space(4.0);
-                                if ui
-                                    .checkbox(&mut effects_config.eq.enabled, "Enabled")
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                                ui.add_space(4.0);
-                                ui.label("Frequency (Hz):");
-                                if ui
-                                    .add(
-                                        egui::Slider::new(
-                                            &mut effects_config.eq.frequency_hz,
-                                            20.0..=20000.0,
-                                        )
-                                        .suffix(" Hz")
-                                        .logarithmic(true),
-                                    )
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                                ui.label("Gain (dB):");
-                                if ui
-                                    .add(
-                                        egui::Slider::new(
-                                            &mut effects_config.eq.gain_db,
-                                            -18.0..=18.0,
-                                        )
-                                        .suffix(" dB")
-                                        .step_by(0.1),
-                                    )
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                                ui.label("Q:");
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut effects_config.eq.q, 0.1..=10.0)
-                                            .logarithmic(true),
-                                    )
-                                    .changed()
-                                {
+                                if eq_view.show(ui) {
                                     changed = true;
                                 }
                             }
