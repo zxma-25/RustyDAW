@@ -10,7 +10,7 @@ use crate::audio::{
 };
 use crate::ui::widgets::{
     ArrangementState, ArrangementWidget, MixerConsole, PianoRollState, PianoRollWidget,
-    TimelineView,
+    TimelineView, serum_adsr_screen, serum_filter_screen, serum_knob, serum_wave_screen,
 };
 use eframe::egui;
 use std::path::{Path, PathBuf};
@@ -3603,9 +3603,27 @@ impl eframe::App for DawApp {
                     let mut choose_sample = false;
                     let mut load_sample = false;
                     let mut editor_open = true;
+                    let screen_rect = ui.ctx().content_rect();
+                    let top_margin = 85.0f32; // Keep window below top toolbar / title bar
+                    let window_area = egui::Rect::from_min_max(
+                        egui::pos2(screen_rect.min.x, screen_rect.min.y + top_margin),
+                        screen_rect.max,
+                    );
+                    let max_win_w = (window_area.width() - 16.0).max(300.0);
+                    let max_win_h = (window_area.height() - 16.0).max(200.0);
+                    let def_win_w = 640.0f32.min(max_win_w);
+                    let def_win_h = 560.0f32.min(max_win_h);
+
                     egui::Window::new(format!("{} Settings", instrument.plugin.label()))
                         .open(&mut editor_open)
+                        .constrain_to(window_area)
+                        .default_size(egui::vec2(def_win_w, def_win_h))
+                        .max_size(egui::vec2(max_win_w, max_win_h))
+                        .resizable(true)
                         .show(ui.ctx(), |ui| {
+                            egui::ScrollArea::both()
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
                             if instrument.plugin == PluginKind::AudioSampler {
                                 let sample_name = instrument
                                     .sample_id
@@ -3663,393 +3681,399 @@ impl eframe::App for DawApp {
                                     );
                                 }
                             } else {
+                                // Serum-inspired Header & Global Bar
                                 ui.horizontal(|ui| {
+                                    ui.heading(
+                                        egui::RichText::new("OxyGen Synth")
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(0, 215, 230)),
+                                    );
+                                    ui.add_space(8.0);
                                     changed |= ui
-                                        .checkbox(&mut instrument.synth.enabled, "Enabled")
+                                        .checkbox(&mut instrument.synth.enabled, "POWER")
                                         .changed();
-                                    if ui.button("Reset Defaults").clicked() {
-                                        instrument.synth = crate::audio::synth::SynthConfig::default();
-                                        changed = true;
+
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.button("⟲ Reset Defaults").clicked() {
+                                                instrument.synth =
+                                                    crate::audio::synth::SynthConfig::default();
+                                                changed = true;
+                                            }
+                                        },
+                                    );
+                                });
+
+                                ui.add_space(4.0);
+
+                                // Master & Drive Strip
+                                ui.group(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("GLOBAL")
+                                                .small()
+                                                .strong()
+                                                .color(egui::Color32::from_rgb(140, 160, 185)),
+                                        );
+                                        ui.separator();
+                                        changed |= serum_knob(
+                                            ui,
+                                            &mut instrument.synth.drive,
+                                            0.0,
+                                            1.0,
+                                            "DRIVE",
+                                            "",
+                                            egui::Color32::from_rgb(255, 95, 80),
+                                            false,
+                                        );
+                                        changed |= serum_knob(
+                                            ui,
+                                            &mut instrument.synth.glide_ms,
+                                            0.0,
+                                            500.0,
+                                            "PORTA",
+                                            "ms",
+                                            egui::Color32::from_rgb(175, 120, 255),
+                                            false,
+                                        );
+                                    });
+                                });
+
+                                ui.add_space(4.0);
+
+                                // 2x2 Oscillators Grid
+                                ui.label(
+                                    egui::RichText::new("OSCILLATORS (2x2 MATRIX)")
+                                        .small()
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(160, 180, 205)),
+                                );
+
+                                let osc_colors = [
+                                    egui::Color32::from_rgb(0, 215, 230),   // Osc 1: Cyan
+                                    egui::Color32::from_rgb(255, 185, 45),  // Osc 2: Amber
+                                    egui::Color32::from_rgb(140, 235, 80),  // Osc 3: Neon Green
+                                    egui::Color32::from_rgb(235, 90, 195),  // Bass: Magenta / Purple
+                                ];
+
+                                // Row 0: Osc 1 (left) and Osc 2 (right)
+                                ui.columns(2, |cols| {
+                                    for osc_idx in 0..2 {
+                                        let col = &mut cols[osc_idx];
+                                        let osc = &mut instrument.synth.oscillators[osc_idx];
+                                        let color = osc_colors[osc_idx];
+                                        col.group(|ui| {
+                                            ui.set_max_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(format!("OSC {}", osc_idx + 1))
+                                                        .strong()
+                                                        .color(color),
+                                                );
+                                                egui::ComboBox::from_id_salt((
+                                                    "osc_wave_sel",
+                                                    pattern_id,
+                                                    part_idx,
+                                                    osc_idx,
+                                                ))
+                                                .selected_text(osc.waveform.label())
+                                                .show_ui(ui, |ui| {
+                                                    for w in Waveform::ALL {
+                                                        changed |= ui
+                                                            .selectable_value(
+                                                                &mut osc.waveform,
+                                                                w,
+                                                                w.label(),
+                                                            )
+                                                            .changed();
+                                                    }
+                                                });
+                                            });
+
+                                            ui.add_space(2.0);
+                                            serum_wave_screen(ui, osc.waveform, color);
+                                            ui.add_space(4.0);
+
+                                            ui.horizontal_wrapped(|ui| {
+                                                let mut st = osc.semitones as f32;
+                                                if serum_knob(ui, &mut st, -24.0, 24.0, "PITCH", "st", color, false) {
+                                                    osc.semitones = st.round() as i8;
+                                                    changed = true;
+                                                }
+                                                changed |= serum_knob(ui, &mut osc.detune_cents, -100.0, 100.0, "FINE", "ct", color, false);
+                                                changed |= serum_knob(ui, &mut osc.level, 0.0, 1.0, "LEVEL", "", color, false);
+
+                                                let mut uv = osc.unison_voices as f32;
+                                                if serum_knob(ui, &mut uv, 1.0, 4.0, "UNISON", "v", color, false) {
+                                                    osc.unison_voices = uv.round().clamp(1.0, 4.0) as u8;
+                                                    changed = true;
+                                                }
+                                            });
+
+                                            if osc.unison_voices > 1 {
+                                                ui.horizontal(|ui| {
+                                                    changed |= serum_knob(ui, &mut osc.unison_detune, 0.0, 50.0, "DETUNE", "ct", color, false);
+                                                    changed |= serum_knob(ui, &mut osc.stereo_spread, 0.0, 1.0, "SPREAD", "", color, false);
+                                                });
+                                            }
+                                        });
                                     }
                                 });
 
-                                ui.separator();
-                                ui.heading("Master & Drive");
-                                ui.horizontal(|ui| {
-                                    changed |= ui
-                                        .add(
-                                            egui::Slider::new(&mut instrument.synth.drive, 0.0..=1.0)
-                                                .text("Drive")
-                                                .step_by(0.01),
-                                        )
-                                        .changed();
-                                    changed |= ui
-                                        .add(
-                                            egui::Slider::new(&mut instrument.synth.glide_ms, 0.0..=500.0)
-                                                .text("Glide")
-                                                .suffix(" ms")
-                                                .step_by(1.0),
-                                        )
-                                        .changed();
+                                ui.add_space(4.0);
+
+                                // Row 1: Osc 3 (left) and Bass / Sub Osc (right)
+                                ui.columns(2, |cols| {
+                                    // Osc 3
+                                    {
+                                        let osc_idx = 2;
+                                        let osc = &mut instrument.synth.oscillators[osc_idx];
+                                        let color = osc_colors[osc_idx];
+                                        cols[0].group(|ui| {
+                                            ui.set_max_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(format!("OSC {}", osc_idx + 1))
+                                                        .strong()
+                                                        .color(color),
+                                                );
+                                                egui::ComboBox::from_id_salt((
+                                                    "osc_wave_sel",
+                                                    pattern_id,
+                                                    part_idx,
+                                                    osc_idx,
+                                                ))
+                                                .selected_text(osc.waveform.label())
+                                                .show_ui(ui, |ui| {
+                                                    for w in Waveform::ALL {
+                                                        changed |= ui
+                                                            .selectable_value(
+                                                                &mut osc.waveform,
+                                                                w,
+                                                                w.label(),
+                                                            )
+                                                            .changed();
+                                                    }
+                                                });
+                                            });
+
+                                            ui.add_space(2.0);
+                                            serum_wave_screen(ui, osc.waveform, color);
+                                            ui.add_space(4.0);
+
+                                            ui.horizontal_wrapped(|ui| {
+                                                let mut st = osc.semitones as f32;
+                                                if serum_knob(ui, &mut st, -24.0, 24.0, "PITCH", "st", color, false) {
+                                                    osc.semitones = st.round() as i8;
+                                                    changed = true;
+                                                }
+                                                changed |= serum_knob(ui, &mut osc.detune_cents, -100.0, 100.0, "FINE", "ct", color, false);
+                                                changed |= serum_knob(ui, &mut osc.level, 0.0, 1.0, "LEVEL", "", color, false);
+
+                                                let mut uv = osc.unison_voices as f32;
+                                                if serum_knob(ui, &mut uv, 1.0, 4.0, "UNISON", "v", color, false) {
+                                                    osc.unison_voices = uv.round().clamp(1.0, 4.0) as u8;
+                                                    changed = true;
+                                                }
+                                            });
+
+                                            if osc.unison_voices > 1 {
+                                                ui.horizontal(|ui| {
+                                                    changed |= serum_knob(ui, &mut osc.unison_detune, 0.0, 50.0, "DETUNE", "ct", color, false);
+                                                    changed |= serum_knob(ui, &mut osc.stereo_spread, 0.0, 1.0, "SPREAD", "", color, false);
+                                                });
+                                            }
+                                        });
+                                    }
+
+                                    // Bass / Sub Osc
+                                    {
+                                        let osc = &mut instrument.synth.bass;
+                                        let color = osc_colors[3];
+                                        cols[1].group(|ui| {
+                                            ui.set_max_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new("SUB / BASS")
+                                                        .strong()
+                                                        .color(color),
+                                                );
+                                                egui::ComboBox::from_id_salt((
+                                                    "bass_wave_sel",
+                                                    pattern_id,
+                                                    part_idx,
+                                                ))
+                                                .selected_text(osc.waveform.label())
+                                                .show_ui(ui, |ui| {
+                                                    for w in Waveform::ALL {
+                                                        changed |= ui
+                                                            .selectable_value(
+                                                                &mut osc.waveform,
+                                                                w,
+                                                                w.label(),
+                                                            )
+                                                            .changed();
+                                                    }
+                                                });
+                                            });
+
+                                            ui.add_space(2.0);
+                                            serum_wave_screen(ui, osc.waveform, color);
+                                            ui.add_space(4.0);
+
+                                            ui.horizontal_wrapped(|ui| {
+                                                let mut st = osc.semitones as f32;
+                                                if serum_knob(ui, &mut st, -24.0, 24.0, "PITCH", "st", color, false) {
+                                                    osc.semitones = st.round() as i8;
+                                                    changed = true;
+                                                }
+                                                changed |= serum_knob(ui, &mut osc.detune_cents, -100.0, 100.0, "FINE", "ct", color, false);
+                                                changed |= serum_knob(ui, &mut osc.level, 0.0, 1.0, "LEVEL", "", color, false);
+
+                                                let mut uv = osc.unison_voices as f32;
+                                                if serum_knob(ui, &mut uv, 1.0, 4.0, "UNISON", "v", color, false) {
+                                                    osc.unison_voices = uv.round().clamp(1.0, 4.0) as u8;
+                                                    changed = true;
+                                                }
+                                            });
+
+                                            if osc.unison_voices > 1 {
+                                                ui.horizontal(|ui| {
+                                                    changed |= serum_knob(ui, &mut osc.unison_detune, 0.0, 50.0, "DETUNE", "ct", color, false);
+                                                    changed |= serum_knob(ui, &mut osc.stereo_spread, 0.0, 1.0, "SPREAD", "", color, false);
+                                                });
+                                            }
+                                        });
+                                    }
                                 });
 
-                                ui.separator();
-                                ui.heading("Oscillators");
-                                for (index, oscillator) in
-                                    instrument.synth.oscillators.iter_mut().enumerate()
-                                {
-                                    ui.group(|ui| {
+                                ui.add_space(6.0);
+
+                                // Filter and Envelopes Section in Dual Columns
+                                ui.columns(2, |columns| {
+                                    // Left: SVF Filter with Real-time curve screen
+                                    columns[0].group(|ui| {
                                         ui.horizontal(|ui| {
-                                            ui.label(egui::RichText::new(format!("Oscillator {}", index + 1)).strong());
+                                            ui.label(
+                                                egui::RichText::new("SVF FILTER")
+                                                    .strong()
+                                                    .color(egui::Color32::from_rgb(255, 150, 50)),
+                                            );
+                                            changed |= ui
+                                                .checkbox(&mut instrument.synth.filter.enabled, "ON")
+                                                .changed();
                                             egui::ComboBox::from_id_salt((
-                                                "oscillator_waveform",
+                                                "filter_type_sel",
                                                 pattern_id,
                                                 part_idx,
-                                                index,
                                             ))
-                                            .selected_text(oscillator.waveform.label())
+                                            .selected_text(instrument.synth.filter.filter_type.label())
                                             .show_ui(ui, |ui| {
-                                                for waveform in Waveform::ALL {
+                                                for ft in FilterType::ALL {
                                                     changed |= ui
                                                         .selectable_value(
-                                                            &mut oscillator.waveform,
-                                                            waveform,
-                                                            waveform.label(),
+                                                            &mut instrument.synth.filter.filter_type,
+                                                            ft,
+                                                            ft.label(),
                                                         )
                                                         .changed();
                                                 }
                                             });
                                         });
 
-                                        ui.horizontal(|ui| {
-                                            changed |= ui
-                                                .add(
-                                                    egui::Slider::new(
-                                                        &mut oscillator.semitones,
-                                                        -24..=24,
-                                                    )
-                                                    .text("Pitch (st)"),
-                                                )
-                                                .changed();
-                                            changed |= ui
-                                                .add(
-                                                    egui::Slider::new(
-                                                        &mut oscillator.detune_cents,
-                                                        -100.0..=100.0,
-                                                    )
-                                                    .text("Fine (ct)")
-                                                    .step_by(0.1),
-                                                )
-                                                .changed();
-                                        });
+                                        ui.add_space(2.0);
+                                        changed |= serum_filter_screen(
+                                            ui,
+                                            instrument.synth.filter.filter_type,
+                                            &mut instrument.synth.filter.cutoff_hz,
+                                            &mut instrument.synth.filter.resonance,
+                                            instrument.synth.filter.enabled,
+                                        );
+                                        ui.add_space(4.0);
 
+                                        let flt_color = egui::Color32::from_rgb(255, 150, 50);
                                         ui.horizontal(|ui| {
-                                            changed |= ui
-                                                .add(
-                                                    egui::Slider::new(
-                                                        &mut oscillator.level,
-                                                        0.0..=1.0,
-                                                    )
-                                                    .text("Level")
-                                                    .step_by(0.01),
-                                                )
-                                                .changed();
-                                            changed |= ui
-                                                .add(
-                                                    egui::Slider::new(
-                                                        &mut oscillator.unison_voices,
-                                                        1..=4,
-                                                    )
-                                                    .text("Unison"),
-                                                )
-                                                .changed();
+                                            changed |= serum_knob(
+                                                ui,
+                                                &mut instrument.synth.filter.cutoff_hz,
+                                                20.0,
+                                                20_000.0,
+                                                "CUTOFF",
+                                                "Hz",
+                                                flt_color,
+                                                true,
+                                            );
+                                            changed |= serum_knob(
+                                                ui,
+                                                &mut instrument.synth.filter.resonance,
+                                                0.5,
+                                                10.0,
+                                                "RES",
+                                                "",
+                                                flt_color,
+                                                false,
+                                            );
+                                            changed |= serum_knob(
+                                                ui,
+                                                &mut instrument.synth.filter.env_amount,
+                                                -1.0,
+                                                1.0,
+                                                "ENV",
+                                                "",
+                                                flt_color,
+                                                false,
+                                            );
+                                            changed |= serum_knob(
+                                                ui,
+                                                &mut instrument.synth.filter.key_tracking,
+                                                0.0,
+                                                1.0,
+                                                "KEY",
+                                                "",
+                                                flt_color,
+                                                false,
+                                            );
                                         });
+                                    });
 
-                                        if oscillator.unison_voices > 1 {
+                                    // Right: Dual ADSR Envelopes with Visual Curve screens
+                                    columns[1].vertical(|ui| {
+                                        ui.group(|ui| {
+                                            let amp_color = egui::Color32::from_rgb(45, 195, 255);
+                                            serum_adsr_screen(
+                                                ui,
+                                                &mut instrument.synth.amp_adsr,
+                                                amp_color,
+                                                "ENV 1 (AMP)",
+                                            );
                                             ui.horizontal(|ui| {
-                                                changed |= ui
-                                                    .add(
-                                                        egui::Slider::new(
-                                                            &mut oscillator.unison_detune,
-                                                            0.0..=50.0,
-                                                        )
-                                                        .text("Detune (ct)")
-                                                        .step_by(0.1),
-                                                    )
-                                                    .changed();
-                                                changed |= ui
-                                                    .add(
-                                                        egui::Slider::new(
-                                                            &mut oscillator.stereo_spread,
-                                                            0.0..=1.0,
-                                                        )
-                                                        .text("Spread")
-                                                        .step_by(0.01),
-                                                    )
-                                                    .changed();
+                                                changed |= serum_knob(ui, &mut instrument.synth.amp_adsr.attack_ms, 0.5, 5000.0, "ATTACK", "ms", amp_color, true);
+                                                changed |= serum_knob(ui, &mut instrument.synth.amp_adsr.decay_ms, 1.0, 5000.0, "DECAY", "ms", amp_color, true);
+                                                changed |= serum_knob(ui, &mut instrument.synth.amp_adsr.sustain, 0.0, 1.0, "SUSTAIN", "", amp_color, false);
+                                                changed |= serum_knob(ui, &mut instrument.synth.amp_adsr.release_ms, 1.0, 5000.0, "RELEASE", "ms", amp_color, true);
                                             });
-                                        }
-                                    });
-                                }
-
-                                ui.group(|ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(egui::RichText::new("Sub / Bass Oscillator").strong());
-                                        egui::ComboBox::from_id_salt((
-                                            "bass_waveform",
-                                            pattern_id,
-                                            part_idx,
-                                        ))
-                                        .selected_text(instrument.synth.bass.waveform.label())
-                                        .show_ui(ui, |ui| {
-                                            for waveform in Waveform::ALL {
-                                                changed |= ui
-                                                    .selectable_value(
-                                                        &mut instrument.synth.bass.waveform,
-                                                        waveform,
-                                                        waveform.label(),
-                                                    )
-                                                    .changed();
-                                            }
                                         });
-                                    });
 
-                                    ui.horizontal(|ui| {
-                                        changed |= ui
-                                            .add(
-                                                egui::Slider::new(
-                                                    &mut instrument.synth.bass.semitones,
-                                                    -24..=24,
-                                                )
-                                                .text("Pitch (st)"),
-                                            )
-                                            .changed();
-                                        changed |= ui
-                                            .add(
-                                                egui::Slider::new(
-                                                    &mut instrument.synth.bass.detune_cents,
-                                                    -100.0..=100.0,
-                                                )
-                                                .text("Fine (ct)")
-                                                .step_by(0.1),
-                                            )
-                                            .changed();
-                                    });
-
-                                    ui.horizontal(|ui| {
-                                        changed |= ui
-                                            .add(
-                                                egui::Slider::new(
-                                                    &mut instrument.synth.bass.level,
-                                                    0.0..=1.0,
-                                                )
-                                                .text("Level")
-                                                .step_by(0.01),
-                                            )
-                                            .changed();
-                                        changed |= ui
-                                            .add(
-                                                egui::Slider::new(
-                                                    &mut instrument.synth.bass.unison_voices,
-                                                    1..=4,
-                                                )
-                                                .text("Unison"),
-                                            )
-                                            .changed();
-                                    });
-
-                                    if instrument.synth.bass.unison_voices > 1 {
-                                        ui.horizontal(|ui| {
-                                            changed |= ui
-                                                .add(
-                                                    egui::Slider::new(
-                                                        &mut instrument.synth.bass.unison_detune,
-                                                        0.0..=50.0,
-                                                    )
-                                                    .text("Detune (ct)")
-                                                    .step_by(0.1),
-                                                )
-                                                .changed();
-                                            changed |= ui
-                                                .add(
-                                                    egui::Slider::new(
-                                                        &mut instrument.synth.bass.stereo_spread,
-                                                        0.0..=1.0,
-                                                    )
-                                                    .text("Spread")
-                                                    .step_by(0.01),
-                                                )
-                                                .changed();
+                                        ui.group(|ui| {
+                                            let flt_env_color = egui::Color32::from_rgb(255, 180, 50);
+                                            serum_adsr_screen(
+                                                ui,
+                                                &mut instrument.synth.filter_adsr,
+                                                flt_env_color,
+                                                "ENV 2 (FILTER)",
+                                            );
+                                            ui.horizontal(|ui| {
+                                                changed |= serum_knob(ui, &mut instrument.synth.filter_adsr.attack_ms, 0.5, 5000.0, "ATTACK", "ms", flt_env_color, true);
+                                                changed |= serum_knob(ui, &mut instrument.synth.filter_adsr.decay_ms, 1.0, 5000.0, "DECAY", "ms", flt_env_color, true);
+                                                changed |= serum_knob(ui, &mut instrument.synth.filter_adsr.sustain, 0.0, 1.0, "SUSTAIN", "", flt_env_color, false);
+                                                changed |= serum_knob(ui, &mut instrument.synth.filter_adsr.release_ms, 1.0, 5000.0, "RELEASE", "ms", flt_env_color, true);
+                                            });
                                         });
-                                    }
-                                });
-
-                                ui.separator();
-                                ui.heading("SVF Filter");
-                                ui.group(|ui| {
-                                    ui.horizontal(|ui| {
-                                        changed |= ui
-                                            .checkbox(&mut instrument.synth.filter.enabled, "Filter Enabled")
-                                            .changed();
-                                        egui::ComboBox::from_id_salt((
-                                            "filter_type",
-                                            pattern_id,
-                                            part_idx,
-                                        ))
-                                        .selected_text(instrument.synth.filter.filter_type.label())
-                                        .show_ui(ui, |ui| {
-                                            for filter_t in FilterType::ALL {
-                                                changed |= ui
-                                                    .selectable_value(
-                                                        &mut instrument.synth.filter.filter_type,
-                                                        filter_t,
-                                                        filter_t.label(),
-                                                    )
-                                                    .changed();
-                                            }
-                                        });
-                                    });
-
-                                    ui.horizontal(|ui| {
-                                        changed |= ui
-                                            .add(
-                                                egui::Slider::new(
-                                                    &mut instrument.synth.filter.cutoff_hz,
-                                                    20.0..=20_000.0,
-                                                )
-                                                .text("Cutoff (Hz)")
-                                                .logarithmic(true)
-                                                .step_by(1.0),
-                                            )
-                                            .changed();
-                                        changed |= ui
-                                            .add(
-                                                egui::Slider::new(
-                                                    &mut instrument.synth.filter.resonance,
-                                                    0.5..=10.0,
-                                                )
-                                                .text("Resonance")
-                                                .step_by(0.05),
-                                            )
-                                            .changed();
-                                    });
-
-                                    ui.horizontal(|ui| {
-                                        changed |= ui
-                                            .add(
-                                                egui::Slider::new(
-                                                    &mut instrument.synth.filter.env_amount,
-                                                    -1.0..=1.0,
-                                                )
-                                                .text("Env Amount")
-                                                .step_by(0.01),
-                                            )
-                                            .changed();
-                                        changed |= ui
-                                            .add(
-                                                egui::Slider::new(
-                                                    &mut instrument.synth.filter.key_tracking,
-                                                    0.0..=1.0,
-                                                )
-                                                .text("Key Track")
-                                                .step_by(0.01),
-                                            )
-                                            .changed();
-                                    });
-                                });
-
-                                ui.separator();
-                                ui.heading("Envelopes");
-                                ui.columns(2, |columns| {
-                                    columns[0].group(|ui| {
-                                        ui.label(egui::RichText::new("Amp ADSR").strong());
-                                        changed |= ui
-                                            .add(
-                                                egui::Slider::new(
-                                                    &mut instrument.synth.amp_adsr.attack_ms,
-                                                    0.5..=5000.0,
-                                                )
-                                                .text("Attack (ms)")
-                                                .logarithmic(true),
-                                            )
-                                            .changed();
-                                        changed |= ui
-                                            .add(
-                                                egui::Slider::new(
-                                                    &mut instrument.synth.amp_adsr.decay_ms,
-                                                    1.0..=5000.0,
-                                                )
-                                                .text("Decay (ms)")
-                                                .logarithmic(true),
-                                            )
-                                            .changed();
-                                        changed |= ui
-                                            .add(
-                                                egui::Slider::new(
-                                                    &mut instrument.synth.amp_adsr.sustain,
-                                                    0.0..=1.0,
-                                                )
-                                                .text("Sustain")
-                                                .step_by(0.01),
-                                            )
-                                            .changed();
-                                        changed |= ui
-                                            .add(
-                                                egui::Slider::new(
-                                                    &mut instrument.synth.amp_adsr.release_ms,
-                                                    1.0..=5000.0,
-                                                )
-                                                .text("Release (ms)")
-                                                .logarithmic(true),
-                                            )
-                                            .changed();
-                                    });
-
-                                    columns[1].group(|ui| {
-                                        ui.label(egui::RichText::new("Filter ADSR").strong());
-                                        changed |= ui
-                                            .add(
-                                                egui::Slider::new(
-                                                    &mut instrument.synth.filter_adsr.attack_ms,
-                                                    0.5..=5000.0,
-                                                )
-                                                .text("Attack (ms)")
-                                                .logarithmic(true),
-                                            )
-                                            .changed();
-                                        changed |= ui
-                                            .add(
-                                                egui::Slider::new(
-                                                    &mut instrument.synth.filter_adsr.decay_ms,
-                                                    1.0..=5000.0,
-                                                )
-                                                .text("Decay (ms)")
-                                                .logarithmic(true),
-                                            )
-                                            .changed();
-                                        changed |= ui
-                                            .add(
-                                                egui::Slider::new(
-                                                    &mut instrument.synth.filter_adsr.sustain,
-                                                    0.0..=1.0,
-                                                )
-                                                .text("Sustain")
-                                                .step_by(0.01),
-                                            )
-                                            .changed();
-                                        changed |= ui
-                                            .add(
-                                                egui::Slider::new(
-                                                    &mut instrument.synth.filter_adsr.release_ms,
-                                                    1.0..=5000.0,
-                                                )
-                                                .text("Release (ms)")
-                                                .logarithmic(true),
-                                            )
-                                            .changed();
                                     });
                                 });
                             }
+                            });
                         });
                     if changed {
                         instrument.synth.sanitize();
