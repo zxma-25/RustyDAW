@@ -1051,8 +1051,8 @@ mod tests {
         assert_eq!(loaded.patterns[0].name, "Verse");
         assert_eq!(loaded.patterns[0].parts.len(), 3);
         assert_eq!(loaded.patterns[0].parts[0].midi_clip.name, "Audio Sampler");
-        assert_eq!(loaded.patterns[0].parts[1].midi_clip.name, "Oxide Synth");
-        assert_eq!(loaded.patterns[0].parts[2].midi_clip.name, "Oxide Synth");
+        assert_eq!(loaded.patterns[0].parts[1].midi_clip.name, "OxyGen Synth");
+        assert_eq!(loaded.patterns[0].parts[2].midi_clip.name, "OxyGen Synth");
         assert_eq!(loaded.instrument_samples.len(), 1);
         assert_eq!(loaded.instrument_samples[0].id, 99);
         assert_eq!(loaded.instrument_samples[0].samples.len(), 256);

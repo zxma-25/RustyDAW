@@ -26,8 +26,8 @@ pub use midi::{MidiClip, MidiNote};
 pub use settings::DawSettings;
 #[allow(unused_imports)]
 pub use synth::{
-    DawPlugin, InstrumentConfig, InstrumentSample, PluginCategory, PluginKind, SamplePlaybackMode,
-    Waveform, compile_midi_events,
+    DawPlugin, FilterType, InstrumentConfig, InstrumentSample, PluginCategory, PluginKind,
+    SamplePlaybackMode, Waveform, compile_midi_events,
 };
 #[allow(unused_imports)]
 pub use track::{MAX_TRACKS, TrackChannelStrip, TrackMetadata, TrackType, is_track_active};

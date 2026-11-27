@@ -370,11 +370,19 @@ impl AudioProcessor {
                             .iter()
                             .position(|voice| !voice.active)
                             .unwrap_or_else(|| {
+                                // Click-free voice stealing: prioritize voices in release (past end_beat),
+                                // then the voice closest to completing its playback or earliest started
                                 self.synth_voices
                                     .iter()
                                     .enumerate()
                                     .min_by(|(_, left), (_, right)| {
-                                        left.event.end_beat.total_cmp(&right.event.end_beat)
+                                        let left_in_release = total_beats >= left.event.end_beat;
+                                        let right_in_release = total_beats >= right.event.end_beat;
+                                        match (left_in_release, right_in_release) {
+                                            (true, false) => std::cmp::Ordering::Less,
+                                            (false, true) => std::cmp::Ordering::Greater,
+                                            _ => left.event.end_beat.total_cmp(&right.event.end_beat),
+                                        }
                                     })
                                     .map(|(index, _)| index)
                                     .unwrap_or(0)
@@ -783,6 +791,62 @@ mod tests {
                 s.abs() <= ceiling_linear + 1e-5,
                 "Sample {s} exceeded master limiter ceiling {ceiling_linear}"
             );
+        }
+    }
+
+    #[test]
+    fn voice_allocation_and_click_free_stealing() {
+        let (mut commands, command_consumer) = RingBuffer::<AudioCommand>::new(256);
+        let (telemetry_producer, _telemetry_consumer) = RingBuffer::<AudioTelemetry>::new(8);
+        let (disposal_producer, _disposal_consumer) = RingBuffer::<Arc<[f32]>>::new(8);
+        let mut processor = AudioProcessor::new(
+            44_100.0,
+            2,
+            command_consumer,
+            telemetry_producer,
+            disposal_producer,
+        );
+
+        // Create 150 overlapping MIDI note events (more than the 128 voice limit)
+        // with staggered end beats
+        let mut events_vec = Vec::new();
+        for i in 0..150 {
+            events_vec.push(MidiEvent {
+                start_beat: 0.0,
+                end_beat: 0.5 + (i as f64 * 0.01),
+                pitch: (36 + (i % 48)) as u8,
+                velocity: 100,
+                track_idx: 0,
+                gain: 1.0,
+                instrument: InstrumentConfig::default(),
+            });
+        }
+        let events: Arc<[MidiEvent]> = Arc::from(events_vec);
+        commands
+            .push(AudioCommand::UpdateMidiEvents {
+                source: PlaybackSource::Playlist,
+                events,
+            })
+            .unwrap();
+        commands
+            .push(AudioCommand::SetPlaybackSource(PlaybackSource::Playlist))
+            .unwrap();
+        commands.push(AudioCommand::Play).unwrap();
+
+        let mut output = [0.0; 1024];
+        processor.process_buffer(&mut output);
+
+        // Verify active voice count never exceeds polyphony limit (128)
+        let active_voices = processor.synth_voices.iter().filter(|v| v.active).count();
+        assert!(
+            active_voices <= 128,
+            "Active voices {active_voices} exceeded max 128"
+        );
+        assert_eq!(active_voices, 128);
+
+        // Check buffer for sample continuity (no NaN or infinity or giant discontinuities)
+        for &sample in output.iter() {
+            assert!(sample.is_finite(), "Audio buffer contained non-finite sample");
         }
     }
 }

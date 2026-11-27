@@ -134,7 +134,7 @@ mod tests {
                 .iter()
                 .map(|part| part.midi_clip.name.as_str())
                 .collect::<Vec<_>>(),
-            ["Oxide Synth", "Oxide Synth", "Oxide Synth"]
+            ["OxyGen Synth", "OxyGen Synth", "OxyGen Synth"]
         );
         assert_eq!(pattern.parts[0].midi_clip.notes[0].pitch, 36);
         assert_eq!(pattern.parts[1].midi_clip.notes[0].pitch, 38);
@@ -188,7 +188,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(pattern.parts[0].midi_clip.name, "Oxide Synth");
+        assert_eq!(pattern.parts[0].midi_clip.name, "OxyGen Synth");
     }
 
     #[test]

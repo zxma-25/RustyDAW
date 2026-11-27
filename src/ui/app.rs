@@ -1,6 +1,6 @@
 use crate::audio::{
     Arrangement, ArrangementClip, ArrangementClipKind, AudioClip, AudioCommand, AudioEngine,
-    AudioEngineHandle, AudioTelemetry, DawSettings, EffectPluginKind, InstrumentConfig,
+    AudioEngineHandle, AudioTelemetry, DawSettings, EffectPluginKind, FilterType, InstrumentConfig,
     InstrumentSample, MAX_TRACKS, MidiClip, PlaybackSource, PluginKind, SamplePlaybackMode,
     SnapGrid, TrackChannelStrip, TrackEffectsConfig, TrackMetadata, TransportClock, Waveform,
     compile_midi_events,
@@ -278,7 +278,7 @@ impl DawApp {
             active_midi_clip: initial_midi,
             piano_roll_state: PianoRollState::default(),
             midi_status_message: Some(
-                "MIDI editor ready. Routed MIDI clips play through Oxide Synth.".to_string(),
+                "MIDI editor ready. Routed MIDI clips play through OxyGen Synth.".to_string(),
             ),
             midi_import_rx: None,
             midi_export_rx: None,
@@ -2198,7 +2198,7 @@ impl eframe::App for DawApp {
                 ui.separator();
                 ui.label(
                     egui::RichText::new(
-                        "MIDI clips play through Oxide Synth on their routed mixer track.",
+                        "MIDI clips play through OxyGen Synth on their routed mixer track.",
                     )
                     .small()
                     .color(egui::Color32::from_rgb(180, 200, 220)),
@@ -3672,87 +3672,382 @@ impl eframe::App for DawApp {
                                         changed = true;
                                     }
                                 });
-                                ui.label("Oscillator Settings");
+
+                                ui.separator();
+                                ui.heading("Master & Drive");
+                                ui.horizontal(|ui| {
+                                    changed |= ui
+                                        .add(
+                                            egui::Slider::new(&mut instrument.synth.drive, 0.0..=1.0)
+                                                .text("Drive")
+                                                .step_by(0.01),
+                                        )
+                                        .changed();
+                                    changed |= ui
+                                        .add(
+                                            egui::Slider::new(&mut instrument.synth.glide_ms, 0.0..=500.0)
+                                                .text("Glide")
+                                                .suffix(" ms")
+                                                .step_by(1.0),
+                                        )
+                                        .changed();
+                                });
+
+                                ui.separator();
+                                ui.heading("Oscillators");
                                 for (index, oscillator) in
                                     instrument.synth.oscillators.iter_mut().enumerate()
                                 {
                                     ui.group(|ui| {
-                                        ui.label(format!("Oscillator {}", index + 1));
+                                        ui.horizontal(|ui| {
+                                            ui.label(egui::RichText::new(format!("Oscillator {}", index + 1)).strong());
+                                            egui::ComboBox::from_id_salt((
+                                                "oscillator_waveform",
+                                                pattern_id,
+                                                part_idx,
+                                                index,
+                                            ))
+                                            .selected_text(oscillator.waveform.label())
+                                            .show_ui(ui, |ui| {
+                                                for waveform in Waveform::ALL {
+                                                    changed |= ui
+                                                        .selectable_value(
+                                                            &mut oscillator.waveform,
+                                                            waveform,
+                                                            waveform.label(),
+                                                        )
+                                                        .changed();
+                                                }
+                                            });
+                                        });
+
+                                        ui.horizontal(|ui| {
+                                            changed |= ui
+                                                .add(
+                                                    egui::Slider::new(
+                                                        &mut oscillator.semitones,
+                                                        -24..=24,
+                                                    )
+                                                    .text("Pitch (st)"),
+                                                )
+                                                .changed();
+                                            changed |= ui
+                                                .add(
+                                                    egui::Slider::new(
+                                                        &mut oscillator.detune_cents,
+                                                        -100.0..=100.0,
+                                                    )
+                                                    .text("Fine (ct)")
+                                                    .step_by(0.1),
+                                                )
+                                                .changed();
+                                        });
+
+                                        ui.horizontal(|ui| {
+                                            changed |= ui
+                                                .add(
+                                                    egui::Slider::new(
+                                                        &mut oscillator.level,
+                                                        0.0..=1.0,
+                                                    )
+                                                    .text("Level")
+                                                    .step_by(0.01),
+                                                )
+                                                .changed();
+                                            changed |= ui
+                                                .add(
+                                                    egui::Slider::new(
+                                                        &mut oscillator.unison_voices,
+                                                        1..=4,
+                                                    )
+                                                    .text("Unison"),
+                                                )
+                                                .changed();
+                                        });
+
+                                        if oscillator.unison_voices > 1 {
+                                            ui.horizontal(|ui| {
+                                                changed |= ui
+                                                    .add(
+                                                        egui::Slider::new(
+                                                            &mut oscillator.unison_detune,
+                                                            0.0..=50.0,
+                                                        )
+                                                        .text("Detune (ct)")
+                                                        .step_by(0.1),
+                                                    )
+                                                    .changed();
+                                                changed |= ui
+                                                    .add(
+                                                        egui::Slider::new(
+                                                            &mut oscillator.stereo_spread,
+                                                            0.0..=1.0,
+                                                        )
+                                                        .text("Spread")
+                                                        .step_by(0.01),
+                                                    )
+                                                    .changed();
+                                            });
+                                        }
+                                    });
+                                }
+
+                                ui.group(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new("Sub / Bass Oscillator").strong());
                                         egui::ComboBox::from_id_salt((
-                                            "oscillator_waveform",
+                                            "bass_waveform",
                                             pattern_id,
                                             part_idx,
-                                            index,
                                         ))
-                                        .selected_text(oscillator.waveform.label())
+                                        .selected_text(instrument.synth.bass.waveform.label())
                                         .show_ui(ui, |ui| {
                                             for waveform in Waveform::ALL {
                                                 changed |= ui
                                                     .selectable_value(
-                                                        &mut oscillator.waveform,
+                                                        &mut instrument.synth.bass.waveform,
                                                         waveform,
                                                         waveform.label(),
                                                     )
                                                     .changed();
                                             }
                                         });
+                                    });
+
+                                    ui.horizontal(|ui| {
                                         changed |= ui
                                             .add(
                                                 egui::Slider::new(
-                                                    &mut oscillator.semitones,
+                                                    &mut instrument.synth.bass.semitones,
                                                     -24..=24,
                                                 )
-                                                .text("Semitones"),
+                                                .text("Pitch (st)"),
                                             )
                                             .changed();
                                         changed |= ui
                                             .add(
                                                 egui::Slider::new(
-                                                    &mut oscillator.level,
-                                                    0.0..=1.0,
+                                                    &mut instrument.synth.bass.detune_cents,
+                                                    -100.0..=100.0,
                                                 )
-                                                .text("Level"),
+                                                .text("Fine (ct)")
+                                                .step_by(0.1),
                                             )
                                             .changed();
                                     });
-                                }
-                                ui.group(|ui| {
-                                    ui.label("Bass Oscillator");
-                                    egui::ComboBox::from_id_salt((
-                                        "bass_waveform",
-                                        pattern_id,
-                                        part_idx,
-                                    ))
-                                    .selected_text(instrument.synth.bass.waveform.label())
-                                    .show_ui(ui, |ui| {
-                                        for waveform in Waveform::ALL {
+
+                                    ui.horizontal(|ui| {
+                                        changed |= ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut instrument.synth.bass.level,
+                                                    0.0..=1.0,
+                                                )
+                                                .text("Level")
+                                                .step_by(0.01),
+                                            )
+                                            .changed();
+                                        changed |= ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut instrument.synth.bass.unison_voices,
+                                                    1..=4,
+                                                )
+                                                .text("Unison"),
+                                            )
+                                            .changed();
+                                    });
+
+                                    if instrument.synth.bass.unison_voices > 1 {
+                                        ui.horizontal(|ui| {
                                             changed |= ui
-                                                .selectable_value(
-                                                    &mut instrument.synth.bass.waveform,
-                                                    waveform,
-                                                    waveform.label(),
+                                                .add(
+                                                    egui::Slider::new(
+                                                        &mut instrument.synth.bass.unison_detune,
+                                                        0.0..=50.0,
+                                                    )
+                                                    .text("Detune (ct)")
+                                                    .step_by(0.1),
                                                 )
                                                 .changed();
-                                        }
+                                            changed |= ui
+                                                .add(
+                                                    egui::Slider::new(
+                                                        &mut instrument.synth.bass.stereo_spread,
+                                                        0.0..=1.0,
+                                                    )
+                                                    .text("Spread")
+                                                    .step_by(0.01),
+                                                )
+                                                .changed();
+                                        });
+                                    }
+                                });
+
+                                ui.separator();
+                                ui.heading("SVF Filter");
+                                ui.group(|ui| {
+                                    ui.horizontal(|ui| {
+                                        changed |= ui
+                                            .checkbox(&mut instrument.synth.filter.enabled, "Filter Enabled")
+                                            .changed();
+                                        egui::ComboBox::from_id_salt((
+                                            "filter_type",
+                                            pattern_id,
+                                            part_idx,
+                                        ))
+                                        .selected_text(instrument.synth.filter.filter_type.label())
+                                        .show_ui(ui, |ui| {
+                                            for filter_t in FilterType::ALL {
+                                                changed |= ui
+                                                    .selectable_value(
+                                                        &mut instrument.synth.filter.filter_type,
+                                                        filter_t,
+                                                        filter_t.label(),
+                                                    )
+                                                    .changed();
+                                            }
+                                        });
                                     });
-                                    changed |= ui
-                                        .add(
-                                            egui::Slider::new(
-                                                &mut instrument.synth.bass.semitones,
-                                                -24..=24,
+
+                                    ui.horizontal(|ui| {
+                                        changed |= ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut instrument.synth.filter.cutoff_hz,
+                                                    20.0..=20_000.0,
+                                                )
+                                                .text("Cutoff (Hz)")
+                                                .logarithmic(true)
+                                                .step_by(1.0),
                                             )
-                                            .text("Semitones"),
-                                        )
-                                        .changed();
-                                    changed |= ui
-                                        .add(
-                                            egui::Slider::new(
-                                                &mut instrument.synth.bass.level,
-                                                0.0..=1.0,
+                                            .changed();
+                                        changed |= ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut instrument.synth.filter.resonance,
+                                                    0.5..=10.0,
+                                                )
+                                                .text("Resonance")
+                                                .step_by(0.05),
                                             )
-                                            .text("Level"),
-                                        )
-                                        .changed();
+                                            .changed();
+                                    });
+
+                                    ui.horizontal(|ui| {
+                                        changed |= ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut instrument.synth.filter.env_amount,
+                                                    -1.0..=1.0,
+                                                )
+                                                .text("Env Amount")
+                                                .step_by(0.01),
+                                            )
+                                            .changed();
+                                        changed |= ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut instrument.synth.filter.key_tracking,
+                                                    0.0..=1.0,
+                                                )
+                                                .text("Key Track")
+                                                .step_by(0.01),
+                                            )
+                                            .changed();
+                                    });
+                                });
+
+                                ui.separator();
+                                ui.heading("Envelopes");
+                                ui.columns(2, |columns| {
+                                    columns[0].group(|ui| {
+                                        ui.label(egui::RichText::new("Amp ADSR").strong());
+                                        changed |= ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut instrument.synth.amp_adsr.attack_ms,
+                                                    0.5..=5000.0,
+                                                )
+                                                .text("Attack (ms)")
+                                                .logarithmic(true),
+                                            )
+                                            .changed();
+                                        changed |= ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut instrument.synth.amp_adsr.decay_ms,
+                                                    1.0..=5000.0,
+                                                )
+                                                .text("Decay (ms)")
+                                                .logarithmic(true),
+                                            )
+                                            .changed();
+                                        changed |= ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut instrument.synth.amp_adsr.sustain,
+                                                    0.0..=1.0,
+                                                )
+                                                .text("Sustain")
+                                                .step_by(0.01),
+                                            )
+                                            .changed();
+                                        changed |= ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut instrument.synth.amp_adsr.release_ms,
+                                                    1.0..=5000.0,
+                                                )
+                                                .text("Release (ms)")
+                                                .logarithmic(true),
+                                            )
+                                            .changed();
+                                    });
+
+                                    columns[1].group(|ui| {
+                                        ui.label(egui::RichText::new("Filter ADSR").strong());
+                                        changed |= ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut instrument.synth.filter_adsr.attack_ms,
+                                                    0.5..=5000.0,
+                                                )
+                                                .text("Attack (ms)")
+                                                .logarithmic(true),
+                                            )
+                                            .changed();
+                                        changed |= ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut instrument.synth.filter_adsr.decay_ms,
+                                                    1.0..=5000.0,
+                                                )
+                                                .text("Decay (ms)")
+                                                .logarithmic(true),
+                                            )
+                                            .changed();
+                                        changed |= ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut instrument.synth.filter_adsr.sustain,
+                                                    0.0..=1.0,
+                                                )
+                                                .text("Sustain")
+                                                .step_by(0.01),
+                                            )
+                                            .changed();
+                                        changed |= ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut instrument.synth.filter_adsr.release_ms,
+                                                    1.0..=5000.0,
+                                                )
+                                                .text("Release (ms)")
+                                                .logarithmic(true),
+                                            )
+                                            .changed();
+                                    });
                                 });
                             }
                         });
