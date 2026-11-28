@@ -7,9 +7,9 @@
 - **Playlist and MIDI Patterns**:
   - Start with 4 structural Playlist lanes and add lanes independently of mixer tracks.
   - Compose songs from audio clips and reusable patterns; both types can share any lane.
-  - Each pattern is a named container of independent MIDI parts. Each part is named after its selected plugin, such as **Oxide Synth**, and has its own notes and mixer-track route.
+  - Each pattern is a named container of independent MIDI parts. Each part is named after its selected plugin, such as **OxyGen Synth**, and has its own notes and mixer-track route.
   - A Playlist pattern stays a single movable/duplicable clip and keeps its MIDI parts linked. Double-click the clip or choose **Edit Pattern** to open its Pattern view, which shows aligned rows with each part's plugin-derived name, note preview, volume control, and mixer-track assignment.
-  - MIDI pattern volume, mixer routing, and instrument settings are saved with the project. Standalone Playlist MIDI clips use the default Oxide Synth.
+  - MIDI pattern volume, mixer routing, and instrument settings are saved with the project. Standalone Playlist MIDI clips use the default OxyGen Synth.
   - Place WAV or MP3 audio in the Playlist, then route each audio clip to a mixer track independently of its lane; audio clip duration is mapped to the current tempo.
   - Arrangement clip management:
     - Position and drag Audio Clips, MIDI Clips, and Patterns across musical time.
@@ -49,12 +49,13 @@
   - Effect parameters are bounded and applied on the audio thread through the existing lock-free command queue.
   - DSP buffers are allocated before audio processing begins; the callback performs no effect-related allocations or locking.
 
-- **Built-in Oxide Synth (Phase 13)**:
+- **Built-in OxyGen Synth (Phase 13)**:
   - Each MIDI pattern part can select its own instrument when it is added to a pattern; double-click its plugin-derived name to open the instrument settings, or right-click it to delete, open the Piano Roll, or replace its plugin.
-  - The part name always follows its selected plugin. Oxide Synth exposes three configurable oscillators and a dedicated bass oscillator in its instrument settings.
-  - Oscillators provide sine, triangle, saw, and square waveforms, semitone tuning, and level controls.
+  - The part name always follows its selected plugin. OxyGen Synth exposes three configurable oscillators and a dedicated bass oscillator in its instrument settings.
+  - Oscillators provide sine, triangle, saw, square, and pulse waveforms, semitone tuning, fine detune, unison voices, unison detune, and stereo spread.
+  - Stateful SVF filter (low-pass, high-pass, band-pass) with envelope amount and key-tracking, dual ADSR envelopes for amp and filter, drive saturation, and glide.
   - The Audio Sampler plugin loads WAV or MP3 files as instruments. MIDI pitch transposes the sample relative to C4; choose full-sample one-shot or note-gated playback in the sampler settings.
-  - MIDI pattern parts keep their own plugin settings while routing to their assigned mixer track. Standalone Playlist MIDI clips use the default Oxide Synth.
+  - MIDI pattern parts keep their own plugin settings while routing to their assigned mixer track. Standalone Playlist MIDI clips use the default OxyGen Synth.
   - Per-part instrument settings and embedded samples are saved with the project and included in offline WAV exports.
 
 - **Standard MIDI File Import & Export (Phase 10)**:
