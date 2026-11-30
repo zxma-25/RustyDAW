@@ -2,7 +2,7 @@ use super::arrangement::{Arrangement, ArrangementClipKind};
 use super::clock::TransportClock;
 use super::effects::TrackEffects;
 use super::messages::{AudioCommand, AudioTelemetry, PlaybackSource};
-use super::synth::{InstrumentSample, MidiEvent, SynthVoice};
+use super::synth::{InstrumentSample, MidiEvent, PluginKind, SynthVoice};
 use super::track::{MAX_TRACKS, TrackChannelStrip, is_track_active};
 use super::vst_host::{ExternalPluginManager, HostedMidiEvent};
 use rtrb::{Consumer, Producer};
@@ -374,33 +374,56 @@ impl AudioProcessor {
                 {
                     let event = midi_events[self.midi_event_cursor];
                     if event.end_beat > total_beats && event.track_idx < MAX_TRACKS {
-                        let voice_idx = self
-                            .synth_voices
-                            .iter()
-                            .position(|voice| !voice.active)
-                            .unwrap_or_else(|| {
-                                // Click-free voice stealing: prioritize voices in release (past end_beat),
-                                // then the voice closest to completing its playback or earliest started
-                                self.synth_voices
+                        // Check if this event uses an external plugin
+                        match event.instrument.plugin {
+                            PluginKind::ExternalVst2(slot_id)
+                            | PluginKind::ExternalVst3(slot_id)
+                            | PluginKind::ExternalClap(slot_id) => {
+                                // Send MIDI directly to the external plugin instance
+                                if let Some(pm) = &self.plugin_manager {
+                                    let delta_frames = ((event.start_beat - total_beats) * frames_per_beat).max(0.0) as usize;
+                                    let hosted_event = if event.velocity > 0 {
+                                        HostedMidiEvent::note_on(delta_frames, event.pitch, event.velocity)
+                                    } else {
+                                        HostedMidiEvent::note_off(delta_frames, event.pitch)
+                                    };
+                                    let mut out_l = [raw_track_l[event.track_idx]];
+                                    let mut out_r = [raw_track_r[event.track_idx]];
+                                    let mut outputs: [&mut [f32]; 2] = [&mut out_l, &mut out_r];
+                                    let _ = pm.process_instrument(slot_id, &mut outputs, &[hosted_event]);
+                                    raw_track_l[event.track_idx] = outputs[0][0];
+                                    raw_track_r[event.track_idx] = outputs[1][0];
+                                }
+                            }
+                            _ => {
+                                // Built-in instrument (OxideSynth, AudioSampler)
+                                let voice_idx = self
+                                    .synth_voices
                                     .iter()
-                                    .enumerate()
-                                    .min_by(|(_, left), (_, right)| {
-                                        let left_in_release = total_beats >= left.event.end_beat;
-                                        let right_in_release = total_beats >= right.event.end_beat;
-                                        match (left_in_release, right_in_release) {
-                                            (true, false) => std::cmp::Ordering::Less,
-                                            (false, true) => std::cmp::Ordering::Greater,
-                                            _ => left.event.end_beat.total_cmp(&right.event.end_beat),
-                                        }
-                                    })
-                                    .map(|(index, _)| index)
-                                    .unwrap_or(0)
-                            });
-                        self.synth_voices[voice_idx].start(
-                            event,
-                            self.sample_rate,
-                            &self.instrument_samples,
-                        );
+                                    .position(|voice| !voice.active)
+                                    .unwrap_or_else(|| {
+                                        self.synth_voices
+                                            .iter()
+                                            .enumerate()
+                                            .min_by(|(_, left), (_, right)| {
+                                                let left_in_release = total_beats >= left.event.end_beat;
+                                                let right_in_release = total_beats >= right.event.end_beat;
+                                                match (left_in_release, right_in_release) {
+                                                    (true, false) => std::cmp::Ordering::Less,
+                                                    (false, true) => std::cmp::Ordering::Greater,
+                                                    _ => left.event.end_beat.total_cmp(&right.event.end_beat),
+                                                }
+                                            })
+                                            .map(|(index, _)| index)
+                                            .unwrap_or(0)
+                                    });
+                                self.synth_voices[voice_idx].start(
+                                    event,
+                                    self.sample_rate,
+                                    &self.instrument_samples,
+                                );
+                            }
+                        }
                     }
                     self.midi_event_cursor += 1;
                 }
@@ -415,11 +438,34 @@ impl AudioProcessor {
                     }
                 }
 
-                // Process external instrument plugins on each track
+                // Process external instrument plugins that are globally loaded to tracks (not per-pattern-part)
                 if let Some(pm) = &self.plugin_manager {
                     for track_idx in 0..MAX_TRACKS {
                         for (slot_id, _, slot_track, is_inst) in pm.list_slots() {
                             if slot_track == Some(track_idx) && is_inst {
+                                // Only process if not already handled per-pattern-part above
+                                // Check if any pattern part on this track uses this specific slot_id
+                                let mut skip = false;
+                                let midi_events = match self.playback_source {
+                                    PlaybackSource::Playlist => &self.playlist_midi_events,
+                                    PlaybackSource::Pattern => &self.pattern_midi_events,
+                                };
+                                for event in midi_events.iter().skip(self.midi_event_cursor) {
+                                    if event.track_idx == track_idx && event.end_beat > total_beats {
+                                        if let PluginKind::ExternalVst2(id) | PluginKind::ExternalVst3(id) | PluginKind::ExternalClap(id) = event.instrument.plugin {
+                                            if id == slot_id {
+                                                skip = true;
+                                                break;
+                                            }
+                                        }
+                                    } else if event.start_beat > total_beats {
+                                        break;
+                                    }
+                                }
+                                if skip {
+                                    continue;
+                                }
+
                                 // Collect MIDI events for this track at this frame
                                 let mut hosted_events = Vec::new();
                                 let mut temp_cursor = self.midi_event_cursor;
