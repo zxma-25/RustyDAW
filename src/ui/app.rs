@@ -26,6 +26,7 @@ pub enum ActiveView {
     Timeline,
     Mixer,
     Split,
+    Settings,
 }
 
 #[derive(Clone, Copy)]
@@ -225,6 +226,9 @@ pub struct DawApp {
     plugin_manager_status: Option<String>,
     vst_editor_target: Option<u64>,
 
+    // Settings
+    settings: DawSettings,
+
     // Metering & Telemetry
     meter_l: f32,
     meter_r: f32,
@@ -340,6 +344,7 @@ impl DawApp {
             selected_scanner_tab: 0,
             plugin_manager_status: None,
             vst_editor_target: None,
+            settings,
             meter_l: 0.0,
             meter_r: 0.0,
             telemetry: AudioTelemetry::default(),
@@ -843,24 +848,22 @@ impl DawApp {
         self.save_settings();
     }
 
-    fn save_settings(&self) {
-        let settings = DawSettings {
-            volume: self.volume,
-            bpm: self.bpm,
-            track_volumes: [
-                self.track_strips[0].volume,
-                self.track_strips[1].volume,
-                self.track_strips[2].volume,
-                self.track_strips[3].volume,
-            ],
-            track_pans: [
-                self.track_strips[0].pan,
-                self.track_strips[1].pan,
-                self.track_strips[2].pan,
-                self.track_strips[3].pan,
-            ],
-        };
-        let _ = settings.save_to_file(DawSettings::DEFAULT_FILENAME);
+    fn save_settings(&mut self) {
+        self.settings.volume = self.volume;
+        self.settings.bpm = self.bpm;
+        self.settings.track_volumes = [
+            self.track_strips[0].volume,
+            self.track_strips[1].volume,
+            self.track_strips[2].volume,
+            self.track_strips[3].volume,
+        ];
+        self.settings.track_pans = [
+            self.track_strips[0].pan,
+            self.track_strips[1].pan,
+            self.track_strips[2].pan,
+            self.track_strips[3].pan,
+        ];
+        let _ = self.settings.save_to_file(DawSettings::DEFAULT_FILENAME);
     }
 
     fn mark_project_modified(&mut self) {
@@ -2209,6 +2212,12 @@ impl eframe::App for DawApp {
                     .clicked()
                 {
                     self.active_view = ActiveView::Split;
+                }
+                if ui
+                    .selectable_label(self.active_view == ActiveView::Settings, "⚙ Settings")
+                    .clicked()
+                {
+                    self.active_view = ActiveView::Settings;
                 }
 
                 ui.separator();
@@ -4542,6 +4551,121 @@ impl eframe::App for DawApp {
                 ui.add_space(4.0);
             }
 
+            // 7. SETTINGS SECTION
+            if self.active_view == ActiveView::Settings {
+                ui.group(|ui| {
+                    ui.heading("⚙ Settings");
+                    ui.add_space(8.0);
+
+                    // VST Plugin Custom Paths
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("🔌 VST Plugin Search Paths").strong().size(16.0));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("+ Add Folder").clicked() {
+                                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                                        self.settings.vst_custom_paths.push(folder);
+                                        self.save_settings();
+                                    }
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        if self.settings.vst_custom_paths.is_empty() {
+                            ui.label(egui::RichText::new("No custom VST search paths configured. Click 'Add Folder' to add one.")
+                                .small()
+                                .color(egui::Color32::GRAY));
+                        } else {
+                            egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                                let mut to_remove = None;
+                                for (idx, path) in self.settings.vst_custom_paths.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        ui.label(format!("{}", idx + 1));
+                                        ui.label(egui::RichText::new(path.display().to_string()).small().monospace());
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if ui.small_button("✖ Remove").clicked() {
+                                                to_remove = Some(idx);
+                                            }
+                                            if ui.small_button("📂 Open").clicked() {
+                                                let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+                                            }
+                                        });
+                                    });
+                                }
+                                if let Some(idx) = to_remove {
+                                    self.settings.vst_custom_paths.remove(idx);
+                                    self.save_settings();
+                                }
+                            });
+                        }
+                    });
+
+                    ui.add_space(12.0);
+
+                    // Drumkit/Sample Custom Paths
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("🥁 Drumkit / Sample Search Paths").strong().size(16.0));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("+ Add Folder").clicked() {
+                                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                                        self.settings.drumkit_custom_paths.push(folder);
+                                        self.save_settings();
+                                    }
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        if self.settings.drumkit_custom_paths.is_empty() {
+                            ui.label(egui::RichText::new("No custom drumkit search paths configured. Click 'Add Folder' to add one.")
+                                .small()
+                                .color(egui::Color32::GRAY));
+                        } else {
+                            egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                                let mut to_remove = None;
+                                for (idx, path) in self.settings.drumkit_custom_paths.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        ui.label(format!("{}", idx + 1));
+                                        ui.label(egui::RichText::new(path.display().to_string()).small().monospace());
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if ui.small_button("✖ Remove").clicked() {
+                                                to_remove = Some(idx);
+                                            }
+                                            if ui.small_button("📂 Open").clicked() {
+                                                let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+                                            }
+                                        });
+                                    });
+                                }
+                                if let Some(idx) = to_remove {
+                                    self.settings.drumkit_custom_paths.remove(idx);
+                                    self.save_settings();
+                                }
+                            });
+                        }
+                    });
+
+                    ui.add_space(12.0);
+
+                    // Info
+                    ui.collapsing("ℹ About", |ui| {
+                        ui.label("Oxide DAW v0.1.0");
+                        ui.label("A learning-oriented Digital Audio Workstation built from scratch in Rust");
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Repository:");
+                            ui.hyperlink_to("https://github.com/zxma-25/RustyDAW", "https://github.com/zxma-25/RustyDAW");
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("License:");
+                            ui.label("MIT OR Apache-2.0");
+                        });
+                    });
+                });
+
+                ui.add_space(4.0);
+            }
+
 
                 });
                 });
@@ -4561,8 +4685,9 @@ impl eframe::App for DawApp {
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.button("🔄 Scan Plugins").clicked() {
+                                    self.plugin_scanner.custom_paths = self.settings.vst_custom_paths.clone();
                                     let found = self.plugin_scanner.scan();
-                                    self.plugin_manager_status = Some(format!("Found {} plugins in system paths.", found.len()));
+                                    self.plugin_manager_status = Some(format!("Found {} plugins in system and custom paths.", found.len()));
                                 }
                             });
                         });
