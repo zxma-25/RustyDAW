@@ -5,13 +5,21 @@ use ui::DawApp;
 use ui::logo::generate_oxide_icon_data;
 
 fn main() -> eframe::Result<()> {
+    // Force wgpu to use OpenGL (gl) backend instead of Vulkan to avoid
+    // "SwapchainAcquireSemaphore still in use" errors on Linux/Intel/AMD
+    unsafe {
+        std::env::set_var("WGPU_BACKEND", "gl");
+    }
+
     let app_title = "Oxide - Digital Audio Workstation";
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1020.0, 680.0])
-            .with_min_inner_size([780.0, 480.0])
+            .with_inner_size([1280.0, 720.0])
+            .with_min_inner_size([900.0, 520.0])
             .with_resizable(true)
             .with_title(app_title)
+            .with_decorations(false)
+            .with_transparent(true)
             .with_icon(generate_oxide_icon_data()),
         ..Default::default()
     };

@@ -8,6 +8,7 @@ use crate::audio::{
     project::{LoadedProject, ProjectCapture, ProjectSnapshot},
     render::{OfflineRenderConfig, render_to_wav},
 };
+use crate::ui::icons::IconSet;
 use crate::ui::widgets::{
     ArrangementState, ArrangementWidget, MixerConsole, PianoRollState, PianoRollWidget,
     TimelineView, serum_adsr_screen, serum_filter_screen, serum_knob, serum_wave_screen,
@@ -227,6 +228,13 @@ pub struct DawApp {
     // Settings
     settings: DawSettings,
 
+    // UI State
+    sidebar_open: bool,
+    sidebar_width: f32,
+
+    // Icons
+    icons: IconSet,
+
     // Metering & Telemetry
     meter_l: f32,
     meter_r: f32,
@@ -345,6 +353,9 @@ impl DawApp {
             meter_r: 0.0,
             telemetry: AudioTelemetry::default(),
             _disposed_clips: Vec::new(),
+            sidebar_open: true,
+            sidebar_width: 240.0,
+            icons: IconSet::new(&cc.egui_ctx),
         };
 
         // Send initial state to audio thread
@@ -1830,118 +1841,363 @@ impl eframe::App for DawApp {
             ui.ctx().request_repaint();
         }
 
-        // --- TOP PANEL: Audio Device Status & Master Summary ---
-        egui::Panel::top("top_bar").show(ui, |ui| {
-            ui.add_space(3.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    egui::Image::new(&self.oxide_icon).fit_to_exact_size(egui::vec2(48.0, 48.0)),
-                );
-                ui.heading("OXIDE");
-                ui.add_space(8.0);
+        // --- CUSTOM TITLEBAR (frameless window) ---
+        let titlebar_height = 36.0;
+        egui::Panel::top("titlebar")
+            .frame(egui::Frame::new().fill(egui::Color32::from_rgb(22, 24, 28)).stroke(egui::Stroke::NONE))
+            .exact_size(titlebar_height)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(titlebar_height);
+                    ui.set_max_height(titlebar_height);
+                    // Drag region (left side - icon + title)
+                    let drag_rect = ui
+                        .allocate_ui_with_layout(
+                            egui::vec2(ui.available_width() - 120.0, titlebar_height),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {},
+                        )
+                        .response
+                        .rect;
 
-                if let Some(engine) = &self.engine {
-                    ui.label(format!("Device: {}", engine.device_name));
-                    ui.add_space(8.0);
-                    ui.label(format!("Rate: {} Hz", engine.sample_rate));
-                    ui.add_space(8.0);
-                    ui.label(format!("Channels: {}", engine.channels));
-                } else if let Some(err) = &self.engine_error {
-                    ui.colored_label(egui::Color32::RED, format!("Audio Error: {err}"));
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.menu_button("File", |ui| {
-                    if ui.button("Open Project…   Ctrl+O").clicked() {
-                        self.open_project_dialog(frame);
-                        ui.close();
+                    // Check for drag to move window
+                    if ui.input(|i| i.pointer.button_down(egui::PointerButton::Primary))
+                        && drag_rect.contains(ui.input(|i| i.pointer.hover_pos().unwrap_or_default()))
+                    {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
                     }
-                    if ui.button("Save Project   Ctrl+S").clicked() {
-                        self.save_project(frame, false);
-                        ui.close();
-                    }
-                    if ui.button("Save Project As…   Ctrl+Shift+S").clicked() {
-                        self.save_project(frame, true);
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("Export WAV Mixdown…").clicked() {
-                        self.export_wav_dialog(frame);
-                        ui.close();
-                    }
-                    ui.separator();
-                    ui.label("Project path (chooser fallback):");
+
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.project_path_input)
-                            .desired_width(300.0)
-                            .hint_text("/path/to/session.oxide"),
+                        egui::Image::new(&self.oxide_icon).fit_to_exact_size(egui::vec2(24.0, 24.0)),
                     );
-                    ui.horizontal(|ui| {
-                        if ui.button("Open Path").clicked() {
-                            self.open_project_from_path();
+                    ui.add_space(8.0);
+                    ui.heading(egui::RichText::new("OXIDE").size(18.0).color(egui::Color32::from_rgb(0, 215, 230)));
+                    ui.add_space(16.0);
+
+                    // File menu
+                    ui.menu_button("File", |ui| {
+                        if ui.button("Open Project…   Ctrl+O").clicked() {
+                            self.open_project_dialog(frame);
                             ui.close();
                         }
-                        if ui.button("Save to Path").clicked() {
-                            self.save_project_to_path();
+                        if ui.button("Save Project   Ctrl+S").clicked() {
+                            self.save_project(frame, false);
+                            ui.close();
+                        }
+                        if ui.button("Save Project As…   Ctrl+Shift+S").clicked() {
+                            self.save_project(frame, true);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Export WAV Mixdown…").clicked() {
+                            self.export_wav_dialog(frame);
+                            ui.close();
+                        }
+                        ui.separator();
+                        ui.label("Project path (chooser fallback):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.project_path_input)
+                                .desired_width(300.0)
+                                .hint_text("/path/to/session.oxide"),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.button("Open Path").clicked() {
+                                self.open_project_from_path();
+                                ui.close();
+                            }
+                            if ui.button("Save to Path").clicked() {
+                                self.save_project_to_path();
+                                ui.close();
+                            }
+                        });
+                        ui.separator();
+                        ui.label("WAV output path (44.1 kHz, stereo, 16-bit PCM):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.export_path_input)
+                                .desired_width(300.0)
+                                .hint_text("/path/to/mixdown.wav"),
+                        );
+                        if ui.button("Render WAV to Path").clicked() {
+                            self.export_wav_to_path();
                             ui.close();
                         }
                     });
+
+                    ui.add_space(8.0);
                     ui.separator();
-                    ui.label("WAV output path (44.1 kHz, stereo, 16-bit PCM):");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.export_path_input)
-                            .desired_width(300.0)
-                            .hint_text("/path/to/mixdown.wav"),
-                    );
-                    if ui.button("Render WAV to Path").clicked() {
-                        self.export_wav_to_path();
-                        ui.close();
-                    }
-                });
-                ui.separator();
-                ui.menu_button("Settings", |ui| {
-                    if ui.button("Folders").clicked() {
-                        self.active_view = ActiveView::Settings;
-                        ui.close();
-                    }
-                });
-                ui.separator();
-                ui.label(
-                    self.project_path
-                        .as_ref()
-                        .and_then(|path| path.file_name())
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("Untitled Project"),
-                );
-                if let Some(message) = &self.project_status_message {
+                    ui.add_space(8.0);
+
+                    // Settings menu
+                    ui.menu_button("Settings", |ui| {
+                        if ui.button("Folders").clicked() {
+                            self.active_view = ActiveView::Settings;
+                            ui.close();
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    // Project name
                     ui.label(
-                        egui::RichText::new(message)
-                            .small()
-                            .color(if self.project_dirty {
-                                egui::Color32::from_rgb(240, 180, 90)
-                            } else {
-                                egui::Color32::from_rgb(150, 195, 205)
-                            }),
+                        egui::RichText::new(
+                            self.project_path
+                                .as_ref()
+                                .and_then(|path| path.file_name())
+                                .and_then(|name| name.to_str())
+                                .unwrap_or("Untitled Project"),
+                        )
+                        .strong()
+                        .color(egui::Color32::from_rgb(200, 210, 220)),
                     );
-                }
-                if let Some(message) = &self.export_status_message {
-                    ui.label(
-                        egui::RichText::new(message)
-                            .small()
-                            .color(egui::Color32::from_rgb(130, 205, 235)),
-                    );
-                }
+
+                    if let Some(message) = &self.project_status_message {
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(message)
+                                .small()
+                                .color(if self.project_dirty {
+                                    egui::Color32::from_rgb(240, 180, 90)
+                                } else {
+                                    egui::Color32::from_rgb(150, 195, 205)
+                                }),
+                        );
+                    }
+
+                    if let Some(message) = &self.export_status_message {
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(message)
+                                .small()
+                                .color(egui::Color32::from_rgb(130, 205, 235)),
+                        );
+                    }
+
+                    // Window controls (right side)
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Close button
+                        let close_response = ui.add_sized(
+                            [44.0, titlebar_height],
+                            egui::Button::new(
+                                egui::RichText::new("✕").size(14.0).color(egui::Color32::WHITE),
+                            )
+                            .fill(egui::Color32::TRANSPARENT)
+                            .corner_radius(egui::CornerRadius::ZERO),
+                        );
+                        if close_response.hovered() {
+                            ui.painter().rect_filled(
+                                close_response.rect,
+                                0.0,
+                                egui::Color32::from_rgb(220, 50, 50),
+                            );
+                        }
+                        if close_response.clicked() {
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+
+                        // Maximize/Restore button
+                        let maximize_response = ui.add_sized(
+                            [44.0, titlebar_height],
+                            egui::Button::new(
+                                egui::RichText::new("⬜").size(14.0).color(egui::Color32::WHITE),
+                            )
+                            .fill(egui::Color32::TRANSPARENT)
+                            .corner_radius(egui::CornerRadius::ZERO),
+                        );
+                        if maximize_response.hovered() {
+                            ui.painter().rect_filled(
+                                maximize_response.rect,
+                                0.0,
+                                egui::Color32::from_rgb(55, 60, 70),
+                            );
+                        }
+                        if maximize_response.clicked() {
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false))));
+                        }
+
+                        // Minimize button
+                        let minimize_response = ui.add_sized(
+                            [44.0, titlebar_height],
+                            egui::Button::new(
+                                egui::RichText::new("—").size(16.0).color(egui::Color32::WHITE),
+                            )
+                            .fill(egui::Color32::TRANSPARENT)
+                            .corner_radius(egui::CornerRadius::ZERO),
+                        );
+                        if minimize_response.hovered() {
+                            ui.painter().rect_filled(
+                                minimize_response.rect,
+                                0.0,
+                                egui::Color32::from_rgb(55, 60, 70),
+                            );
+                        }
+                        if minimize_response.clicked() {
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+                    });
+                });
             });
-            ui.add_space(3.0);
-        });
+
+        // --- LEFT SIDEBAR (collapsible file browser) ---
+        if self.sidebar_open {
+            let sidebar_width = self.sidebar_width;
+            egui::Panel::left("sidebar")
+                .frame(egui::Frame::new().fill(egui::Color32::from_rgb(26, 28, 32)).stroke(egui::Stroke::NONE))
+                .resizable(true)
+                .min_size(180.0)
+                .max_size(400.0)
+                .exact_size(sidebar_width)
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        // Sidebar header with toggle
+                        ui.horizontal(|ui| {
+                            self.icons.show(ui, crate::ui::icons::IconName::Browser);
+                            ui.heading(egui::RichText::new("Browser").size(16.0).color(egui::Color32::from_rgb(180, 200, 220)));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("⛶").on_hover_text("Toggle sidebar").clicked() {
+                                    self.sidebar_open = !self.sidebar_open;
+                                }
+                            });
+                        });
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        // Project folder section
+                        ui.label(egui::RichText::new("PROJECT").small().strong().color(egui::Color32::from_rgb(120, 140, 160)));
+                        ui.add_space(4.0);
+                        if let Some(path) = &self.project_path {
+                            if let Some(parent) = path.parent() {
+                                ui.label(egui::RichText::new(parent.display().to_string()).small().monospace().color(egui::Color32::from_rgb(160, 180, 200)));
+                            }
+                            ui.label(egui::RichText::new(path.file_name().unwrap().to_string_lossy()).small().monospace().color(egui::Color32::from_rgb(200, 210, 220)));
+                        } else {
+                            ui.label(egui::RichText::new("No project loaded").small().italics().color(egui::Color32::from_rgb(100, 110, 120)));
+                        }
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        // Audio files section
+                        ui.label(egui::RichText::new("AUDIO FILES").small().strong().color(egui::Color32::from_rgb(120, 140, 160)));
+                        ui.add_space(4.0);
+                        if let Some(clip) = &self.active_clip {
+                            ui.horizontal(|ui| {
+                                self.icons.show(ui, crate::ui::icons::IconName::Audio);
+                                ui.label(egui::RichText::new(&clip.name).small().color(egui::Color32::from_rgb(180, 210, 230)));
+                            });
+                            ui.label(egui::RichText::new(format!("  {} Hz, {:.1}s", clip.sample_rate, clip.duration_seconds())).small().monospace().color(egui::Color32::from_rgb(100, 120, 140)));
+                        } else {
+                            ui.label(egui::RichText::new("No audio clip loaded").small().italics().color(egui::Color32::from_rgb(100, 110, 120)));
+                        }
+                        ui.add_space(4.0);
+                        if ui.button("Load Audio File…").clicked() {
+                            self.open_audio_dialog(frame);
+                        }
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        // MIDI clips section
+                        ui.label(egui::RichText::new("MIDI PATTERNS").small().strong().color(egui::Color32::from_rgb(120, 140, 160)));
+                        ui.add_space(4.0);
+                        if self.patterns.is_empty() {
+                            ui.label(egui::RichText::new("No MIDI patterns").small().italics().color(egui::Color32::from_rgb(100, 110, 120)));
+                        } else {
+                            for pattern in &self.patterns {
+                                ui.horizontal(|ui| {
+                                    self.icons.show(ui, crate::ui::icons::IconName::Pattern);
+                                    ui.label(egui::RichText::new(&pattern.name).small().color(egui::Color32::from_rgb(180, 210, 230)));
+                                });
+                                ui.label(egui::RichText::new(format!("  {} parts, {:.0} beats", pattern.parts.len(), pattern.length_beats)).small().monospace().color(egui::Color32::from_rgb(100, 120, 140)));
+                            }
+                        }
+                        ui.add_space(4.0);
+                        if ui.button("Import MIDI…").clicked() {
+                            self.open_midi_dialog(frame);
+                        }
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        // Plugin browser section
+                        ui.label(egui::RichText::new("PLUGINS").small().strong().color(egui::Color32::from_rgb(120, 140, 160)));
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new("Generative:").small().color(egui::Color32::from_rgb(120, 150, 180)));
+                        for plugin in PluginKind::builtin() {
+                            if plugin.is_generative() {
+                                ui.horizontal(|ui| {
+                                    ui.label("  ▸");
+                                    ui.label(egui::RichText::new(plugin.label()).small().color(egui::Color32::from_rgb(160, 190, 210)));
+                                });
+                            }
+                        }
+                        // External plugins
+                        let slots = self.plugin_manager.list_slots();
+                        for (slot_id, desc, _track, is_inst) in slots {
+                            if is_inst {
+                                let format_label = desc.format.label();
+                                ui.horizontal(|ui| {
+                                    ui.label("  ▸");
+                                    ui.label(egui::RichText::new(format!("{} [{}]", desc.name, format_label)).small().color(egui::Color32::from_rgb(140, 180, 220)));
+                                });
+                            }
+                        }
+                    ui.add_space(4.0);
+                    if ui.button("➕ Add Generative Plugin to Pattern…").clicked() {
+                        if let Some(pattern_id) = self.selected_pattern_id {
+                            self.open_plugin_picker(PluginPickerTarget::AddEmpty {
+                                pattern_id,
+                                track_idx: self.pattern_track_idx,
+                            });
+                        }
+                    }
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Effects:").small().color(egui::Color32::from_rgb(120, 150, 180)));
+                    for plugin in EffectPluginKind::ALL {
+                        ui.horizontal(|ui| {
+                            ui.label("  ▸");
+                            ui.label(egui::RichText::new(plugin.label()).small().color(egui::Color32::from_rgb(160, 190, 210)));
+                        });
+                    }
+                    ui.add_space(4.0);
+                    if ui.button("➕ Add Effect to Track…").clicked() {
+                        self.effect_picker_target = Some(self.selected_mixer_track_idx);
+                        self.effect_picker_selection = EffectPluginKind::OxideLimiter;
+                    }
+
+                    // Store sidebar width when resized
+                    if let Some(rect) = ui.ctx().memory(|mem| mem.area_rect(egui::Id::unique("sidebar"))) {
+                        if rect.width() > 180.0 && rect.width() < 400.0 {
+                            self.sidebar_width = rect.width();
+                        }
+                    }
+                });
+            });
+        } else {
+            // Sidebar collapsed - show expand button on left edge
+            egui::Area::new(egui::Id::new("sidebar_toggle"))
+                .anchor(egui::Align2::LEFT_CENTER, egui::vec2(4.0, 0.0))
+                .show(ui.ctx(), |ui| {
+                    if ui.add_sized([32.0, 48.0], egui::Button::new("◀").fill(egui::Color32::from_rgb(38, 42, 50)))
+                        .on_hover_text("Expand sidebar")
+                        .clicked()
+                    {
+                        self.sidebar_open = true;
+                    }
+                });
+        }
 
         // --- CENTRAL PANEL ---
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("main_workspace_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-            ui.add_space(3.0);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().stroke(egui::Stroke::NONE).fill(egui::Color32::from_rgb(18, 20, 24)))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("main_workspace_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                ui.add_space(3.0);
 
             // Drag-and-drop visual hover feedback
             let is_hovering_file = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
@@ -1955,236 +2211,368 @@ impl eframe::App for DawApp {
                 ui.add_space(3.0);
             }
 
-            // 1. MASTER TRANSPORT & CLOCK BAR
-            ui.group(|ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                    // Play / Pause
-                    let play_text = if self.playing { "⏸ Pause" } else { "▶ Play" };
-                    let play_color = if self.playing {
-                        egui::Color32::from_rgb(210, 160, 30)
-                    } else {
-                        egui::Color32::from_rgb(35, 180, 85)
-                    };
+            // 1. MASTER TRANSPORT BAR (single row, compact)
+            let transport_bg = egui::Color32::from_rgb(22, 24, 28);
+            let transport_border = egui::Color32::from_rgb(45, 48, 55);
+            let accent_cyan = egui::Color32::from_rgb(0, 215, 230);
+            let accent_amber = egui::Color32::from_rgb(255, 185, 45);
+            let accent_green = egui::Color32::from_rgb(35, 180, 85);
+            let accent_orange = egui::Color32::from_rgb(235, 140, 20);
+            let accent_blue = egui::Color32::from_rgb(35, 130, 220);
+            let text_primary = egui::Color32::from_rgb(220, 230, 240);
+            let text_secondary = egui::Color32::from_rgb(140, 160, 180);
+            let text_muted = egui::Color32::from_rgb(90, 100, 115);
+            let bg_panel = egui::Color32::from_rgb(26, 28, 32);
+            let bg_hover = egui::Color32::from_rgb(38, 42, 50);
+            let bg_active = egui::Color32::from_rgb(45, 52, 60);
 
-                    if ui
-                        .add_sized([85.0, 30.0], egui::Button::new(play_text).fill(play_color))
-                        .clicked()
-                    {
-                        if self.playing {
-                            self.send_command(AudioCommand::Pause);
+            egui::Frame::new().stroke(egui::Stroke::NONE)
+                .fill(transport_bg)
+                .stroke(egui::Stroke::new(1.0, transport_border))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+
+                        // --- Transport Controls ---
+                        // Play / Pause
+                        let play_tooltip = if self.playing { "Pause (Space)" } else { "Play (Space)" };
+                        let play_color = if self.playing { accent_amber } else { accent_green };
+                        let play_handle = if self.playing {
+                            self.icons.get(crate::ui::icons::IconName::Pause)
                         } else {
-                            if (self.active_view == ActiveView::PianoRoll || self.active_view == ActiveView::Pattern)
-                                && (self.editing_pattern_id.is_some() || self.selected_pattern_id.is_some())
-                            {
-                                if self.playback_source != PlaybackSource::Pattern {
-                                    self.playback_source = PlaybackSource::Pattern;
-                                    self.send_command(AudioCommand::SetPlaybackSource(self.playback_source));
-                                    self.sync_pattern_arrangement_with_engine();
+                            self.icons.get(crate::ui::icons::IconName::Play)
+                        };
+                        let play_response = ui.add_sized(
+                            [40.0, 32.0],
+                            egui::Button::image(egui::Image::new(play_handle).fit_to_exact_size(egui::vec2(20.0, 20.0)))
+                                .fill(play_color)
+                                .corner_radius(egui::CornerRadius::same(4)),
+                        );
+                        if play_response.on_hover_text(play_tooltip).clicked() {
+                            if self.playing {
+                                self.send_command(AudioCommand::Pause);
+                            } else {
+                                if (self.active_view == ActiveView::PianoRoll || self.active_view == ActiveView::Pattern)
+                                    && (self.editing_pattern_id.is_some() || self.selected_pattern_id.is_some())
+                                {
+                                    if self.playback_source != PlaybackSource::Pattern {
+                                        self.playback_source = PlaybackSource::Pattern;
+                                        self.send_command(AudioCommand::SetPlaybackSource(self.playback_source));
+                                        self.sync_pattern_arrangement_with_engine();
+                                    }
                                 }
+                                self.send_command(AudioCommand::Play);
                             }
-                            self.send_command(AudioCommand::Play);
                         }
-                    }
 
-                    // Stop
-                    if ui.add_sized([65.0, 30.0], egui::Button::new("⏹ Stop")).clicked() {
-                        self.send_command(AudioCommand::Stop);
-                    }
+                        // Stop
+                        if ui
+                            .add_sized(
+                                [40.0, 32.0],
+                                egui::Button::new(
+                                    egui::RichText::new("⏹").size(16.0).color(text_primary),
+                                )
+                                .fill(bg_panel)
+                                .corner_radius(egui::CornerRadius::same(4))
+                                .stroke(egui::Stroke::new(1.0, transport_border)),
+                            )
+                            .on_hover_text("Stop")
+                            .clicked()
+                        {
+                            self.send_command(AudioCommand::Stop);
+                        }
 
-                    // Loop
-                    let loop_color = if self.looping {
-                        egui::Color32::from_rgb(45, 120, 215)
-                    } else {
-                        egui::Color32::from_rgb(55, 55, 60)
-                    };
-                    if ui
-                        .add_sized([75.0, 30.0], egui::Button::new("🔁 Loop").fill(loop_color))
-                        .clicked()
-                    {
-                        self.looping = !self.looping;
-                        self.send_command(AudioCommand::SetLooping(self.looping));
-                        self.mark_project_modified();
-                    }
+                        // Loop
+                        let loop_active = self.looping;
+                        if ui
+                            .add_sized(
+                                [44.0, 32.0],
+                                egui::Button::new(
+                                    egui::RichText::new("🔁").size(14.0).color(if loop_active { egui::Color32::from_rgb(18, 20, 24) } else { text_primary }),
+                                )
+                                .fill(if loop_active { accent_blue } else { bg_panel })
+                                .corner_radius(egui::CornerRadius::same(4))
+                                .stroke(egui::Stroke::new(1.0, if loop_active { accent_blue } else { transport_border })),
+                            )
+                            .on_hover_text("Loop")
+                            .clicked()
+                        {
+                            self.looping = !self.looping;
+                            self.send_command(AudioCommand::SetLooping(self.looping));
+                            self.mark_project_modified();
+                        }
 
-                    ui.separator();
-                    let pat_active = self.playback_source == PlaybackSource::Pattern;
-                    let song_active = self.playback_source == PlaybackSource::Playlist;
-                    if ui
-                        .add_sized(
-                            [50.0, 30.0],
-                            egui::Button::new(egui::RichText::new("PAT").strong()).fill(if pat_active {
-                                egui::Color32::from_rgb(235, 140, 20)
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        // --- Playback Source (PAT/SONG) ---
+                        let pat_active = self.playback_source == PlaybackSource::Pattern;
+                        let song_active = self.playback_source == PlaybackSource::Playlist;
+                        if ui
+                            .add_sized(
+                                [50.0, 32.0],
+                                egui::Button::new(
+                                    egui::RichText::new("PAT").strong().size(12.0).color(if pat_active { egui::Color32::from_rgb(18, 20, 24) } else { text_primary }),
+                                )
+                                .fill(if pat_active { accent_orange } else { bg_panel })
+                                .corner_radius(egui::CornerRadius::same(4))
+                                .stroke(egui::Stroke::new(1.0, if pat_active { accent_orange } else { transport_border })),
+                            )
+                            .on_hover_text("Pattern mode: Play active pattern")
+                            .clicked()
+                        {
+                            self.playback_source = PlaybackSource::Pattern;
+                            self.send_command(AudioCommand::SetPlaybackSource(self.playback_source));
+                            self.sync_pattern_arrangement_with_engine();
+                            self.mark_project_modified();
+                        }
+                        if ui
+                            .add_sized(
+                                [56.0, 32.0],
+                                egui::Button::new(
+                                    egui::RichText::new("SONG").strong().size(12.0).color(if song_active { egui::Color32::from_rgb(18, 20, 24) } else { text_primary }),
+                                )
+                                .fill(if song_active { accent_cyan } else { bg_panel })
+                                .corner_radius(egui::CornerRadius::same(4))
+                                .stroke(egui::Stroke::new(1.0, if song_active { accent_cyan } else { transport_border })),
+                            )
+                                .on_hover_text("Song mode: Play Playlist arrangement")
+                                .clicked()
+                            {
+                            self.playback_source = PlaybackSource::Playlist;
+                            self.send_command(AudioCommand::SetPlaybackSource(self.playback_source));
+                            self.sync_arrangement_with_engine();
+                            self.mark_project_modified();
+                        }
+
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        // --- Time Display ---
+                        let m_time = self.clock.frame_to_musical_time(self.telemetry.playhead_frame);
+                        let bar_beat = m_time.format_bar_beat();
+                        let timecode = m_time.format_timecode();
+
+                        egui::Frame::new().stroke(egui::Stroke::NONE)
+                            .fill(bg_panel)
+                            .stroke(egui::Stroke::new(1.0, transport_border))
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                                    ui.label(
+                                        egui::RichText::new(bar_beat)
+                                            .font(egui::FontId::monospace(18.0))
+                                            .color(accent_cyan),
+                                    );
+                                    ui.separator();
+                                    ui.label(
+                                        egui::RichText::new(timecode)
+                                            .font(egui::FontId::monospace(14.0))
+                                            .color(text_secondary),
+                                    );
+                                });
+                            });
+
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        // --- Tempo / BPM ---
+                        ui.label(egui::RichText::new("BPM").size(11.0).color(text_muted));
+                        let bpm_drag = egui::DragValue::new(&mut self.bpm)
+                            .speed(0.5)
+                            .range(30.0..=300.0)
+                            .suffix(" BPM")
+                            .custom_formatter(|v, _| format!("{:.0}", v));
+                        let bpm_response = ui.add_sized([80.0, 28.0], bpm_drag);
+                        if bpm_response.changed() {
+                            self.clock.bpm = self.bpm;
+                            self.send_command(AudioCommand::SetBpm(self.bpm));
+                            self.persist_settings();
+                        }
+
+                        // Tap Tempo
+                        if ui
+                            .add_sized(
+                                [44.0, 28.0],
+                                egui::Button::new(
+                                    egui::RichText::new("TAP").strong().size(11.0).color(text_primary),
+                                )
+                                .fill(bg_panel)
+                                .corner_radius(egui::CornerRadius::same(4))
+                                .stroke(egui::Stroke::new(1.0, transport_border)),
+                            )
+                            .on_hover_text("Tap Tempo")
+                            .clicked()
+                        {
+                            self.handle_tap_tempo();
+                        }
+
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        // --- Time Signature ---
+                        ui.label(
+                            egui::RichText::new(format!("{}/{}", self.time_sig_num, self.time_sig_den))
+                                .font(egui::FontId::monospace(14.0))
+                                .color(text_secondary),
+                        );
+
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        // --- Metronome ---
+                        let metronome_active = self.metronome_enabled;
+                        let metronome_flash = self.playing && self.telemetry.is_downbeat;
+                        let metronome_color = if metronome_active {
+                            if metronome_flash {
+                                egui::Color32::from_rgb(0, 240, 200)
+                            } else if self.playing && self.telemetry.sixteenth == 1 {
+                                accent_amber
                             } else {
-                                egui::Color32::from_rgb(50, 52, 58)
-                            }),
-                        )
-                        .on_hover_text("Pattern mode: Play active pattern")
-                        .clicked()
-                    {
-                        self.playback_source = PlaybackSource::Pattern;
-                        self.send_command(AudioCommand::SetPlaybackSource(self.playback_source));
-                        self.sync_pattern_arrangement_with_engine();
-                        self.mark_project_modified();
-                    }
-                    if ui
-                        .add_sized(
-                            [56.0, 30.0],
-                            egui::Button::new(egui::RichText::new("SONG").strong()).fill(if song_active {
-                                egui::Color32::from_rgb(35, 130, 220)
-                            } else {
-                                egui::Color32::from_rgb(50, 52, 58)
-                            }),
-                        )
-                        .on_hover_text("Song mode: Play Playlist arrangement")
-                        .clicked()
-                    {
-                        self.playback_source = PlaybackSource::Playlist;
-                        self.send_command(AudioCommand::SetPlaybackSource(self.playback_source));
-                        self.sync_arrangement_with_engine();
-                        self.mark_project_modified();
-                    }
-
-ui.separator();
-
-                    // --- Digital Musical Time Counter Display ---
-                    let m_time = self.clock.frame_to_musical_time(self.telemetry.playhead_frame);
-                    ui.group(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(m_time.format_bar_beat())
-                                    .font(egui::FontId::monospace(16.0))
-                                    .color(egui::Color32::from_rgb(0, 230, 190)),
-                            );
-                            ui.separator();
-                            ui.label(
-                                egui::RichText::new(m_time.format_timecode())
-                                    .font(egui::FontId::monospace(13.0))
-                                    .color(egui::Color32::from_rgb(180, 210, 230)),
-                            );
-                        });
-                    });
-
-                    ui.separator();
-
-                    // --- Tempo / BPM & Tap Tempo ---
-                    ui.label("BPM:");
-                    let bpm_drag = egui::DragValue::new(&mut self.bpm)
-                        .speed(0.5)
-                        .range(30.0..=300.0)
-                        .suffix(" BPM");
-                    if ui.add(bpm_drag).changed() {
-                        self.clock.bpm = self.bpm;
-                        self.send_command(AudioCommand::SetBpm(self.bpm));
-                        self.persist_settings();
-                    }
-
-                    if ui.button("TAP").clicked() {
-                        self.handle_tap_tempo();
-                    }
-
-                    ui.separator();
-                    ui.label(format!("{}/{}", self.time_sig_num, self.time_sig_den));
-
-                    ui.separator();
-
-                    // --- Metronome Controls ---
-                    let metronome_color = if self.metronome_enabled {
-                        if self.playing && self.telemetry.is_downbeat {
-                            egui::Color32::from_rgb(0, 240, 200)
-                        } else if self.playing && self.telemetry.sixteenth == 1 {
-                            egui::Color32::from_rgb(230, 190, 40)
+                                accent_cyan
+                            }
                         } else {
-                            egui::Color32::from_rgb(40, 130, 220)
+                            text_muted
+                        };
+                        if ui
+                            .add_sized(
+                                [40.0, 28.0],
+                                egui::Button::new(
+                                    egui::RichText::new("🔔").size(14.0).color(if metronome_active { egui::Color32::from_rgb(18, 20, 24) } else { text_primary }),
+                                )
+                                .fill(if metronome_active { metronome_color } else { bg_panel })
+                                .corner_radius(egui::CornerRadius::same(4))
+                                .stroke(egui::Stroke::new(1.0, if metronome_active { metronome_color } else { transport_border })),
+                            )
+                            .on_hover_text("Metronome")
+                            .clicked()
+                        {
+                            self.metronome_enabled = !self.metronome_enabled;
+                            self.send_command(AudioCommand::SetMetronome(self.metronome_enabled));
+                            self.mark_project_modified();
                         }
-                    } else {
-                        egui::Color32::from_rgb(55, 55, 60)
-                    };
 
-                    if ui
-                        .add_sized(
-                            [80.0, 30.0],
-                            egui::Button::new("🔔 Click").fill(metronome_color),
-                        )
-                        .clicked()
-                    {
-                        self.metronome_enabled = !self.metronome_enabled;
-                        self.send_command(AudioCommand::SetMetronome(self.metronome_enabled));
-                        self.mark_project_modified();
-                    }
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
 
-                    ui.separator();
-
-                    ui.label("Master Output");
-                    let master_db = if self.volume > 1e-4 {
-                        20.0 * self.volume.log10()
-                    } else {
-                        -60.0
-                    };
-                    if ui
-                        .add_sized(
-                            [110.0, 24.0],
+                        // --- Master Volume ---
+                        ui.label(egui::RichText::new("MASTER").size(11.0).color(text_muted));
+                        let master_db = if self.volume > 1e-4 {
+                            20.0 * self.volume.log10()
+                        } else {
+                            -60.0
+                        };
+                        let volume_response = ui.add_sized(
+                            [120.0, 28.0],
                             egui::Slider::new(&mut self.volume, 0.0..=1.0)
-                                .show_value(false),
-                        )
-                        .on_hover_text("Master output level; separate from the metronome and pattern volumes")
-                        .changed()
-                    {
-                        self.send_command(AudioCommand::SetVolume(self.volume));
-                        self.persist_settings();
-                    }
-                    ui.label(format!("{master_db:.1} dB"));
+                                .show_value(false)
+                                .text_color(text_primary),
+                        );
+                        if volume_response.changed() {
+                            self.send_command(AudioCommand::SetVolume(self.volume));
+                            self.persist_settings();
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("{master_db:.1} dB"))
+                                .font(egui::FontId::monospace(11.0))
+                                .color(text_secondary),
+                        );
 
-                    ui.separator();
-                    ui.label("Project Mute");
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
 
-                    // Mute
-                    let mute_text = if self.muted { "🔇 Muted" } else { "🔊 Mute" };
-                    if ui.selectable_label(self.muted, mute_text).clicked() {
-                        self.muted = !self.muted;
-                        self.send_command(AudioCommand::Mute(self.muted));
-                        self.mark_project_modified();
-                    }
+                        // --- Mute ---
+                        let mute_active = self.muted;
+                        if ui
+                            .add_sized(
+                                [40.0, 28.0],
+                                egui::Button::new(
+                                    egui::RichText::new(if mute_active { "🔇" } else { "🔊" }).size(14.0).color(if mute_active { egui::Color32::from_rgb(18, 20, 24) } else { text_primary }),
+                                )
+                                .fill(if mute_active { egui::Color32::from_rgb(200, 70, 70) } else { bg_panel })
+                                .corner_radius(egui::CornerRadius::same(4))
+                                .stroke(egui::Stroke::new(1.0, if mute_active { egui::Color32::from_rgb(200, 70, 70) } else { transport_border })),
+                            )
+                            .on_hover_text("Mute/Unmute")
+                            .clicked()
+                        {
+                            self.muted = !self.muted;
+                            self.send_command(AudioCommand::Mute(self.muted));
+                            self.mark_project_modified();
+                        }
+                    });
                 });
-            });
 
             ui.add_space(4.0);
 
-            // 2. VIEW SELECTOR TABS
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .selectable_label(
-                        self.active_view == ActiveView::Arrangement,
-                        "🎼 Playlist  F5",
-                    )
-                    .clicked()
-                {
+            // 2. VIEW SELECTOR TABS (styled)
+            let tab_bg = egui::Color32::from_rgb(26, 28, 32);
+            let tab_active_bg = egui::Color32::from_rgb(38, 42, 50);
+            let tab_border = egui::Color32::from_rgb(45, 48, 55);
+            let accent_cyan = egui::Color32::from_rgb(0, 215, 230);
+            let text_primary = egui::Color32::from_rgb(220, 230, 240);
+            let text_muted = egui::Color32::from_rgb(90, 100, 115);
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+
+                // Playlist
+                let playlist_handle = self.icons.get(crate::ui::icons::IconName::Playlist);
+                let playlist_response = ui.add_sized(
+                    [130.0, 32.0],
+                    egui::Button::image(egui::Image::new(playlist_handle).fit_to_exact_size(egui::vec2(16.0, 16.0)))
+                        .fill(if self.active_view == ActiveView::Arrangement { tab_active_bg } else { tab_bg })
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .stroke(egui::Stroke::new(1.0, if self.active_view == ActiveView::Arrangement { accent_cyan } else { tab_border })),
+                );
+                if playlist_response.clicked() {
                     self.active_view = ActiveView::Arrangement;
                     self.playback_source = PlaybackSource::Playlist;
                     self.send_command(AudioCommand::SetPlaybackSource(self.playback_source));
                 }
-                if self
+
+                // Pattern
+                let pattern_available = self
                     .selected_pattern_id
                     .and_then(|id| self.patterns.iter().find(|pattern| pattern.id == id))
-                    .is_some()
-                    && ui
-                        .selectable_label(
-                            self.active_view == ActiveView::Pattern,
-                            "🧩 Pattern",
-                        )
-                        .clicked()
-                {
-                    if let Some(pattern_id) = self.selected_pattern_id {
-                        self.open_pattern_view(pattern_id);
+                    .is_some();
+                if pattern_available {
+                    let pattern_handle = self.icons.get(crate::ui::icons::IconName::Pattern);
+                    let pattern_response = ui.add_sized(
+                        [130.0, 32.0],
+                        egui::Button::image(egui::Image::new(pattern_handle).fit_to_exact_size(egui::vec2(16.0, 16.0)))
+                            .fill(if self.active_view == ActiveView::Pattern { tab_active_bg } else { tab_bg })
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .stroke(egui::Stroke::new(1.0, if self.active_view == ActiveView::Pattern { accent_cyan } else { tab_border })),
+                    );
+                    if pattern_response.clicked() {
+                        if let Some(pattern_id) = self.selected_pattern_id {
+                            self.open_pattern_view(pattern_id);
+                        }
                     }
                 }
-                if ui
-                    .selectable_label(
-                        self.active_view == ActiveView::PianoRoll,
-                        "🎹 Piano Roll  F7",
-                    )
-                    .clicked()
-                {
+
+                // Piano Roll
+                let piano_handle = self.icons.get(crate::ui::icons::IconName::PianoRoll);
+                let piano_response = ui.add_sized(
+                    [130.0, 32.0],
+                    egui::Button::image(egui::Image::new(piano_handle).fit_to_exact_size(egui::vec2(16.0, 16.0)))
+                        .fill(if self.active_view == ActiveView::PianoRoll { tab_active_bg } else { tab_bg })
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .stroke(egui::Stroke::new(1.0, if self.active_view == ActiveView::PianoRoll { accent_cyan } else { tab_border })),
+                );
+                if piano_response.clicked() {
                     self.active_view = ActiveView::PianoRoll;
                     if self.editing_pattern_id.is_some() || self.selected_pattern_id.is_some() {
                         self.playback_source = PlaybackSource::Pattern;
@@ -2192,38 +2580,55 @@ ui.separator();
                         self.sync_pattern_arrangement_with_engine();
                     }
                 }
-                if ui
-                    .selectable_label(
-                        self.active_view == ActiveView::Mixer,
-                        "🎛 Mixer  F9",
-                    )
-                    .clicked()
-                {
+
+                // Mixer
+                let mixer_handle = self.icons.get(crate::ui::icons::IconName::Mixer);
+                let mixer_response = ui.add_sized(
+                    [130.0, 32.0],
+                    egui::Button::image(egui::Image::new(mixer_handle).fit_to_exact_size(egui::vec2(16.0, 16.0)))
+                        .fill(if self.active_view == ActiveView::Mixer { tab_active_bg } else { tab_bg })
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .stroke(egui::Stroke::new(1.0, if self.active_view == ActiveView::Mixer { accent_cyan } else { tab_border })),
+                );
+                if mixer_response.clicked() {
                     self.active_view = ActiveView::Mixer;
                 }
-                if ui
-                    .selectable_label(
-                        self.active_view == ActiveView::Timeline,
-                        "🌊 Audio Editor  F6",
-                    )
-                    .clicked()
-                {
+
+                // Audio Editor
+                let audio_handle = self.icons.get(crate::ui::icons::IconName::Playlist);
+                let audio_response = ui.add_sized(
+                    [130.0, 32.0],
+                    egui::Button::image(egui::Image::new(audio_handle).fit_to_exact_size(egui::vec2(16.0, 16.0)))
+                        .fill(if self.active_view == ActiveView::Timeline { tab_active_bg } else { tab_bg })
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .stroke(egui::Stroke::new(1.0, if self.active_view == ActiveView::Timeline { accent_cyan } else { tab_border })),
+                );
+                if audio_response.clicked() {
                     self.active_view = ActiveView::Timeline;
                 }
-                if ui
-                    .selectable_label(self.active_view == ActiveView::Split, "◫ Split View")
-                    .clicked()
-                {
+
+                // Split
+                let split_handle = self.icons.get(crate::ui::icons::IconName::Playlist); // reuse for split
+                let split_response = ui.add_sized(
+                    [130.0, 32.0],
+                    egui::Button::image(egui::Image::new(split_handle).fit_to_exact_size(egui::vec2(16.0, 16.0)))
+                        .fill(if self.active_view == ActiveView::Split { tab_active_bg } else { tab_bg })
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .stroke(egui::Stroke::new(1.0, if self.active_view == ActiveView::Split { accent_cyan } else { tab_border })),
+                );
+                if split_response.clicked() {
                     self.active_view = ActiveView::Split;
                 }
 
+                ui.add_space(8.0);
                 ui.separator();
+                ui.add_space(8.0);
                 ui.label(
                     egui::RichText::new(
                         "MIDI clips play through OxyGen Synth on their routed mixer track.",
                     )
-                    .small()
-                    .color(egui::Color32::from_rgb(180, 200, 220)),
+                    .size(11.0)
+                    .color(text_muted),
                 );
             });
 
@@ -2231,141 +2636,222 @@ ui.separator();
 
             // 2.5 ARRANGEMENT SECTION (Phase 8: Multi-Lane Horizontal Timeline)
             if self.active_view == ActiveView::Arrangement || self.active_view == ActiveView::Split {
-                ui.group(|ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.heading("🎼 Playlist");
-                        ui.separator();
+                let section_bg = egui::Color32::from_rgb(22, 24, 28);
+                let section_border = egui::Color32::from_rgb(45, 48, 55);
+                let accent_cyan = egui::Color32::from_rgb(0, 215, 230);
+                let accent_amber = egui::Color32::from_rgb(255, 185, 45);
+                let text_primary = egui::Color32::from_rgb(220, 230, 240);
+                let text_secondary = egui::Color32::from_rgb(140, 160, 180);
+                let text_muted = egui::Color32::from_rgb(90, 100, 115);
+                let bg_panel = egui::Color32::from_rgb(26, 28, 32);
+                let bg_hover = egui::Color32::from_rgb(38, 42, 50);
 
-                        // Snap Grid Dropdown
-                        ui.label("Snap:");
-                        egui::ComboBox::from_id_salt("arrangement_snap_combo")
-                            .selected_text(self.arrangement_state.snap_grid.label())
-                            .width(105.0)
-                            .show_ui(ui, |ui| {
-                                for snap in SnapGrid::ALL {
-                                    if ui
-                                        .selectable_value(
+                egui::Frame::new().stroke(egui::Stroke::NONE)
+                    .fill(section_bg)
+                    .stroke(egui::Stroke::new(1.0, section_border))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                            ui.heading(
+                                egui::RichText::new("🎼 Playlist")
+                                    .size(18.0)
+                                    .color(text_primary),
+                            );
+                            ui.separator();
+
+                            // Snap Grid Dropdown
+                            ui.label(
+                                egui::RichText::new("Snap:").color(text_muted),
+                            );
+                            egui::ComboBox::from_id_salt("arrangement_snap_combo")
+                                .selected_text(
+                                    egui::RichText::new(self.arrangement_state.snap_grid.label())
+                                        .color(text_primary),
+                                )
+                                .width(105.0)
+                                .show_ui(ui, |ui| {
+                                    ui.style_mut().visuals.selection.bg_fill = bg_hover;
+                                    ui.style_mut().visuals.selection.stroke = egui::Stroke::new(1.0, accent_cyan);
+                                    for snap in SnapGrid::ALL {
+                                        ui.selectable_value(
                                             &mut self.arrangement_state.snap_grid,
                                             snap,
-                                            snap.label(),
-                                        )
-                                        .clicked()
-                                    {}
-                                }
-                            });
-
-                        // Zoom Controls
-                        ui.separator();
-                        ui.label("Zoom:");
-                        if ui.button("➖").clicked() {
-                            self.arrangement_state.beat_width =
-                                (self.arrangement_state.beat_width - 4.0).max(12.0);
-                        }
-                        if ui.button("➕").clicked() {
-                            self.arrangement_state.beat_width =
-                                (self.arrangement_state.beat_width + 4.0).min(80.0);
-                        }
-                        if ui.button("Reset").clicked() {
-                            self.arrangement_state.beat_width = 26.0;
-                        }
-
-                        // Total Bars Selection
-                        ui.separator();
-                        ui.label("Bars:");
-                        for &bars in &[8, 16, 32] {
-                            if ui
-                                .selectable_label(self.arrangement.total_bars == bars, format!("{bars}b"))
-                                .clicked()
-                            {
-                                self.arrangement.total_bars = bars;
-                                self.sync_arrangement_with_engine();
-                            }
-                        }
-
-                        // Loop Region Toggle
-                        ui.separator();
-                        let mut loop_en = self.arrangement.loop_enabled;
-                        if ui.checkbox(&mut loop_en, "Loop:").changed() {
-                            self.arrangement.loop_enabled = loop_en;
-                            self.sync_arrangement_with_engine();
-                        }
-                        if loop_en {
-                            ui.label(format!(
-                                "Bars {}-{}",
-                                self.arrangement.loop_start_bar,
-                                self.arrangement.loop_end_bar
-                            ));
-                        }
-
-                        // Action Buttons
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("✨ Load MIDI Demo").clicked() {
-                                self.arrangement = Arrangement::create_demo_project(44_100);
-                                self.sync_arrangement_with_engine();
-                                self.arrangement_status_message =
-                                    Some("Loaded a 16-bar MIDI-only demo arrangement.".to_string());
-                            }
-
-                            if let Some(clip_id) = self.arrangement_state.selected_clip_id {
-                                if ui.button("🗑 Delete").clicked() {
-                                    self.arrangement.remove_clip(clip_id);
-                                    self.arrangement_state.selected_clip_id = None;
-                                    self.sync_arrangement_with_engine();
-                                    self.arrangement_status_message = Some("Clip deleted.".to_string());
-                                }
-                                if ui.button("⎘ Duplicate").clicked() {
-                                    if let Some(new_id) = self.arrangement.duplicate_clip(clip_id) {
-                                        self.arrangement_state.selected_clip_id = Some(new_id);
-                                        self.sync_arrangement_with_engine();
-                                        self.arrangement_status_message =
-                                            Some("Clip duplicated.".to_string());
+                                            egui::RichText::new(snap.label()).color(text_primary),
+                                        );
                                     }
+                                });
+
+                            // Zoom Controls
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new("Zoom:").color(text_muted),
+                            );
+                            let icon_btn = |ui: &mut egui::Ui, label: &str| -> egui::Response {
+                                ui.add_sized(
+                                    [32.0, 28.0],
+                                    egui::Button::new(
+                                        egui::RichText::new(label).size(14.0).color(text_primary),
+                                    )
+                                    .fill(bg_panel)
+                                    .corner_radius(egui::CornerRadius::same(4))
+                                    .stroke(egui::Stroke::new(1.0, section_border)),
+                                )
+                            };
+                            if icon_btn(ui, "➖").clicked() {
+                                self.arrangement_state.beat_width =
+                                    (self.arrangement_state.beat_width - 4.0).max(12.0);
+                            }
+                            if icon_btn(ui, "➕").clicked() {
+                                self.arrangement_state.beat_width =
+                                    (self.arrangement_state.beat_width + 4.0).min(80.0);
+                            }
+                            if icon_btn(ui, "⟳").on_hover_text("Reset zoom").clicked() {
+                                self.arrangement_state.beat_width = 26.0;
+                            }
+
+                            // Total Bars Selection
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new("Bars:").color(text_muted),
+                            );
+                            for &bars in &[8, 16, 32] {
+                                let active = self.arrangement.total_bars == bars;
+                                if ui
+                                    .add_sized(
+                                        [40.0, 28.0],
+                                        egui::Button::new(
+                                            egui::RichText::new(format!("{bars}b"))
+                                                .strong()
+                                                .size(11.0)
+                                                .color(if active { egui::Color32::from_rgb(18, 20, 24) } else { text_primary }),
+                                        )
+                                        .fill(if active { accent_cyan } else { bg_panel })
+                                        .corner_radius(egui::CornerRadius::same(4))
+                                        .stroke(egui::Stroke::new(1.0, if active { accent_cyan } else { section_border })),
+                                    )
+                                    .clicked()
+                                {
+                                    self.arrangement.total_bars = bars;
+                                    self.sync_arrangement_with_engine();
                                 }
-                                if let Some(clip) = self.arrangement.find_clip(clip_id) {
-                                    if clip.kind == ArrangementClipKind::Midi {
-                                        if ui.button("✏ Edit in Piano Roll").clicked() {
-                                            if let Some(midi) = &clip.midi_clip {
-                                                self.active_midi_clip = midi.clone();
-                                                self.editing_arrangement_clip_id = Some(clip.id);
-                                                self.editing_pattern_id = None;
-                                                self.active_view = ActiveView::PianoRoll;
+                            }
+
+                            // Loop Region Toggle
+                            ui.separator();
+                            let mut loop_en = self.arrangement.loop_enabled;
+                            let checkbox_response = ui.checkbox(
+                                &mut loop_en,
+                                egui::RichText::new("Loop:").color(text_muted),
+                            );
+                            if checkbox_response.changed() {
+                                self.arrangement.loop_enabled = loop_en;
+                                self.sync_arrangement_with_engine();
+                            }
+                            if loop_en {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Bars {}-{}",
+                                        self.arrangement.loop_start_bar,
+                                        self.arrangement.loop_end_bar
+                                    ))
+                                    .size(11.0)
+                                    .color(text_secondary),
+                                );
+                            }
+
+                            // Action Buttons
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let action_btn = |ui: &mut egui::Ui, label: &str, color: egui::Color32| -> egui::Response {
+                                    ui.add_sized(
+                                        [100.0, 28.0],
+                                        egui::Button::new(
+                                            egui::RichText::new(label).size(11.0).color(egui::Color32::from_rgb(18, 20, 24)),
+                                        )
+                                        .fill(color)
+                                        .corner_radius(egui::CornerRadius::same(4)),
+                                    )
+                                };
+                                let secondary_btn = |ui: &mut egui::Ui, label: &str| -> egui::Response {
+                                    ui.add_sized(
+                                        [100.0, 28.0],
+                                        egui::Button::new(
+                                            egui::RichText::new(label).size(11.0).color(text_primary),
+                                        )
+                                        .fill(bg_panel)
+                                        .corner_radius(egui::CornerRadius::same(4))
+                                        .stroke(egui::Stroke::new(1.0, section_border)),
+                                    )
+                                };
+
+                                if action_btn(ui, "✨ Load MIDI Demo", accent_amber).clicked() {
+                                    self.arrangement = Arrangement::create_demo_project(44_100);
+                                    self.sync_arrangement_with_engine();
+                                    self.arrangement_status_message =
+                                        Some("Loaded a 16-bar MIDI-only demo arrangement.".to_string());
+                                }
+
+                                if let Some(clip_id) = self.arrangement_state.selected_clip_id {
+                                    if secondary_btn(ui, "🗑 Delete").clicked() {
+                                        self.arrangement.remove_clip(clip_id);
+                                        self.arrangement_state.selected_clip_id = None;
+                                        self.sync_arrangement_with_engine();
+                                        self.arrangement_status_message = Some("Clip deleted.".to_string());
+                                    }
+                                    if secondary_btn(ui, "⎘ Duplicate").clicked() {
+                                        if let Some(new_id) = self.arrangement.duplicate_clip(clip_id) {
+                                            self.arrangement_state.selected_clip_id = Some(new_id);
+                                            self.sync_arrangement_with_engine();
+                                            self.arrangement_status_message =
+                                                Some("Clip duplicated.".to_string());
+                                        }
+                                    }
+                                    if let Some(clip) = self.arrangement.find_clip(clip_id) {
+                                        if clip.kind == ArrangementClipKind::Midi {
+                                            if secondary_btn(ui, "✏ Edit in Piano Roll").clicked() {
+                                                if let Some(midi) = &clip.midi_clip {
+                                                    self.active_midi_clip = midi.clone();
+                                                    self.editing_arrangement_clip_id = Some(clip.id);
+                                                    self.editing_pattern_id = None;
+                                                    self.active_view = ActiveView::PianoRoll;
+                                                }
+                                            }
+                                        } else if clip.kind == ArrangementClipKind::Pattern
+                                            && secondary_btn(ui, "✏ Edit Pattern").clicked()
+                                        {
+                                            if let Some(pattern_id) = clip.pattern_id {
+                                                self.open_pattern_view(pattern_id);
                                             }
                                         }
-                                    } else if clip.kind == ArrangementClipKind::Pattern
-                                        && ui.button("✏ Edit Pattern").clicked()
-                                    {
-                                        if let Some(pattern_id) = clip.pattern_id {
-                                            self.open_pattern_view(pattern_id);
+                                    }
+                                }
+
+                                if action_btn(ui, "➕ Add Pattern", accent_cyan).clicked() {
+                                    self.create_pattern_in_playlist();
+                                }
+
+                                let add_lane_enabled = self.arrangement.lane_count
+                                    < crate::audio::arrangement::MAX_ARRANGEMENT_LANES;
+                                let add_lane = ui.add_enabled_ui(add_lane_enabled, |ui| {
+                                    action_btn(ui, "＋ Add Lane", accent_cyan)
+                                });
+                                if add_lane.inner.clicked() {
+                                    match self.arrangement.add_lane() {
+                                        Ok(lane_idx) => {
+                                            self.mark_project_modified();
+                                            self.arrangement_status_message =
+                                                Some(format!("Added Playlist lane {}.", lane_idx + 1));
+                                        }
+                                        Err(error) => {
+                                            self.arrangement_status_message = Some(error);
                                         }
                                     }
                                 }
-                            }
-
-                            if ui.button("➕ Add Pattern").clicked() {
-                                self.create_pattern_in_playlist();
-                            }
-
-                            let add_lane = ui
-                                .add_enabled(
-                                    self.arrangement.lane_count
-                                        < crate::audio::arrangement::MAX_ARRANGEMENT_LANES,
-                                    egui::Button::new("＋ Add Lane"),
-                                )
-                                .on_hover_text("Add a structural Playlist lane");
-                            if add_lane.clicked() {
-                                match self.arrangement.add_lane() {
-                                    Ok(lane_idx) => {
-                                        self.mark_project_modified();
-                                        self.arrangement_status_message =
-                                            Some(format!("Added Playlist lane {}.", lane_idx + 1));
-                                    }
-                                    Err(error) => {
-                                        self.arrangement_status_message = Some(error);
-                                    }
-                                }
-                            }
+                            });
                         });
                     });
+                    ui.add_space(2.0);
 
                     if let Some((clip_id, mixer_track_idx)) = self
                         .arrangement_state
@@ -2377,42 +2863,55 @@ ui.separator();
                                 .map(|clip| (clip_id, clip.mixer_track_idx))
                         })
                     {
-                        ui.horizontal(|ui| {
-                            ui.label("Selected audio mixer track:");
-                            let mut selected_track = mixer_track_idx;
-                            egui::ComboBox::from_id_salt(("playlist_audio_mixer", clip_id))
-                                .selected_text(&self.tracks[selected_track].name)
-                                .show_ui(ui, |ui| {
-                                    for (track_idx, track) in self
-                                        .tracks
-                                        .iter()
-                                        .take(self.mixer_track_count)
-                                        .enumerate()
-                                    {
-                                        ui.selectable_value(
-                                            &mut selected_track,
-                                            track_idx,
-                                            &track.name,
-                                        );
+                        egui::Frame::new().stroke(egui::Stroke::NONE)
+                            .fill(bg_panel)
+                            .stroke(egui::Stroke::new(1.0, section_border))
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Selected audio mixer track:").color(text_muted),
+                                    );
+                                    let mut selected_track = mixer_track_idx;
+                                    egui::ComboBox::from_id_salt(("playlist_audio_mixer", clip_id))
+                                        .selected_text(
+                                            egui::RichText::new(&self.tracks[selected_track].name).color(text_primary),
+                                        )
+                                        .show_ui(ui, |ui| {
+                                            ui.style_mut().visuals.selection.bg_fill = bg_hover;
+                                            ui.style_mut().visuals.selection.stroke = egui::Stroke::new(1.0, accent_cyan);
+                                            for (track_idx, track) in self
+                                                .tracks
+                                                .iter()
+                                                .take(self.mixer_track_count)
+                                                .enumerate()
+                                            {
+                                                ui.selectable_value(
+                                                    &mut selected_track,
+                                                    track_idx,
+                                                    egui::RichText::new(&track.name).color(text_primary),
+                                                );
+                                            }
+                                        });
+                                    if selected_track != mixer_track_idx {
+                                        if let Some(clip) =
+                                            self.arrangement.find_clip_mut(clip_id)
+                                        {
+                                            clip.mixer_track_idx = selected_track;
+                                        }
+                                        self.sync_arrangement_with_engine();
+                                        self.mark_project_modified();
                                     }
                                 });
-                            if selected_track != mixer_track_idx {
-                                if let Some(clip) =
-                                    self.arrangement.find_clip_mut(clip_id)
-                                {
-                                    clip.mixer_track_idx = selected_track;
-                                }
-                                self.sync_arrangement_with_engine();
-                                self.mark_project_modified();
-                            }
-                        });
+                            });
                     }
 
                     if let Some(msg) = &self.arrangement_status_message {
                         ui.label(
                             egui::RichText::new(msg)
-                                .small()
-                                .color(egui::Color32::from_rgb(175, 205, 235)),
+                                .size(11.0)
+                                .color(text_secondary),
                         );
                     }
 
@@ -2512,10 +3011,8 @@ ui.separator();
                                 self.sync_arrangement_with_engine();
                             }
                         });
-                });
-
-                ui.add_space(4.0);
-            }
+                    ui.add_space(4.0);
+                }
 
             if self.active_view == ActiveView::Pattern {
                 ui.group(|ui| {
@@ -2883,16 +3380,15 @@ ui.separator();
                                     );
                                 }
 
-                                // External plugins from plugin manager
+                                // External plugins from plugin manager (already loaded)
                                 let slots = self.plugin_manager.list_slots();
-                                for (slot_id, desc, track, is_inst) in slots {
+                                for (slot_id, desc, _track, is_inst) in slots {
                                     if is_inst {
                                         let external_plugin = match desc.format {
                                             crate::audio::vst_host::PluginFormat::Vst2 => PluginKind::ExternalVst2(slot_id),
                                             crate::audio::vst_host::PluginFormat::Vst3 => PluginKind::ExternalVst3(slot_id),
                                             crate::audio::vst_host::PluginFormat::Clap => PluginKind::ExternalClap(slot_id),
                                         };
-                                        let format_label = desc.format.label();
                                         ui.selectable_value(
                                             &mut self.plugin_picker_selection,
                                             external_plugin,
@@ -2907,6 +3403,34 @@ ui.separator();
                                     }
                                 }
                             });
+
+                        // Discovered plugins (not yet loaded) - separate section with Load buttons
+                        let sample_rate = self.engine.as_ref().map(|e| e.sample_rate as f64).unwrap_or(44100.0);
+                        let discovered = &self.plugin_scanner.discovered;
+                        let generative_discovered: Vec<_> = discovered.iter().filter(|d| d.plugin_type.is_generative()).collect();
+                        if !generative_discovered.is_empty() {
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.label(egui::RichText::new("Discovered Generative Plugins (click Load to use):").small().color(egui::Color32::from_rgb(140, 160, 185)));
+                            ui.add_space(4.0);
+                            for disc in generative_discovered {
+                                let is_loaded = self.plugin_manager.list_slots().iter().any(|(_, d, _, _)| d.id == disc.id);
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(format!("{} [{}]", disc.name, disc.format.label())).small().color(egui::Color32::from_rgb(180, 200, 220)));
+                                    if is_loaded {
+                                        ui.label(egui::RichText::new("✓ Loaded").small().color(egui::Color32::from_rgb(140, 220, 140)));
+                                    } else if ui.button("Load").clicked() {
+                                        if let Err(e) = self.plugin_manager.load_plugin(disc.clone(), None, sample_rate) {
+                                            self.plugin_manager_status = Some(format!("Failed to load {}: {}", disc.name, e));
+                                        } else {
+                                            self.plugin_manager_status = Some(format!("Loaded {} as generative plugin", disc.name));
+                                            self.plugin_picker_target = Some(target.clone());
+                                        }
+                                    }
+                                });
+                            }
+                        }
+
                         ui.add_space(4.0);
                         ui.label(
                             egui::RichText::new("Looking for effects? Effect plugins (Oxide Limiter, EQ, Delay, Reverb, Compressor) are hosted on mixer track inserts and the Master Bus.")
@@ -4695,9 +5219,9 @@ ui.separator();
             }
 
 
-                });
-                });
 
+                });
+                });
             // 6. External Plugin Parameters Editor Window
             if let Some(target_slot_id) = self.vst_editor_target {
                 let mut open = true;
