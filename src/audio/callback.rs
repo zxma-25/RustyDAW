@@ -4,6 +4,7 @@ use super::effects::TrackEffects;
 use super::messages::{AudioCommand, AudioTelemetry, PlaybackSource};
 use super::synth::{InstrumentSample, MidiEvent, SynthVoice};
 use super::track::{MAX_TRACKS, TrackChannelStrip, is_track_active};
+use super::vst_host::{ExternalPluginManager, HostedMidiEvent};
 use rtrb::{Consumer, Producer};
 use std::f32::consts::PI;
 use std::sync::Arc;
@@ -18,6 +19,9 @@ pub struct AudioProcessor {
     muted: bool,
     is_playing: bool,
     playback_source: PlaybackSource,
+
+    // External plugin manager (VST2/VST3/CLAP)
+    plugin_manager: Option<ExternalPluginManager>,
 
     // Audio Clip / Timeline state
     current_clip: Option<Arc<[f32]>>,
@@ -81,6 +85,7 @@ impl AudioProcessor {
             muted: false,
             is_playing: false,
             playback_source: PlaybackSource::Playlist,
+            plugin_manager: None,
 
             current_clip: None,
             clip_frames: 0,
@@ -130,6 +135,10 @@ impl AudioProcessor {
             telemetry_producer,
             disposal_producer,
         }
+    }
+
+    pub fn set_plugin_manager(&mut self, manager: ExternalPluginManager) {
+        self.plugin_manager = Some(manager);
     }
 
     #[inline]
@@ -406,6 +415,40 @@ impl AudioProcessor {
                     }
                 }
 
+                // Process external instrument plugins on each track
+                if let Some(pm) = &self.plugin_manager {
+                    for track_idx in 0..MAX_TRACKS {
+                        for (slot_id, _, slot_track, is_inst) in pm.list_slots() {
+                            if slot_track == Some(track_idx) && is_inst {
+                                // Collect MIDI events for this track at this frame
+                                let mut hosted_events = Vec::new();
+                                let mut temp_cursor = self.midi_event_cursor;
+                                while temp_cursor < midi_events.len() {
+                                    let event = midi_events[temp_cursor];
+                                    if event.track_idx == track_idx && event.end_beat > total_beats {
+                                        let delta_frames = ((event.start_beat - total_beats) * frames_per_beat).max(0.0) as usize;
+                                        if event.velocity > 0 {
+                                            hosted_events.push(HostedMidiEvent::note_on(delta_frames, event.pitch, event.velocity));
+                                        } else {
+                                            hosted_events.push(HostedMidiEvent::note_off(delta_frames, event.pitch));
+                                        }
+                                    } else if event.start_beat > total_beats {
+                                        break;
+                                    }
+                                    temp_cursor += 1;
+                                }
+
+                                let mut out_l = [raw_track_l[track_idx]];
+                                let mut out_r = [raw_track_r[track_idx]];
+                                let mut outputs: [&mut [f32]; 2] = [&mut out_l, &mut out_r];
+                                let _ = pm.process_instrument(slot_id, &mut outputs, &hosted_events);
+                                raw_track_l[track_idx] = outputs[0][0];
+                                raw_track_r[track_idx] = outputs[1][0];
+                            }
+                        }
+                    }
+                }
+
                 // Standalone Track 0 Audio Clip Fallback
                 if !arrangement_has_audio && play_clip {
                     if let Some(clip) = &self.current_clip {
@@ -423,8 +466,29 @@ impl AudioProcessor {
                 let mut master_l = 0.0f32;
                 let mut master_r = 0.0f32;
                 for track_idx in 0..MAX_TRACKS {
+                    let mut cur_l = raw_track_l[track_idx];
+                    let mut cur_r = raw_track_r[track_idx];
+
+                    // Process external track insert effects if any
+                    if let Some(pm) = &self.plugin_manager {
+                        let in_l = [cur_l];
+                        let in_r = [cur_r];
+                        let mut out_l = [cur_l];
+                        let mut out_r = [cur_r];
+                        let inputs: [&[f32]; 2] = [&in_l, &in_r];
+                        let mut outputs: [&mut [f32]; 2] = [&mut out_l, &mut out_r];
+
+                        for (slot_id, _, slot_track, is_inst) in pm.list_slots() {
+                            if slot_track == Some(track_idx) && !is_inst {
+                                let _ = pm.process_effect(slot_id, &inputs, &mut outputs);
+                                cur_l = outputs[0][0];
+                                cur_r = outputs[1][0];
+                            }
+                        }
+                    }
+
                     let (track_l, track_r) = self.track_effects[track_idx]
-                        .process_sample(raw_track_l[track_idx], raw_track_r[track_idx]);
+                        .process_sample(cur_l, cur_r);
                     let (track_l, track_r) =
                         self.track_strips[track_idx].process_sample(track_l, track_r, SMOOTHING);
                     if is_track_active(track_idx, &self.track_strips) {
@@ -487,8 +551,27 @@ impl AudioProcessor {
                 }
 
                 // Apply master volume and master insert effects
-                let pre_master_l = master_l * self.volume;
-                let pre_master_r = master_r * self.volume;
+                let mut pre_master_l = master_l * self.volume;
+                let mut pre_master_r = master_r * self.volume;
+
+                // Process external Master insert effects if any
+                if let Some(pm) = &self.plugin_manager {
+                    let in_l = [pre_master_l];
+                    let in_r = [pre_master_r];
+                    let mut out_l = [pre_master_l];
+                    let mut out_r = [pre_master_r];
+                    let inputs: [&[f32]; 2] = [&in_l, &in_r];
+                    let mut outputs: [&mut [f32]; 2] = [&mut out_l, &mut out_r];
+
+                    for (slot_id, _, slot_track, is_inst) in pm.list_slots() {
+                        if slot_track.is_none() && !is_inst {
+                            let _ = pm.process_effect(slot_id, &inputs, &mut outputs);
+                            pre_master_l = outputs[0][0];
+                            pre_master_r = outputs[1][0];
+                        }
+                    }
+                }
+
                 let (out_l, out_r) = self
                     .master_effects
                     .process_sample(pre_master_l, pre_master_r);

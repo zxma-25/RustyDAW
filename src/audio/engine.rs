@@ -10,6 +10,7 @@ pub struct AudioEngineHandle {
     pub cmd_producer: Producer<AudioCommand>,
     pub telemetry_consumer: Consumer<AudioTelemetry>,
     pub disposal_consumer: Consumer<Arc<[f32]>>,
+    pub plugin_manager: super::vst_host::ExternalPluginManager,
     pub device_name: String,
     pub sample_rate: u32,
     pub channels: u16,
@@ -49,6 +50,9 @@ impl AudioEngine {
         );
 
         let err_fn = |err| eprintln!("Audio stream error: {err}");
+
+        let plugin_manager = super::vst_host::ExternalPluginManager::new();
+        processor.set_plugin_manager(plugin_manager.clone());
 
         let stream = match sample_format {
             SampleFormat::F32 => device.build_output_stream(
@@ -106,6 +110,7 @@ impl AudioEngine {
             cmd_producer,
             telemetry_consumer,
             disposal_consumer,
+            plugin_manager,
             device_name,
             sample_rate,
             channels,

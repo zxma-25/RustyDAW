@@ -217,6 +217,14 @@ pub struct DawApp {
     effect_editor_target: Option<(usize, EffectPluginKind)>,
     eq_active_band: usize,
 
+    // External VST2 / VST3 / CLAP Plugin Hosting
+    plugin_scanner: crate::audio::vst_host::PluginScanner,
+    plugin_manager: crate::audio::vst_host::ExternalPluginManager,
+    show_plugin_manager_window: bool,
+    selected_scanner_tab: usize,
+    plugin_manager_status: Option<String>,
+    vst_editor_target: Option<u64>,
+
     // Metering & Telemetry
     meter_l: f32,
     meter_r: f32,
@@ -237,6 +245,8 @@ impl DawApp {
         let clock = TransportClock::new(sample_rate as f64, settings.bpm, 4, 4);
         let initial_midi = MidiClip::new("MIDI Pattern 1", 4.0);
         let arrangement = Arrangement::new(16);
+        let plugin_manager = engine.as_ref().map(|e| e.plugin_manager.clone()).unwrap_or_default();
+        let plugin_scanner = crate::audio::vst_host::PluginScanner::new();
 
         let tracks = TrackMetadata::default_tracks();
         let track_strips = std::array::from_fn(|index| {
@@ -324,6 +334,12 @@ impl DawApp {
             effect_picker_selection: EffectPluginKind::OxideLimiter,
             effect_editor_target: None,
             eq_active_band: 0,
+            plugin_scanner,
+            plugin_manager,
+            show_plugin_manager_window: false,
+            selected_scanner_tab: 0,
+            plugin_manager_status: None,
+            vst_editor_target: None,
             meter_l: 0.0,
             meter_r: 0.0,
             telemetry: AudioTelemetry::default(),
@@ -2193,6 +2209,11 @@ impl eframe::App for DawApp {
                     .clicked()
                 {
                     self.active_view = ActiveView::Split;
+                }
+
+                ui.separator();
+                if ui.button("🔌 VST / CLAP Host").clicked() {
+                    self.show_plugin_manager_window = !self.show_plugin_manager_window;
                 }
 
                 ui.separator();
@@ -4524,6 +4545,165 @@ impl eframe::App for DawApp {
 
                 });
                 });
+
+            // 6. External VST2 / VST3 / CLAP Plugin Manager Window
+            if self.show_plugin_manager_window {
+                let mut open = true;
+                egui::Window::new("🔌 External Plugin Host (VST2 / VST3 / CLAP)")
+                    .open(&mut open)
+                    .default_size(egui::vec2(680.0, 480.0))
+                    .resizable(true)
+                    .show(ui.ctx(), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.selected_scanner_tab, 0, "Discovered Plugins");
+                            ui.selectable_value(&mut self.selected_scanner_tab, 1, "Active Instances");
+                            ui.selectable_value(&mut self.selected_scanner_tab, 2, "Search Paths");
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("🔄 Scan Plugins").clicked() {
+                                    let found = self.plugin_scanner.scan();
+                                    self.plugin_manager_status = Some(format!("Found {} plugins in system paths.", found.len()));
+                                }
+                            });
+                        });
+                        ui.separator();
+
+                        if let Some(status) = &self.plugin_manager_status {
+                            ui.colored_label(egui::Color32::from_rgb(120, 215, 230), status);
+                            ui.add_space(4.0);
+                        }
+
+                        match self.selected_scanner_tab {
+                            0 => {
+                                ui.label(egui::RichText::new("Installed plugins found on this system:").small());
+                                egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                                    if self.plugin_scanner.discovered.is_empty() {
+                                        ui.vertical_centered(|ui| {
+                                            ui.add_space(20.0);
+                                            ui.label("No external plugins discovered yet. Click 'Scan Plugins' above.");
+                                            ui.add_space(20.0);
+                                        });
+                                    } else {
+                                        for p in &self.plugin_scanner.discovered {
+                                            ui.group(|ui| {
+                                                ui.horizontal(|ui| {
+                                                    let format_color = match p.format {
+                                                        crate::audio::vst_host::PluginFormat::Vst2 => egui::Color32::from_rgb(255, 180, 50),
+                                                        crate::audio::vst_host::PluginFormat::Vst3 => egui::Color32::from_rgb(60, 200, 255),
+                                                        crate::audio::vst_host::PluginFormat::Clap => egui::Color32::from_rgb(140, 235, 80),
+                                                    };
+                                                    ui.colored_label(format_color, format!("[{}]", p.format.label()));
+                                                    ui.label(egui::RichText::new(&p.name).strong());
+                                                    ui.label(egui::RichText::new(format!("({})", p.vendor)).small());
+
+                                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                        if ui.button("Load to Master").clicked() {
+                                                            match self.plugin_manager.load_plugin(p.clone(), None, 44100.0) {
+                                                                Ok(id) => {
+                                                                    self.plugin_manager_status = Some(format!("Loaded '{}' into Master chain (ID #{id}).", p.name));
+                                                                }
+                                                                Err(e) => {
+                                                                    self.plugin_manager_status = Some(format!("Failed to load '{}': {e}", p.name));
+                                                                }
+                                                            }
+                                                        }
+                                                        if ui.button("Load to Track 1").clicked() {
+                                                            match self.plugin_manager.load_plugin(p.clone(), Some(0), 44100.0) {
+                                                                Ok(id) => {
+                                                                    self.plugin_manager_status = Some(format!("Loaded '{}' into Track 1 chain (ID #{id}).", p.name));
+                                                                }
+                                                                Err(e) => {
+                                                                    self.plugin_manager_status = Some(format!("Failed to load '{}': {e}", p.name));
+                                                                }
+                                                            }
+                                                        }
+                                                    });
+                                                });
+                                                ui.label(egui::RichText::new(p.path.to_string_lossy()).small().color(egui::Color32::GRAY));
+                                            });
+                                        }
+                                    }
+                                });
+                            }
+                            1 => {
+                                ui.label(egui::RichText::new("Active Plugin Instances (Audio Thread):").small());
+                                egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                                    let slots = self.plugin_manager.list_slots();
+                                    if slots.is_empty() {
+                                        ui.vertical_centered(|ui| {
+                                            ui.add_space(20.0);
+                                            ui.label("No active plugin instances loaded.");
+                                            ui.add_space(20.0);
+                                        });
+                                    } else {
+                                        for (id, desc, track, _is_inst) in slots {
+                                            ui.group(|ui| {
+                                                ui.horizontal(|ui| {
+                                                    let target_name = if let Some(t) = track {
+                                                        format!("Track {}", t + 1)
+                                                    } else {
+                                                        "Master Bus".to_string()
+                                                    };
+                                                    ui.label(egui::RichText::new(format!("#{id} {} [{}]", desc.name, desc.format.label())).strong());
+                                                    ui.colored_label(egui::Color32::from_rgb(180, 210, 255), format!("-> {target_name}"));
+
+                                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                        if ui.button("✖ Unload").clicked() {
+                                                            self.plugin_manager.unload_plugin(id);
+                                                            self.plugin_manager_status = Some(format!("Unloaded plugin #{id}."));
+                                                        }
+                                                        if ui.button("⚙ Parameters").clicked() {
+                                                            self.vst_editor_target = Some(id);
+                                                        }
+                                                    });
+                                                });
+                                            });
+                                        }
+                                    }
+                                });
+                            }
+                            _ => {
+                                ui.label(egui::RichText::new("Standard & Custom Search Paths:").small());
+                                for path in crate::audio::vst_host::PluginScanner::default_search_paths() {
+                                    ui.label(format!("• {}", path.display()));
+                                }
+                            }
+                        }
+                    });
+                if !open {
+                    self.show_plugin_manager_window = false;
+                }
+            }
+
+            // 7. External Plugin Parameters Editor Window
+            if let Some(target_slot_id) = self.vst_editor_target {
+                let mut open = true;
+                let mut params = self.plugin_manager.get_parameters(target_slot_id);
+                egui::Window::new(format!("Plugin #{target_slot_id} Parameters"))
+                    .open(&mut open)
+                    .default_size(egui::vec2(380.0, 320.0))
+                    .resizable(true)
+                    .show(ui.ctx(), |ui| {
+                        if params.is_empty() {
+                            ui.label("No automatable parameters exposed by this plugin.");
+                        } else {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                for p in &mut params {
+                                    let mut val = p.value;
+                                    ui.horizontal(|ui| {
+                                        ui.label(&p.name);
+                                        if ui.add(egui::Slider::new(&mut val, p.min..=p.max).suffix(&p.label)).changed() {
+                                            let _ = self.plugin_manager.set_parameter(target_slot_id, p.id, val);
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                    });
+                if !open {
+                    self.vst_editor_target = None;
+                }
+            }
 
         if self.pending_project_open.is_some() {
             let mut window_open = true;
