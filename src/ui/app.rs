@@ -1903,6 +1903,13 @@ impl eframe::App for DawApp {
                     }
                 });
                 ui.separator();
+                ui.menu_button("Settings", |ui| {
+                    if ui.button("Folders").clicked() {
+                        self.active_view = ActiveView::Settings;
+                        ui.close();
+                    }
+                });
+                ui.separator();
                 ui.label(
                     self.project_path
                         .as_ref()
@@ -2042,7 +2049,7 @@ impl eframe::App for DawApp {
                         self.mark_project_modified();
                     }
 
-                    ui.separator();
+ui.separator();
 
                     // --- Digital Musical Time Counter Display ---
                     let m_time = self.clock.frame_to_musical_time(self.telemetry.playhead_frame);
@@ -2212,12 +2219,6 @@ impl eframe::App for DawApp {
                     .clicked()
                 {
                     self.active_view = ActiveView::Split;
-                }
-                if ui
-                    .selectable_label(self.active_view == ActiveView::Settings, "⚙ Settings")
-                    .clicked()
-                {
-                    self.active_view = ActiveView::Settings;
                 }
 
                 ui.separator();
