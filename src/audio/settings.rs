@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct DawSettings {
@@ -7,6 +7,8 @@ pub struct DawSettings {
     pub bpm: f64,
     pub track_volumes: [f32; 4],
     pub track_pans: [f32; 4],
+    pub vst_custom_paths: Vec<PathBuf>,
+    pub drumkit_custom_paths: Vec<PathBuf>,
 }
 
 impl Default for DawSettings {
@@ -16,6 +18,8 @@ impl Default for DawSettings {
             bpm: 120.0,
             track_volumes: [0.85, 0.80, 0.85, 0.50],
             track_pans: [0.0, -0.15, 0.15, 0.0],
+            vst_custom_paths: Vec::new(),
+            drumkit_custom_paths: Vec::new(),
         }
     }
 }
@@ -90,6 +94,24 @@ impl DawSettings {
                                 settings.track_pans[3] = num.clamp(-1.0, 1.0);
                             }
                         }
+                        key if key.starts_with("vst_path_") => {
+                            if let Ok(idx) = key.trim_start_matches("vst_path_").parse::<usize>() {
+                                if idx < settings.vst_custom_paths.len() {
+                                    settings.vst_custom_paths[idx] = PathBuf::from(val);
+                                } else {
+                                    settings.vst_custom_paths.push(PathBuf::from(val));
+                                }
+                            }
+                        }
+                        key if key.starts_with("drumkit_path_") => {
+                            if let Ok(idx) = key.trim_start_matches("drumkit_path_").parse::<usize>() {
+                                if idx < settings.drumkit_custom_paths.len() {
+                                    settings.drumkit_custom_paths[idx] = PathBuf::from(val);
+                                } else {
+                                    settings.drumkit_custom_paths.push(PathBuf::from(val));
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -99,7 +121,7 @@ impl DawSettings {
     }
 
     pub fn save_to_file<P: AsRef<Path>>(&self, path: P) -> Result<(), String> {
-        let content = format!(
+        let mut content = format!(
             "# Oxide DAW persistent configuration\n\
              volume = {:.3}\n\
              bpm = {:.1}\n\
@@ -122,6 +144,14 @@ impl DawSettings {
             self.track_pans[2],
             self.track_pans[3],
         );
+
+        for (idx, p) in self.vst_custom_paths.iter().enumerate() {
+            content.push_str(&format!("vst_path_{} = \"{}\"\n", idx, p.display()));
+        }
+        for (idx, p) in self.drumkit_custom_paths.iter().enumerate() {
+            content.push_str(&format!("drumkit_path_{} = \"{}\"\n", idx, p.display()));
+        }
+
         fs::write(path, content).map_err(|e| format!("Failed to write settings: {e}"))
     }
 }
@@ -137,6 +167,8 @@ mod tests {
             bpm: 135.0,
             track_volumes: [0.9, 0.7, 0.85, 0.4],
             track_pans: [-0.25, 0.5, 0.0, -0.75],
+            vst_custom_paths: vec![PathBuf::from("/custom/vst1"), PathBuf::from("/custom/vst2")],
+            drumkit_custom_paths: vec![PathBuf::from("/custom/drumkit1")],
         };
 
         let temp_dir = std::env::temp_dir();
@@ -153,6 +185,11 @@ mod tests {
         assert!((loaded.track_volumes[1] - 0.7).abs() < 1e-3);
         assert!((loaded.track_pans[0] - (-0.25)).abs() < 1e-3);
         assert!((loaded.track_pans[1] - 0.5).abs() < 1e-3);
+        assert_eq!(loaded.vst_custom_paths.len(), 2);
+        assert_eq!(loaded.vst_custom_paths[0], PathBuf::from("/custom/vst1"));
+        assert_eq!(loaded.vst_custom_paths[1], PathBuf::from("/custom/vst2"));
+        assert_eq!(loaded.drumkit_custom_paths.len(), 1);
+        assert_eq!(loaded.drumkit_custom_paths[0], PathBuf::from("/custom/drumkit1"));
 
         let _ = fs::remove_file(path);
     }

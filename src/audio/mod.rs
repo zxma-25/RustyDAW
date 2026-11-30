@@ -12,6 +12,7 @@ pub mod render;
 pub mod settings;
 pub mod synth;
 pub mod track;
+pub mod vst_host;
 
 #[allow(unused_imports)]
 pub use arrangement::{Arrangement, ArrangementClip, ArrangementClipKind, SnapGrid};

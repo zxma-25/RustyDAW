@@ -446,6 +446,10 @@ pub enum PluginKind {
     #[default]
     OxideSynth,
     AudioSampler,
+    // External plugins (VST2, VST3, CLAP) - store plugin manager slot ID
+    ExternalVst2(u64),
+    ExternalVst3(u64),
+    ExternalClap(u64),
 }
 
 impl PluginKind {
@@ -453,6 +457,9 @@ impl PluginKind {
         match self {
             Self::OxideSynth => "OxyGen Synth",
             Self::AudioSampler => "Audio Sampler",
+            Self::ExternalVst2(_) => "External VST2",
+            Self::ExternalVst3(_) => "External VST3",
+            Self::ExternalClap(_) => "External CLAP",
         }
     }
 
@@ -478,10 +485,16 @@ impl PluginKind {
             Self::AudioSampler => {
                 "Generative sampler playing back and pitch-tracking loaded audio samples"
             }
+            Self::ExternalVst2(_) => "External VST2 plugin loaded from plugin manager",
+            Self::ExternalVst3(_) => "External VST3 plugin loaded from plugin manager",
+            Self::ExternalClap(_) => "External CLAP plugin loaded from plugin manager",
         }
     }
 
-    pub const ALL: [Self; 2] = [Self::OxideSynth, Self::AudioSampler];
+    /// Returns built-in plugins only (for use in ALL constant)
+    pub fn builtin() -> [Self; 2] {
+        [Self::OxideSynth, Self::AudioSampler]
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
