@@ -360,9 +360,9 @@ pub struct DawApp {
     pattern_name_input: String,
     rename_pattern_target: Option<u64>,
     rename_pattern_input: String,
+    playlist_pattern_options_target: Option<u64>,
     pattern_track_idx: usize,
     pattern_status_message: Option<String>,
-    midi_part_dialog: Option<(u64, usize)>,
     plugin_picker_target: Option<PluginPickerTarget>,
     plugin_picker_selection: PluginKind,
     plugin_editor_part: Option<(u64, usize)>,
@@ -493,9 +493,9 @@ impl DawApp {
             pattern_name_input: "Pattern 1".to_string(),
             rename_pattern_target: None,
             rename_pattern_input: String::new(),
+            playlist_pattern_options_target: None,
             pattern_track_idx: 1,
             pattern_status_message: None,
-            midi_part_dialog: None,
             plugin_picker_target: None,
             plugin_picker_selection: PluginKind::OxideSynth,
             plugin_editor_part: None,
@@ -766,7 +766,6 @@ impl DawApp {
         }
         self.editing_pattern_id = None;
         self.editing_pattern_part_idx = 0;
-        self.midi_part_dialog = None;
         if let Some(part) = self
             .patterns
             .iter()
@@ -1623,9 +1622,10 @@ impl DawApp {
             .unwrap_or(0)
             .saturating_add(1)
             .max(1);
-        self.midi_part_dialog = None;
         self.plugin_picker_target = None;
         self.plugin_editor_part = None;
+        self.playlist_pattern_options_target = None;
+        self.rename_pattern_target = None;
         self.effect_picker_target = None;
         self.effect_picker_selection = EffectPluginKind::OxideLimiter;
         self.effect_editor_target = None;
@@ -3494,16 +3494,8 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
                                     }
                                 }
                             }
-                            if let Some(pattern_id) = out.rename_pattern_id {
-                                if let Some(pattern) =
-                                    self.patterns.iter().find(|pattern| pattern.id == pattern_id)
-                                {
-                                    self.rename_pattern_input = pattern.name.clone();
-                                    self.rename_pattern_target = Some(pattern_id);
-                                } else {
-                                    self.pattern_status_message =
-                                        Some("The selected pattern no longer exists.".into());
-                                }
+                            if let Some(pattern_id) = out.pattern_options_id {
+                                self.playlist_pattern_options_target = Some(pattern_id);
                             }
                             if let Some(clip_id) = out.delete_clip_id {
                                 self.arrangement.remove_clip(clip_id);
@@ -3657,12 +3649,39 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
                                             self.select_pattern_part(pattern.id, index);
                                             self.plugin_editor_part = Some((pattern.id, index));
                                         }
-                                        if name_response.secondary_clicked() {
-                                            self.midi_part_dialog = Some((pattern.id, index));
-                                        }
-                                        name_response.on_hover_text(
-                                            "Double-click for instrument settings; right-click for pattern actions.",
-                                        );
+                                        name_response
+                                            .on_hover_text(
+                                                "Double-click for instrument settings; right-click for pattern actions.",
+                                            )
+                                            .context_menu(|ui| {
+                                                if ui.button("Instrument Settings").clicked() {
+                                                    self.plugin_editor_part =
+                                                        Some((pattern.id, index));
+                                                    ui.close();
+                                                }
+                                                if ui.button("Piano Roll").clicked() {
+                                                    self.open_pattern_part_in_piano_roll(
+                                                        pattern.id,
+                                                        index,
+                                                    );
+                                                    ui.close();
+                                                }
+                                                if ui.button("Replace Plugin").clicked() {
+                                                    self.plugin_editor_part = None;
+                                                    self.open_plugin_picker(
+                                                        PluginPickerTarget::Replace {
+                                                            pattern_id: pattern.id,
+                                                            part_idx: index,
+                                                        },
+                                                    );
+                                                    ui.close();
+                                                }
+                                                ui.separator();
+                                                if ui.button("Delete").clicked() {
+                                                    self.delete_midi_pattern(pattern.id, index);
+                                                    ui.close();
+                                                }
+                                            });
                                         let (preview_rect, _) = ui.allocate_exact_size(
                                             egui::vec2(180.0, 42.0),
                                             egui::Sense::hover(),
@@ -3879,6 +3898,35 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
                 ui.add_space(4.0);
             }
 
+            if let Some(pattern_id) = self.playlist_pattern_options_target {
+                let mut dialog_open = true;
+                let mut rename = false;
+                egui::Window::new("MIDI Pattern Options")
+                    .collapsible(false)
+                    .resizable(false)
+                    .open(&mut dialog_open)
+                    .show(ui.ctx(), |ui| {
+                        ui.label("Playlist pattern actions");
+                        if ui.button("Rename").clicked() {
+                            rename = true;
+                        }
+                    });
+                if rename {
+                    if let Some(pattern) =
+                        self.patterns.iter().find(|pattern| pattern.id == pattern_id)
+                    {
+                        self.rename_pattern_input = pattern.name.clone();
+                        self.rename_pattern_target = Some(pattern_id);
+                    } else {
+                        self.pattern_status_message =
+                            Some("The selected pattern no longer exists.".into());
+                    }
+                    self.playlist_pattern_options_target = None;
+                } else if !dialog_open {
+                    self.playlist_pattern_options_target = None;
+                }
+            }
+
             if let Some(pattern_id) = self.rename_pattern_target {
                 let mut dialog_open = true;
                 let mut apply_rename = false;
@@ -3907,52 +3955,6 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
                     self.rename_pattern(pattern_id);
                 } else if !dialog_open {
                     self.rename_pattern_target = None;
-                }
-            }
-
-            if let Some((pattern_id, part_idx)) = self.midi_part_dialog {
-                let mut delete = false;
-                let mut open_piano_roll = false;
-                let mut replace_plugin = false;
-                let mut open_instrument_settings = false;
-                let mut dialog_open = true;
-                egui::Window::new("MIDI Pattern Options")
-                    .collapsible(false)
-                    .open(&mut dialog_open)
-                    .show(ui.ctx(), |ui| {
-                        ui.label("Manage this MIDI pattern.");
-                        ui.horizontal(|ui| {
-                            if ui.button("Instrument Settings").clicked() {
-                                open_instrument_settings = true;
-                            }
-                            if ui.button("Piano Roll").clicked() {
-                                open_piano_roll = true;
-                            }
-                            if ui.button("Replace Plugin").clicked() {
-                                replace_plugin = true;
-                            }
-                            if ui.button("Delete").clicked() {
-                                delete = true;
-                            }
-                        });
-                    });
-                if !dialog_open {
-                    self.midi_part_dialog = None;
-                } else if open_instrument_settings {
-                    self.midi_part_dialog = None;
-                    self.plugin_editor_part = Some((pattern_id, part_idx));
-                } else if delete {
-                    self.delete_midi_pattern(pattern_id, part_idx);
-                } else if open_piano_roll {
-                    self.midi_part_dialog = None;
-                    self.open_pattern_part_in_piano_roll(pattern_id, part_idx);
-                } else if replace_plugin {
-                    self.midi_part_dialog = None;
-                    self.plugin_editor_part = None;
-                    self.open_plugin_picker(PluginPickerTarget::Replace {
-                        pattern_id,
-                        part_idx,
-                    });
                 }
             }
 
@@ -5446,6 +5448,14 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
                             self.export_midi_dialog(frame);
                         }
                         ui.separator();
+                        ui.label(
+                            egui::RichText::new(
+                                "Double-click to add · drag to select · Ctrl+Scroll zoom · Ctrl+C/V copy/paste · Ctrl+B duplicate bar",
+                            )
+                            .small()
+                            .color(egui::Color32::from_rgb(130, 155, 175)),
+                        );
+                        ui.separator();
 
                         // Snap Grid Dropdown
                         ui.label("Snap:");
@@ -5993,6 +6003,43 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
                                 }
                             });
                         }
+                    });
+
+                    ui.add_space(12.0);
+
+                    ui.collapsing("⌨ Shortcuts", |ui| {
+                        ui.label(
+                            egui::RichText::new("Piano Roll")
+                                .strong()
+                                .color(egui::Color32::from_rgb(0, 195, 215)),
+                        );
+                        egui::Grid::new("settings_shortcuts_grid")
+                            .num_columns(2)
+                            .spacing(egui::vec2(18.0, 6.0))
+                            .show(ui, |ui| {
+                                for (shortcut, action) in [
+                                    ("Double-click", "Add a note"),
+                                    ("Drag empty space", "Select notes"),
+                                    ("Drag selected note", "Move selected notes together"),
+                                    ("Ctrl + C", "Copy selected notes or selected bars"),
+                                    ("Ctrl + V", "Paste at the cursor"),
+                                    ("Ctrl + B", "Duplicate the selected bar or notes"),
+                                ] {
+                                    ui.label(
+                                        egui::RichText::new(shortcut)
+                                            .monospace()
+                                            .color(egui::Color32::from_rgb(190, 210, 225)),
+                                    );
+                                    ui.label(action);
+                                    ui.end_row();
+                                }
+                            });
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("Shortcut editing is not available yet.")
+                                .small()
+                                .color(egui::Color32::GRAY),
+                        );
                     });
 
                     ui.add_space(12.0);
