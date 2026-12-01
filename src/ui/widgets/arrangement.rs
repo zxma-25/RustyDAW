@@ -56,6 +56,7 @@ pub struct ArrangementOutput {
     pub selected_clip_id: Option<u64>,
     pub open_editor_clip_id: Option<u64>,
     pub open_editor_pattern_part_idx: Option<usize>,
+    pub rename_pattern_id: Option<u64>,
     pub delete_clip_id: Option<u64>,
     pub modified: bool,
 }
@@ -337,7 +338,7 @@ impl<'a> ArrangementWidget<'a> {
             }
         }
 
-        // Secondary click (Right Click) for context deleting
+        // Right-click patterns to rename; other clips retain the delete action.
         if response.secondary_clicked() {
             if let Some(mouse_pos) = pointer_pos {
                 for clip in self.arrangement.clips.iter().rev() {
@@ -355,8 +356,12 @@ impl<'a> ArrangementWidget<'a> {
                         Rect::from_min_max(pos2(c_start_x, c_top), pos2(c_end_x, c_bottom));
 
                     if clip_rect.contains(mouse_pos) {
-                        output.delete_clip_id = Some(clip.id);
-                        output.modified = true;
+                        if let Some(pattern_id) = clip.pattern_id {
+                            output.rename_pattern_id = Some(pattern_id);
+                        } else {
+                            output.delete_clip_id = Some(clip.id);
+                            output.modified = true;
+                        }
                         break;
                     }
                 }

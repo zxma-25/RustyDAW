@@ -239,6 +239,29 @@ impl AudioClip {
     pub fn duration_seconds(&self) -> f32 {
         self.frames as f32 / self.sample_rate as f32
     }
+
+    pub fn slice_frames(&self, start_frame: usize, end_frame: usize) -> Result<Self, String> {
+        if start_frame >= end_frame || end_frame > self.frames {
+            return Err(format!(
+                "Audio slice must be a non-empty frame range within 0..{}.",
+                self.frames
+            ));
+        }
+        let start_sample = start_frame
+            .checked_mul(2)
+            .ok_or_else(|| "Audio slice start is out of range.".to_string())?;
+        let end_sample = end_frame
+            .checked_mul(2)
+            .ok_or_else(|| "Audio slice end is out of range.".to_string())?;
+        if end_sample > self.samples.len() {
+            return Err("Audio sample data does not match its frame count.".into());
+        }
+        Self::from_stereo_samples(
+            self.name.clone(),
+            self.sample_rate,
+            self.samples[start_sample..end_sample].to_vec(),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -255,5 +278,30 @@ mod tests {
     fn audio_file_dispatch_recognizes_mp3_extensions_case_insensitively() {
         let error = AudioClip::from_audio_file("missing.MP3").unwrap_err();
         assert!(error.starts_with("Failed to open MP3 file:"));
+    }
+
+    #[test]
+    fn audio_clip_slices_preserve_stereo_frames_and_recompute_peaks() {
+        let clip = AudioClip::from_stereo_samples(
+            "Test",
+            44_100,
+            vec![0.1, -0.1, 0.2, -0.2, 0.3, -0.3, 0.4, -0.4],
+        )
+        .unwrap();
+
+        let slice = clip.slice_frames(1, 3).unwrap();
+
+        assert_eq!(slice.frames, 2);
+        assert_eq!(&*slice.samples, &[0.2, -0.2, 0.3, -0.3]);
+        assert_eq!(slice.peaks.len(), 1);
+    }
+
+    #[test]
+    fn audio_clip_slicing_rejects_empty_or_out_of_bounds_ranges() {
+        let clip = AudioClip::from_stereo_samples("Test", 44_100, vec![0.1, -0.1]).unwrap();
+
+        assert!(clip.slice_frames(0, 0).is_err());
+        assert!(clip.slice_frames(0, 2).is_err());
+        assert!(clip.slice_frames(1, 0).is_err());
     }
 }
