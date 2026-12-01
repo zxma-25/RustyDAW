@@ -7,6 +7,8 @@ pub struct TimelineView<'a> {
     clock: Option<&'a TransportClock>,
     height: f32,
     seek_target: Option<usize>,
+    selection: Option<(usize, usize)>,
+    selection_anchor: Option<usize>,
 }
 
 impl<'a> TimelineView<'a> {
@@ -17,6 +19,8 @@ impl<'a> TimelineView<'a> {
             clock: None,
             height: 120.0,
             seek_target: None,
+            selection: None,
+            selection_anchor: None,
         }
     }
 
@@ -30,18 +34,45 @@ impl<'a> TimelineView<'a> {
         self
     }
 
-    pub fn show(mut self, ui: &mut Ui) -> (Response, Option<usize>) {
+    pub fn selection(mut self, selection: Option<(usize, usize)>, anchor: Option<usize>) -> Self {
+        self.selection = selection;
+        self.selection_anchor = anchor;
+        self
+    }
+
+    pub fn show(
+        mut self,
+        ui: &mut Ui,
+    ) -> (
+        Response,
+        Option<usize>,
+        Option<(usize, usize)>,
+        Option<usize>,
+    ) {
         let available_width = ui.available_width().max(200.0);
         let desired_size = vec2(available_width, self.height);
         let (rect, response) = ui.allocate_exact_size(desired_size, Sense::click_and_drag());
 
-        // Handle interactive seeking via click or drag
-        if response.clicked() || response.dragged() {
-            if let Some(mouse_pos) = response.interact_pointer_pos() {
-                let norm_x = ((mouse_pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
-                let target_frame = (norm_x * self.clip.frames as f32) as usize;
-                self.seek_target = Some(target_frame);
-            }
+        let pointer_frame = response.interact_pointer_pos().map(|mouse_pos| {
+            let norm_x = ((mouse_pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+            (norm_x * self.clip.frames as f32).round() as usize
+        });
+        if response.drag_started() {
+            self.selection_anchor = pointer_frame;
+        }
+        if (response.dragged() || response.drag_stopped())
+            && let (Some(anchor), Some(current)) = (self.selection_anchor, pointer_frame)
+        {
+            let start = anchor.min(current);
+            let end = anchor.max(current);
+            self.selection = (end > start).then_some((start, end));
+        }
+        if response.drag_stopped() {
+            self.selection_anchor = None;
+        }
+        if response.clicked() {
+            self.selection = None;
+            self.seek_target = pointer_frame;
         }
 
         if ui.is_rect_visible(rect) {
@@ -55,6 +86,28 @@ impl<'a> TimelineView<'a> {
                 Stroke::new(1.0, Color32::from_rgb(45, 48, 58)),
                 egui::StrokeKind::Inside,
             );
+
+            if let Some((start_frame, end_frame)) = self.selection {
+                let selection_start_x =
+                    rect.min.x + start_frame as f32 / self.clip.frames.max(1) as f32 * rect.width();
+                let selection_end_x =
+                    rect.min.x + end_frame as f32 / self.clip.frames.max(1) as f32 * rect.width();
+                let selection_rect = Rect::from_min_max(
+                    pos2(selection_start_x, rect.min.y),
+                    pos2(selection_end_x, rect.max.y),
+                );
+                painter.rect_filled(
+                    selection_rect,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(35, 185, 210, 45),
+                );
+                for x in [selection_start_x, selection_end_x] {
+                    painter.line_segment(
+                        [pos2(x, rect.min.y), pos2(x, rect.max.y)],
+                        Stroke::new(2.0, Color32::from_rgb(35, 205, 225)),
+                    );
+                }
+            }
 
             // 2. Timeline Grid: Musical Bars & Beats or Seconds
             if let Some(clock) = self.clock {
@@ -208,6 +261,11 @@ impl<'a> TimelineView<'a> {
             );
         }
 
-        (response, self.seek_target)
+        (
+            response,
+            self.seek_target,
+            self.selection,
+            self.selection_anchor,
+        )
     }
 }

@@ -62,6 +62,7 @@ pub enum AudioCommand {
         track_idx: usize,
         config: TrackEffectsConfig,
     },
+    SetMasterEffects(TrackEffectsConfig),
     // Multi-Lane Arrangement (Phase 8)
     UpdateArrangement(Arc<Arrangement>),
     UpdatePatternArrangement(Arc<Arrangement>),
@@ -95,6 +96,9 @@ pub struct AudioTelemetry {
 
     // Multi-Track Metering
     pub track_peaks: [(f32, f32); MAX_TRACKS],
+
+    // Real-Time 8-Band Activity Metering
+    pub eq_spectrum: [f32; 8],
 }
 
 #[cfg(test)]

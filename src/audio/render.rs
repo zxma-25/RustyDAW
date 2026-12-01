@@ -20,6 +20,7 @@ pub struct OfflineRenderConfig {
     pub time_signature: [u32; 2],
     pub master_volume: f32,
     pub master_muted: bool,
+    pub master_effects: TrackEffectsConfig,
     pub active_audio_clip: Option<AudioClip>,
     pub tracks: [TrackChannelStrip; MAX_TRACKS],
     pub effects: [TrackEffectsConfig; MAX_TRACKS],
@@ -55,9 +56,10 @@ pub fn render_to_wav(config: OfflineRenderConfig, path: impl AsRef<Path>) -> Res
         .iter()
         .filter(|event| event.instrument.plugin == PluginKind::AudioSampler)
         .filter_map(|event| {
-            let sample = config.instrument_samples.iter().find(|sample| {
-                Some(sample.id) == event.instrument.sample_id
-            })?;
+            let sample = config
+                .instrument_samples
+                .iter()
+                .find(|sample| Some(sample.id) == event.instrument.sample_id)?;
             if sample.sample_rate == 0 {
                 return None;
             }
@@ -71,7 +73,9 @@ pub fn render_to_wav(config: OfflineRenderConfig, path: impl AsRef<Path>) -> Res
     let total_frames = (song_frames as u64)
         .checked_add(sample_tail_frames)
         .and_then(|frames| frames.checked_add(sample_rate as u64 * EFFECT_TAIL_SECONDS as u64))
-        .ok_or_else(|| "Arrangement and instrument tails exceed the standard WAV file size limit.".to_string())?;
+        .ok_or_else(|| {
+            "Arrangement and instrument tails exceed the standard WAV file size limit.".to_string()
+        })?;
     if total_frames > max_wav_frames {
         return Err(
             "Arrangement, instrument, and effect tails exceed the standard WAV file size limit."
@@ -148,6 +152,7 @@ pub fn render_to_wav(config: OfflineRenderConfig, path: impl AsRef<Path>) -> Res
             },
         ]);
     }
+    commands.push(AudioCommand::SetMasterEffects(config.master_effects));
     commands.push(AudioCommand::Play);
     for command in commands {
         cmd_producer
@@ -199,6 +204,7 @@ mod tests {
             time_signature: [1, 4],
             master_volume: 0.5,
             master_muted: false,
+            master_effects: TrackEffectsConfig::default(),
             active_audio_clip: None,
             tracks: std::array::from_fn(|_| TrackChannelStrip::default()),
             effects: [TrackEffectsConfig::default(); MAX_TRACKS],
@@ -289,9 +295,11 @@ mod tests {
             .map(Result::unwrap)
             .collect::<Vec<_>>();
         let after_arrangement = (WAV_SAMPLE_RATE as usize * 8 / 10) * 2;
-        assert!(samples[after_arrangement..]
-            .iter()
-            .any(|sample| *sample != 0));
+        assert!(
+            samples[after_arrangement..]
+                .iter()
+                .any(|sample| *sample != 0)
+        );
         drop(reader);
         std::fs::remove_file(path).unwrap();
     }

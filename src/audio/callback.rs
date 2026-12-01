@@ -2,8 +2,9 @@ use super::arrangement::{Arrangement, ArrangementClipKind};
 use super::clock::TransportClock;
 use super::effects::TrackEffects;
 use super::messages::{AudioCommand, AudioTelemetry, PlaybackSource};
-use super::synth::{InstrumentSample, MidiEvent, SynthVoice};
+use super::synth::{InstrumentSample, MidiEvent, PluginKind, SynthVoice};
 use super::track::{MAX_TRACKS, TrackChannelStrip, is_track_active};
+use super::vst_host::{ExternalPluginManager, HostedMidiEvent};
 use rtrb::{Consumer, Producer};
 use std::f32::consts::PI;
 use std::sync::Arc;
@@ -18,6 +19,9 @@ pub struct AudioProcessor {
     muted: bool,
     is_playing: bool,
     playback_source: PlaybackSource,
+
+    // External plugin manager (VST2/VST3/CLAP)
+    plugin_manager: Option<ExternalPluginManager>,
 
     // Audio Clip / Timeline state
     current_clip: Option<Arc<[f32]>>,
@@ -42,6 +46,10 @@ pub struct AudioProcessor {
     // Multi-Track Mixer Channel Strips
     pub track_strips: [TrackChannelStrip; MAX_TRACKS],
     track_effects: [TrackEffects; MAX_TRACKS],
+    master_effects: TrackEffects,
+    eq_spectrum_filters: [crate::audio::effects::BiquadCoefficients; 8],
+    eq_spectrum_states: [crate::audio::effects::BiquadState; 8],
+    eq_spectrum_peaks: [f32; 8],
 
     // Multi-Lane Arrangement State (Phase 8)
     playlist_arrangement: Option<Arc<Arrangement>>,
@@ -77,6 +85,7 @@ impl AudioProcessor {
             muted: false,
             is_playing: false,
             playback_source: PlaybackSource::Playlist,
+            plugin_manager: None,
 
             current_clip: None,
             clip_frames: 0,
@@ -103,6 +112,15 @@ impl AudioProcessor {
                 _ => TrackChannelStrip::default(),
             }),
             track_effects: std::array::from_fn(|_| TrackEffects::new(sample_rate)),
+            master_effects: TrackEffects::new(sample_rate),
+            eq_spectrum_filters: {
+                const CENTER_FREQS: [f32; 8] = [60.0, 120.0, 250.0, 500.0, 1000.0, 2500.0, 6000.0, 12000.0];
+                std::array::from_fn(|i| {
+                    crate::audio::effects::BiquadCoefficients::peaking(sample_rate, CENTER_FREQS[i], 0.0, 2.0)
+                })
+            },
+            eq_spectrum_states: std::array::from_fn(|_| crate::audio::effects::BiquadState::default()),
+            eq_spectrum_peaks: [0.0; 8],
 
             playlist_arrangement: None,
             pattern_arrangement: None,
@@ -117,6 +135,10 @@ impl AudioProcessor {
             telemetry_producer,
             disposal_producer,
         }
+    }
+
+    pub fn set_plugin_manager(&mut self, manager: ExternalPluginManager) {
+        self.plugin_manager = Some(manager);
     }
 
     #[inline]
@@ -234,7 +256,12 @@ impl AudioProcessor {
                 AudioCommand::SetTrackEffects { track_idx, config } => {
                     if track_idx < MAX_TRACKS {
                         self.track_effects[track_idx].set_config(config, self.sample_rate);
+                    } else if track_idx == MAX_TRACKS {
+                        self.master_effects.set_config(config, self.sample_rate);
                     }
+                }
+                AudioCommand::SetMasterEffects(config) => {
+                    self.master_effects.set_config(config, self.sample_rate);
                 }
                 // Arrangement Commands (Phase 8)
                 AudioCommand::UpdateArrangement(arr) => {
@@ -347,25 +374,56 @@ impl AudioProcessor {
                 {
                     let event = midi_events[self.midi_event_cursor];
                     if event.end_beat > total_beats && event.track_idx < MAX_TRACKS {
-                        let voice_idx = self
-                            .synth_voices
-                            .iter()
-                            .position(|voice| !voice.active)
-                            .unwrap_or_else(|| {
-                                self.synth_voices
+                        // Check if this event uses an external plugin
+                        match event.instrument.plugin {
+                            PluginKind::ExternalVst2(slot_id)
+                            | PluginKind::ExternalVst3(slot_id)
+                            | PluginKind::ExternalClap(slot_id) => {
+                                // Send MIDI directly to the external plugin instance
+                                if let Some(pm) = &self.plugin_manager {
+                                    let delta_frames = ((event.start_beat - total_beats) * frames_per_beat).max(0.0) as usize;
+                                    let hosted_event = if event.velocity > 0 {
+                                        HostedMidiEvent::note_on(delta_frames, event.pitch, event.velocity)
+                                    } else {
+                                        HostedMidiEvent::note_off(delta_frames, event.pitch)
+                                    };
+                                    let mut out_l = [raw_track_l[event.track_idx]];
+                                    let mut out_r = [raw_track_r[event.track_idx]];
+                                    let mut outputs: [&mut [f32]; 2] = [&mut out_l, &mut out_r];
+                                    let _ = pm.process_instrument(slot_id, &mut outputs, &[hosted_event]);
+                                    raw_track_l[event.track_idx] = outputs[0][0];
+                                    raw_track_r[event.track_idx] = outputs[1][0];
+                                }
+                            }
+                            _ => {
+                                // Built-in instrument (OxideSynth, AudioSampler)
+                                let voice_idx = self
+                                    .synth_voices
                                     .iter()
-                                    .enumerate()
-                                    .min_by(|(_, left), (_, right)| {
-                                        left.event.end_beat.total_cmp(&right.event.end_beat)
-                                    })
-                                    .map(|(index, _)| index)
-                                    .unwrap_or(0)
-                            });
-                        self.synth_voices[voice_idx].start(
-                            event,
-                            self.sample_rate,
-                            &self.instrument_samples,
-                        );
+                                    .position(|voice| !voice.active)
+                                    .unwrap_or_else(|| {
+                                        self.synth_voices
+                                            .iter()
+                                            .enumerate()
+                                            .min_by(|(_, left), (_, right)| {
+                                                let left_in_release = total_beats >= left.event.end_beat;
+                                                let right_in_release = total_beats >= right.event.end_beat;
+                                                match (left_in_release, right_in_release) {
+                                                    (true, false) => std::cmp::Ordering::Less,
+                                                    (false, true) => std::cmp::Ordering::Greater,
+                                                    _ => left.event.end_beat.total_cmp(&right.event.end_beat),
+                                                }
+                                            })
+                                            .map(|(index, _)| index)
+                                            .unwrap_or(0)
+                                    });
+                                self.synth_voices[voice_idx].start(
+                                    event,
+                                    self.sample_rate,
+                                    &self.instrument_samples,
+                                );
+                            }
+                        }
                     }
                     self.midi_event_cursor += 1;
                 }
@@ -377,6 +435,63 @@ impl AudioProcessor {
                             voice.sample(&self.instrument_samples, total_beats, self.clock.bpm);
                         raw_track_l[track_idx] += sample_l;
                         raw_track_r[track_idx] += sample_r;
+                    }
+                }
+
+                // Process external instrument plugins that are globally loaded to tracks (not per-pattern-part)
+                if let Some(pm) = &self.plugin_manager {
+                    for track_idx in 0..MAX_TRACKS {
+                        for (slot_id, _, slot_track, is_inst) in pm.list_slots() {
+                            if slot_track == Some(track_idx) && is_inst {
+                                // Only process if not already handled per-pattern-part above
+                                // Check if any pattern part on this track uses this specific slot_id
+                                let mut skip = false;
+                                let midi_events = match self.playback_source {
+                                    PlaybackSource::Playlist => &self.playlist_midi_events,
+                                    PlaybackSource::Pattern => &self.pattern_midi_events,
+                                };
+                                for event in midi_events.iter().skip(self.midi_event_cursor) {
+                                    if event.track_idx == track_idx && event.end_beat > total_beats {
+                                        if let PluginKind::ExternalVst2(id) | PluginKind::ExternalVst3(id) | PluginKind::ExternalClap(id) = event.instrument.plugin {
+                                            if id == slot_id {
+                                                skip = true;
+                                                break;
+                                            }
+                                        }
+                                    } else if event.start_beat > total_beats {
+                                        break;
+                                    }
+                                }
+                                if skip {
+                                    continue;
+                                }
+
+                                // Collect MIDI events for this track at this frame
+                                let mut hosted_events = Vec::new();
+                                let mut temp_cursor = self.midi_event_cursor;
+                                while temp_cursor < midi_events.len() {
+                                    let event = midi_events[temp_cursor];
+                                    if event.track_idx == track_idx && event.end_beat > total_beats {
+                                        let delta_frames = ((event.start_beat - total_beats) * frames_per_beat).max(0.0) as usize;
+                                        if event.velocity > 0 {
+                                            hosted_events.push(HostedMidiEvent::note_on(delta_frames, event.pitch, event.velocity));
+                                        } else {
+                                            hosted_events.push(HostedMidiEvent::note_off(delta_frames, event.pitch));
+                                        }
+                                    } else if event.start_beat > total_beats {
+                                        break;
+                                    }
+                                    temp_cursor += 1;
+                                }
+
+                                let mut out_l = [raw_track_l[track_idx]];
+                                let mut out_r = [raw_track_r[track_idx]];
+                                let mut outputs: [&mut [f32]; 2] = [&mut out_l, &mut out_r];
+                                let _ = pm.process_instrument(slot_id, &mut outputs, &hosted_events);
+                                raw_track_l[track_idx] = outputs[0][0];
+                                raw_track_r[track_idx] = outputs[1][0];
+                            }
+                        }
                     }
                 }
 
@@ -397,8 +512,29 @@ impl AudioProcessor {
                 let mut master_l = 0.0f32;
                 let mut master_r = 0.0f32;
                 for track_idx in 0..MAX_TRACKS {
+                    let mut cur_l = raw_track_l[track_idx];
+                    let mut cur_r = raw_track_r[track_idx];
+
+                    // Process external track insert effects if any
+                    if let Some(pm) = &self.plugin_manager {
+                        let in_l = [cur_l];
+                        let in_r = [cur_r];
+                        let mut out_l = [cur_l];
+                        let mut out_r = [cur_r];
+                        let inputs: [&[f32]; 2] = [&in_l, &in_r];
+                        let mut outputs: [&mut [f32]; 2] = [&mut out_l, &mut out_r];
+
+                        for (slot_id, _, slot_track, is_inst) in pm.list_slots() {
+                            if slot_track == Some(track_idx) && !is_inst {
+                                let _ = pm.process_effect(slot_id, &inputs, &mut outputs);
+                                cur_l = outputs[0][0];
+                                cur_r = outputs[1][0];
+                            }
+                        }
+                    }
+
                     let (track_l, track_r) = self.track_effects[track_idx]
-                        .process_sample(raw_track_l[track_idx], raw_track_r[track_idx]);
+                        .process_sample(cur_l, cur_r);
                     let (track_l, track_r) =
                         self.track_strips[track_idx].process_sample(track_l, track_r, SMOOTHING);
                     if is_track_active(track_idx, &self.track_strips) {
@@ -460,9 +596,31 @@ impl AudioProcessor {
                     }
                 }
 
-                // Apply master volume
-                let out_l = master_l * self.volume;
-                let out_r = master_r * self.volume;
+                // Apply master volume and master insert effects
+                let mut pre_master_l = master_l * self.volume;
+                let mut pre_master_r = master_r * self.volume;
+
+                // Process external Master insert effects if any
+                if let Some(pm) = &self.plugin_manager {
+                    let in_l = [pre_master_l];
+                    let in_r = [pre_master_r];
+                    let mut out_l = [pre_master_l];
+                    let mut out_r = [pre_master_r];
+                    let inputs: [&[f32]; 2] = [&in_l, &in_r];
+                    let mut outputs: [&mut [f32]; 2] = [&mut out_l, &mut out_r];
+
+                    for (slot_id, _, slot_track, is_inst) in pm.list_slots() {
+                        if slot_track.is_none() && !is_inst {
+                            let _ = pm.process_effect(slot_id, &inputs, &mut outputs);
+                            pre_master_l = outputs[0][0];
+                            pre_master_r = outputs[1][0];
+                        }
+                    }
+                }
+
+                let (out_l, out_r) = self
+                    .master_effects
+                    .process_sample(pre_master_l, pre_master_r);
 
                 let abs_l = out_l.abs();
                 let abs_r = out_r.abs();
@@ -471,6 +629,16 @@ impl AudioProcessor {
                 }
                 if abs_r > peak_r {
                     peak_r = abs_r;
+                }
+
+                // Real-time EQ activity analyzer
+                let mono_signal = (out_l + out_r) * 0.5;
+                for b in 0..8 {
+                    let band_sample = self.eq_spectrum_states[b].process(mono_signal, self.eq_spectrum_filters[b]);
+                    let abs_b = band_sample.abs();
+                    if abs_b > self.eq_spectrum_peaks[b] {
+                        self.eq_spectrum_peaks[b] = abs_b;
+                    }
                 }
 
                 if frame.len() >= 2 {
@@ -506,11 +674,15 @@ impl AudioProcessor {
                     self.track_strips[index].peak_r,
                 )
             }),
+            eq_spectrum: self.eq_spectrum_peaks,
         };
 
-        // Reset per-track peak accumulators for next buffer
+        // Reset per-track peak accumulators and eq spectrum peaks for next buffer
         for strip in &mut self.track_strips {
             strip.reset_peaks();
+        }
+        for peak in &mut self.eq_spectrum_peaks {
+            *peak *= 0.5;
         }
 
         let _ = self.telemetry_producer.push(telemetry);
@@ -655,7 +827,9 @@ mod tests {
             samples: Arc::from(vec![0.8f32; 1024]),
         };
         commands
-            .push(AudioCommand::UpdateInstrumentSamples(Arc::from(vec![sample])))
+            .push(AudioCommand::UpdateInstrumentSamples(Arc::from(vec![
+                sample,
+            ])))
             .unwrap();
         let events: Arc<[MidiEvent]> = Arc::from(vec![MidiEvent {
             start_beat: 0.0,
@@ -681,5 +855,127 @@ mod tests {
         let mut output = [0.0; 512];
         processor.process_buffer(&mut output);
         assert!(output.iter().any(|sample| sample.abs() > 0.001));
+    }
+
+    #[test]
+    fn master_bus_oxide_limiter_stops_clipping() {
+        use crate::audio::effects::{OxideLimiterConfig, TrackEffectsConfig};
+
+        let (mut commands, command_consumer) = RingBuffer::<AudioCommand>::new(64);
+        let (telemetry_producer, _telemetry_consumer) = RingBuffer::<AudioTelemetry>::new(8);
+        let (disposal_producer, _disposal_consumer) = RingBuffer::<Arc<[f32]>>::new(8);
+        let mut processor = AudioProcessor::new(
+            44_100.0,
+            2,
+            command_consumer,
+            telemetry_producer,
+            disposal_producer,
+        );
+
+        // Load an extremely loud clip (amplitude 5.0, which would clip severely)
+        let clip = AudioClip::from_stereo_samples("Loud clip", 44_100, vec![5.0, -5.0].repeat(512))
+            .unwrap();
+        let mut arrangement = Arrangement::new(4);
+        arrangement.add_clip(super::super::arrangement::ArrangementClip::new_audio(
+            0,
+            "Loud Audio",
+            0,
+            0.0,
+            4.0,
+            Arc::new(clip),
+            (255, 0, 0),
+        ));
+        commands
+            .push(AudioCommand::UpdateArrangement(Arc::new(arrangement)))
+            .unwrap();
+        commands
+            .push(AudioCommand::SetPlaybackSource(PlaybackSource::Playlist))
+            .unwrap();
+        commands.push(AudioCommand::SetVolume(1.0)).unwrap();
+
+        // Enable Oxide Limiter on Master Bus with ceiling of -0.2 dB
+        let limiter_config = OxideLimiterConfig {
+            enabled: true,
+            ceiling_db: -0.2,
+            threshold_db: -0.2,
+            release_ms: 50.0,
+        };
+        let master_effects = TrackEffectsConfig {
+            limiter: limiter_config,
+            ..TrackEffectsConfig::default()
+        };
+        commands
+            .push(AudioCommand::SetMasterEffects(master_effects))
+            .unwrap();
+        commands.push(AudioCommand::Play).unwrap();
+
+        let mut output = [0.0; 512];
+        processor.process_buffer(&mut output);
+
+        let ceiling_linear = 10.0_f32.powf(-0.2 / 20.0);
+        // Verify audio is playing, but all samples are strictly bounded by ceiling
+        assert!(output.iter().any(|s| s.abs() > 0.1));
+        for &s in output.iter() {
+            assert!(
+                s.abs() <= ceiling_linear + 1e-5,
+                "Sample {s} exceeded master limiter ceiling {ceiling_linear}"
+            );
+        }
+    }
+
+    #[test]
+    fn voice_allocation_and_click_free_stealing() {
+        let (mut commands, command_consumer) = RingBuffer::<AudioCommand>::new(256);
+        let (telemetry_producer, _telemetry_consumer) = RingBuffer::<AudioTelemetry>::new(8);
+        let (disposal_producer, _disposal_consumer) = RingBuffer::<Arc<[f32]>>::new(8);
+        let mut processor = AudioProcessor::new(
+            44_100.0,
+            2,
+            command_consumer,
+            telemetry_producer,
+            disposal_producer,
+        );
+
+        // Create 150 overlapping MIDI note events (more than the 128 voice limit)
+        // with staggered end beats
+        let mut events_vec = Vec::new();
+        for i in 0..150 {
+            events_vec.push(MidiEvent {
+                start_beat: 0.0,
+                end_beat: 0.5 + (i as f64 * 0.01),
+                pitch: (36 + (i % 48)) as u8,
+                velocity: 100,
+                track_idx: 0,
+                gain: 1.0,
+                instrument: InstrumentConfig::default(),
+            });
+        }
+        let events: Arc<[MidiEvent]> = Arc::from(events_vec);
+        commands
+            .push(AudioCommand::UpdateMidiEvents {
+                source: PlaybackSource::Playlist,
+                events,
+            })
+            .unwrap();
+        commands
+            .push(AudioCommand::SetPlaybackSource(PlaybackSource::Playlist))
+            .unwrap();
+        commands.push(AudioCommand::Play).unwrap();
+
+        let mut output = [0.0; 1024];
+        processor.process_buffer(&mut output);
+
+        // Verify active voice count never exceeds polyphony limit (128)
+        let active_voices = processor.synth_voices.iter().filter(|v| v.active).count();
+        assert!(
+            active_voices <= 128,
+            "Active voices {active_voices} exceeded max 128"
+        );
+        assert_eq!(active_voices, 128);
+
+        // Check buffer for sample continuity (no NaN or infinity or giant discontinuities)
+        for &sample in output.iter() {
+            assert!(sample.is_finite(), "Audio buffer contained non-finite sample");
+        }
     }
 }

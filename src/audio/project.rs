@@ -275,6 +275,8 @@ pub struct ProjectDocument {
     pub playhead_frame: usize,
     pub master_volume: f32,
     pub master_muted: bool,
+    #[serde(default)]
+    pub master_effects: TrackEffectsConfig,
     pub looping: bool,
     pub playback_source: PlaybackSource,
     pub metronome_enabled: bool,
@@ -298,6 +300,7 @@ pub struct ProjectCapture<'a> {
     pub playhead_frame: usize,
     pub master_volume: f32,
     pub master_muted: bool,
+    pub master_effects: TrackEffectsConfig,
     pub looping: bool,
     pub playback_source: PlaybackSource,
     pub metronome_enabled: bool,
@@ -324,6 +327,7 @@ pub struct LoadedProject {
     pub playhead_frame: usize,
     pub master_volume: f32,
     pub master_muted: bool,
+    pub master_effects: TrackEffectsConfig,
     pub looping: bool,
     pub playback_source: PlaybackSource,
     pub metronome_enabled: bool,
@@ -409,6 +413,7 @@ impl ProjectSnapshot {
                 playhead_frame: capture.playhead_frame,
                 master_volume: capture.master_volume,
                 master_muted: capture.master_muted,
+                master_effects: capture.master_effects,
                 looping: capture.looping,
                 playback_source: capture.playback_source,
                 metronome_enabled: capture.metronome_enabled,
@@ -650,6 +655,7 @@ impl ProjectSnapshot {
             playhead_frame: document.playhead_frame,
             master_volume: document.master_volume,
             master_muted: document.master_muted,
+            master_effects: document.master_effects,
             looping: document.looping,
             playback_source: document.playback_source,
             metronome_enabled: document.metronome_enabled,
@@ -865,6 +871,9 @@ fn validate_document(document: &ProjectDocument) -> Result<(), String> {
             }
         }
     }
+    if !valid_effects(document.master_effects) {
+        return Err("Project contains invalid master effects configuration.".into());
+    }
     document.active_midi_clip.restore()?;
     if document
         .active_audio_asset
@@ -876,7 +885,7 @@ fn validate_document(document: &ProjectDocument) -> Result<(), String> {
 }
 
 fn valid_effects(effects: TrackEffectsConfig) -> bool {
-    let ranges = [
+    let mut ranges = vec![
         (effects.eq.frequency_hz, 20.0, 20_000.0),
         (effects.eq.gain_db, -18.0, 18.0),
         (effects.eq.q, 0.1, 10.0),
@@ -890,7 +899,15 @@ fn valid_effects(effects: TrackEffectsConfig) -> bool {
         (effects.compressor.attack_ms, 0.1, 200.0),
         (effects.compressor.release_ms, 5.0, 2_000.0),
         (effects.compressor.makeup_db, 0.0, 24.0),
+        (effects.limiter.ceiling_db, -12.0, 0.0),
+        (effects.limiter.threshold_db, -24.0, 0.0),
+        (effects.limiter.release_ms, 1.0, 1000.0),
     ];
+    for band in &effects.eq.bands {
+        ranges.push((band.frequency_hz, 20.0, 20_000.0));
+        ranges.push((band.gain_db, -18.0, 18.0));
+        ranges.push((band.q, 0.1, 10.0));
+    }
     ranges
         .iter()
         .all(|(value, min, max)| value.is_finite() && (*min..=*max).contains(value))
@@ -915,7 +932,7 @@ fn validate_unit_interval(label: &str, value: f32) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::TrackChannelStrip;
+    use crate::audio::{EffectPluginKind, TrackChannelStrip};
 
     #[test]
     fn older_pattern_parts_default_to_unity_volume() {
@@ -971,12 +988,20 @@ mod tests {
         let mut effects = [TrackEffectsConfig::default(); MAX_TRACKS];
         effects[2].eq.enabled = true;
         effects[2].eq.gain_db = 6.0;
+        effects[2].add_plugin(EffectPluginKind::ParametricEq);
+        effects[2].add_plugin(EffectPluginKind::OxideLimiter);
+        let mut master_effects = TrackEffectsConfig::default();
+        master_effects.limiter.enabled = true;
+        master_effects.limiter.ceiling_db = -0.3;
+        master_effects.add_plugin(EffectPluginKind::OxideLimiter);
+        master_effects.add_plugin(EffectPluginKind::Reverb);
         ProjectSnapshot::capture(ProjectCapture {
             bpm: 123.0,
             time_signature: [4, 4],
             playhead_frame: 12_345,
             master_volume: 0.7,
             master_muted: false,
+            master_effects,
             looping: true,
             playback_source: PlaybackSource::Playlist,
             metronome_enabled: true,
@@ -1026,8 +1051,8 @@ mod tests {
         assert_eq!(loaded.patterns[0].name, "Verse");
         assert_eq!(loaded.patterns[0].parts.len(), 3);
         assert_eq!(loaded.patterns[0].parts[0].midi_clip.name, "Audio Sampler");
-        assert_eq!(loaded.patterns[0].parts[1].midi_clip.name, "Oxide Synth");
-        assert_eq!(loaded.patterns[0].parts[2].midi_clip.name, "Oxide Synth");
+        assert_eq!(loaded.patterns[0].parts[1].midi_clip.name, "OxyGen Synth");
+        assert_eq!(loaded.patterns[0].parts[2].midi_clip.name, "OxyGen Synth");
         assert_eq!(loaded.instrument_samples.len(), 1);
         assert_eq!(loaded.instrument_samples[0].id, 99);
         assert_eq!(loaded.instrument_samples[0].samples.len(), 256);
@@ -1041,6 +1066,19 @@ mod tests {
         assert_eq!(loaded.patterns[0].parts[1].volume, 1.25);
         assert_eq!(loaded.patterns[0].parts[2].volume, 0.5);
         assert_eq!(loaded.selected_pattern_id, Some(1));
+        assert!(loaded.master_effects.limiter.enabled);
+        assert_eq!(loaded.master_effects.limiter.ceiling_db, -0.3);
+        assert_eq!(
+            loaded.tracks[2].effects.added_plugins(),
+            vec![
+                EffectPluginKind::ParametricEq,
+                EffectPluginKind::OxideLimiter
+            ]
+        );
+        assert_eq!(
+            loaded.master_effects.added_plugins(),
+            vec![EffectPluginKind::OxideLimiter, EffectPluginKind::Reverb]
+        );
         assert!(loaded.arrangement.clips.iter().any(|clip| {
             clip.kind == ArrangementClipKind::Pattern && clip.pattern_id == Some(1)
         }));
@@ -1152,5 +1190,79 @@ mod tests {
         assert_eq!(restored.notes[0].id, 4);
         assert_eq!(restored.notes[1].id, 5);
         assert_eq!(restored.add_note(72, 2.0, 0.5, 90), 6);
+    }
+
+    #[test]
+    fn added_effects_round_trip_serialization_and_deserialization() {
+        let mut snapshot = demo_snapshot();
+
+        // Track 0 gets Oxide Limiter + Stereo Delay
+        snapshot.document.tracks[0].effects = TrackEffectsConfig::default();
+        snapshot.document.tracks[0]
+            .effects
+            .add_plugin(EffectPluginKind::OxideLimiter);
+        snapshot.document.tracks[0]
+            .effects
+            .add_plugin(EffectPluginKind::StereoDelay);
+
+        // Track 1 gets Parametric EQ + Compressor + Reverb
+        snapshot.document.tracks[1].effects = TrackEffectsConfig::default();
+        snapshot.document.tracks[1]
+            .effects
+            .add_plugin(EffectPluginKind::ParametricEq);
+        snapshot.document.tracks[1]
+            .effects
+            .add_plugin(EffectPluginKind::Compressor);
+        snapshot.document.tracks[1]
+            .effects
+            .add_plugin(EffectPluginKind::Reverb);
+
+        // Master gets Oxide Limiter + Reverb
+        snapshot.document.master_effects = TrackEffectsConfig::default();
+        snapshot
+            .document
+            .master_effects
+            .add_plugin(EffectPluginKind::OxideLimiter);
+        snapshot
+            .document
+            .master_effects
+            .add_plugin(EffectPluginKind::Reverb);
+
+        let path = std::env::temp_dir().join(format!(
+            "oxide-added-effects-test-{}.oxide",
+            std::process::id()
+        ));
+        snapshot.save(&path).unwrap();
+        let loaded = ProjectSnapshot::load(&path).unwrap();
+        let _ = std::fs::remove_file(path);
+
+        assert_eq!(
+            loaded.tracks[0].effects.added_plugins(),
+            vec![
+                EffectPluginKind::OxideLimiter,
+                EffectPluginKind::StereoDelay
+            ]
+        );
+        assert!(loaded.tracks[0].effects.limiter.enabled);
+        assert!(loaded.tracks[0].effects.delay.enabled);
+
+        assert_eq!(
+            loaded.tracks[1].effects.added_plugins(),
+            vec![
+                EffectPluginKind::ParametricEq,
+                EffectPluginKind::Compressor,
+                EffectPluginKind::Reverb,
+            ]
+        );
+        assert!(loaded.tracks[1].effects.eq.enabled);
+        assert!(loaded.tracks[1].effects.compressor.enabled);
+        assert!(loaded.tracks[1].effects.reverb.enabled);
+
+        assert_eq!(
+            loaded.master_effects.added_plugins(),
+            vec![EffectPluginKind::OxideLimiter, EffectPluginKind::Reverb]
+        );
+        assert!(loaded.master_effects.limiter.enabled);
+        assert!(loaded.master_effects.reverb.enabled);
     }
 }
