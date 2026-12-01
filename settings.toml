@@ -2,7 +2,7 @@
 volume = 0.650
 bpm = 120.0
 track_vol_0 = 0.730
-track_vol_1 = 0.000
+track_vol_1 = 1.100
 track_vol_2 = 1.150
 track_vol_3 = 0.000
 track_pan_0 = 0.000
@@ -10,3 +10,4 @@ track_pan_1 = -0.150
 track_pan_2 = 0.150
 track_pan_3 = 0.000
 vst_path_0 = "/home/zama/.vst3"
+drumkit_path_0 = "/home/zama/Music/New folder"

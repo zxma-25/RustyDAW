@@ -1,7 +1,7 @@
 use crate::audio::{
     EffectPluginKind, MAX_TRACKS, TrackChannelStrip, TrackEffectsConfig, TrackMetadata,
 };
-use crate::ui::widgets::PeakMeter;
+use crate::ui::widgets::{PeakMeter, SidebarDragPayload};
 use egui::{Color32, Rect, Stroke, Ui, vec2};
 
 pub struct MixerAction {
@@ -17,6 +17,7 @@ pub struct MixerAction {
     pub master_effects_changed: Option<TrackEffectsConfig>,
     pub open_effects_for_track: Option<usize>,
     pub open_effect_editor: Option<(usize, EffectPluginKind)>,
+    pub dropped_effect: Option<(usize, EffectPluginKind)>,
 }
 
 pub struct MixerConsole<'a> {
@@ -80,6 +81,13 @@ impl<'a> MixerConsole<'a> {
 
                 let (rect, response) =
                     ui.allocate_exact_size(vec2(strip_width, strip_height), egui::Sense::click());
+                if let Some(payload) = response.dnd_release_payload::<SidebarDragPayload>()
+                    && let SidebarDragPayload::Effect(kind) = payload.as_ref()
+                {
+                    *self.selected_track_idx = i;
+                    action.selected_track_changed = Some(i);
+                    action.dropped_effect = Some((i, *kind));
+                }
                 if response.clicked() {
                     *self.selected_track_idx = i;
                     action.selected_track_changed = Some(i);
@@ -491,6 +499,7 @@ impl<'a> MixerConsole<'a> {
             master_effects_changed: None,
             open_effects_for_track: None,
             open_effect_editor: None,
+            dropped_effect: None,
         };
 
         let num_tracks = *self.track_count;

@@ -86,9 +86,6 @@ impl MidiPattern {
         start_beat: f64,
         beats_per_bar: u32,
     ) -> Result<u64, String> {
-        if self.parts.is_empty() {
-            return Err("Add at least one MIDI pattern to this pattern before placing it.".into());
-        }
         if !start_beat.is_finite() || start_beat < 0.0 {
             return Err("Pattern placement must be at a non-negative beat.".into());
         }
@@ -152,6 +149,20 @@ mod tests {
         );
         assert_eq!(playlist.clips[0].pattern_id, Some(pattern.id));
         assert_eq!(playlist.total_bars, 4);
+    }
+
+    #[test]
+    fn empty_pattern_can_be_placed_in_playlist() {
+        let pattern = MidiPattern::new(1, "Blank");
+        let mut arrangement = Arrangement::new(4);
+
+        let clip_id = pattern
+            .add_to_playlist(&mut arrangement, 0.0, 4)
+            .expect("blank patterns can be placed in the playlist");
+
+        let clip = arrangement.find_clip(clip_id).expect("clip was created");
+        assert_eq!(clip.pattern_id, Some(pattern.id));
+        assert_eq!(clip.name, "Blank");
     }
 
     #[test]

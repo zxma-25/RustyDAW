@@ -6,6 +6,16 @@ pub mod piano_roll;
 pub mod synth_ui;
 pub mod timeline;
 
+use crate::audio::{EffectPluginKind, PluginKind};
+use std::path::PathBuf;
+
+#[derive(Clone, Debug)]
+pub enum SidebarDragPayload {
+    AudioSample { path: PathBuf, name: String },
+    Instrument(PluginKind),
+    Effect(EffectPluginKind),
+}
+
 #[allow(unused_imports)]
 pub use arrangement::{ArrangementOutput, ArrangementState, ArrangementWidget};
 pub use eq::ParametricEqView;
