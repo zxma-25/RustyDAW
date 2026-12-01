@@ -1,5 +1,6 @@
 use crate::audio::{MidiClip, MidiNote};
-use egui::{Color32, CursorIcon, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Color32, CursorIcon, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DragMode {
@@ -15,8 +16,9 @@ pub enum DragMode {
         orig_duration: f64,
         click_beat: f64,
     },
-    Creating {
-        note_id: u64,
+    Selecting {
+        origin: Pos2,
+        current: Pos2,
     },
 }
 
@@ -30,6 +32,7 @@ pub struct PianoRollState {
     pub scroll_to_c4_done: bool,
 
     drag: Option<DragMode>,
+    selected_note_ids: HashSet<u64>,
 }
 
 impl Default for PianoRollState {
@@ -42,6 +45,7 @@ impl Default for PianoRollState {
             max_pitch: 108,
             scroll_to_c4_done: false,
             drag: None,
+            selected_note_ids: HashSet::new(),
         }
     }
 }
@@ -339,6 +343,7 @@ impl<'a> PianoRollWidget<'a> {
                     Rect::from_min_size(pos2(x1, y + 1.0), vec2(note_width, key_height - 2.0));
 
                 let is_hovered = mouse_pos.map_or(false, |pos| note_rect.contains(pos));
+                let is_selected = self.state.selected_note_ids.contains(&note.id);
                 if is_hovered {
                     hovered_note_id = Some(note.id);
                     if let Some(pos) = mouse_pos {
@@ -363,7 +368,14 @@ impl<'a> PianoRollWidget<'a> {
                 painter.rect_stroke(
                     note_rect,
                     3.0,
-                    Stroke::new(1.0, Color32::from_rgb(15, 60, 90)),
+                    Stroke::new(
+                        if is_selected { 2.0 } else { 1.0 },
+                        if is_selected {
+                            Color32::from_rgb(255, 205, 85)
+                        } else {
+                            Color32::from_rgb(15, 60, 90)
+                        },
+                    ),
                     egui::StrokeKind::Inside,
                 );
 
@@ -408,15 +420,57 @@ impl<'a> PianoRollWidget<'a> {
                     }
                 }
 
-                // C. Grid Primary Click & Drag (Create, Move, Resize)
-                if response.drag_started_by(egui::PointerButton::Primary) && in_grid {
-                    let click_beat = x_to_beat(pos.x);
-                    let click_pitch = y_to_pitch(pos.y);
+                // Double-click an empty grid cell to add a note.
+                if response.double_clicked_by(egui::PointerButton::Primary)
+                    && in_grid
+                    && hovered_note_id.is_none()
+                {
+                    let snapped_start = snap_beat(x_to_beat(pos.x));
+                    self.clip
+                        .add_note(y_to_pitch(pos.y), snapped_start, snap.max(0.25), 100);
+                    self.state.selected_note_ids.clear();
+                    output.clip_modified = true;
+                }
 
-                    if let Some(id) = hovered_note_id {
+                // Use the original press position so small pointer movement doesn't
+                // turn a note drag into an empty-grid selection.
+                let press_pos = ui
+                    .ctx()
+                    .input(|input| input.pointer.press_origin())
+                    .unwrap_or(pos);
+                let press_in_grid = press_pos.x >= rect.min.x + Self::KEYBOARD_WIDTH
+                    && press_pos.x <= rect.max.x
+                    && press_pos.y >= rect.min.y + Self::RULER_HEIGHT
+                    && press_pos.y <= rect.max.y;
+
+                // Primary drags move/resize notes or create a selection rectangle.
+                if response.drag_started_by(egui::PointerButton::Primary) && press_in_grid {
+                    let click_beat = x_to_beat(press_pos.x);
+                    let click_pitch = y_to_pitch(press_pos.y);
+                    let mut pressed_note = None;
+                    for note in &self.clip.notes {
+                        if note.pitch < min_pitch || note.pitch > max_pitch {
+                            continue;
+                        }
+                        let note_rect = Rect::from_min_size(
+                            pos2(beat_to_x(note.start_beat), pitch_to_y(note.pitch) + 1.0),
+                            vec2(
+                                (note.duration_beats as f32 * beat_width).max(5.0),
+                                key_height - 2.0,
+                            ),
+                        );
+                        if note_rect.contains(press_pos) {
+                            pressed_note = Some((
+                                note.id,
+                                (press_pos.x - note_rect.max.x).abs() <= Self::RESIZE_BORDER,
+                            ));
+                        }
+                    }
+
+                    if let Some((id, pressed_edge)) = pressed_note {
                         let note_opt = self.clip.notes.iter().find(|n| n.id == id).copied();
                         if let Some(note) = note_opt {
-                            if hovered_edge {
+                            if pressed_edge {
                                 self.state.drag = Some(DragMode::ResizeRight {
                                     note_id: id,
                                     orig_duration: note.duration_beats,
@@ -433,14 +487,11 @@ impl<'a> PianoRollWidget<'a> {
                             }
                         }
                     } else {
-                        // Create a new note
-                        let snapped_start = snap_beat(click_beat);
-                        let duration = snap.max(0.25);
-                        let id = self
-                            .clip
-                            .add_note(click_pitch, snapped_start, duration, 100);
-                        self.state.drag = Some(DragMode::Creating { note_id: id });
-                        output.clip_modified = true;
+                        self.state.selected_note_ids.clear();
+                        self.state.drag = Some(DragMode::Selecting {
+                            origin: press_pos,
+                            current: press_pos,
+                        });
                     }
                 }
 
@@ -491,25 +542,81 @@ impl<'a> PianoRollWidget<'a> {
                                     }
                                 }
                             }
-                            DragMode::Creating { note_id } => {
-                                if let Some(note) = self.clip.find_note_mut(note_id) {
-                                    let raw_duration = curr_beat - note.start_beat;
-                                    let snapped_duration =
-                                        snap_beat(raw_duration).max(snap.max(0.125));
-                                    if (note.duration_beats - snapped_duration).abs() > 1e-4 {
-                                        note.duration_beats = snapped_duration;
-                                        output.clip_modified = true;
-                                    }
-                                }
+                            DragMode::Selecting { origin, .. } => {
+                                let selection = Rect::from_two_pos(origin, pos);
+                                self.state.selected_note_ids = self
+                                    .clip
+                                    .notes
+                                    .iter()
+                                    .filter_map(|note| {
+                                        if note.pitch < min_pitch || note.pitch > max_pitch {
+                                            return None;
+                                        }
+                                        let note_rect = Rect::from_min_size(
+                                            pos2(
+                                                beat_to_x(note.start_beat),
+                                                pitch_to_y(note.pitch) + 1.0,
+                                            ),
+                                            vec2(
+                                                (note.duration_beats as f32 * beat_width).max(5.0),
+                                                key_height - 2.0,
+                                            ),
+                                        );
+                                        selection.intersects(note_rect).then_some(note.id)
+                                    })
+                                    .collect();
+                                self.state.drag = Some(DragMode::Selecting {
+                                    origin,
+                                    current: pos,
+                                });
                             }
                         }
                     }
+                }
+
+                if let Some(DragMode::Selecting { origin, current }) = self.state.drag {
+                    let selection = Rect::from_two_pos(origin, current);
+                    painter.rect_filled(
+                        selection,
+                        1.0,
+                        Color32::from_rgba_unmultiplied(35, 185, 210, 45),
+                    );
+                    painter.rect_stroke(
+                        selection,
+                        1.0,
+                        Stroke::new(1.0, Color32::from_rgb(60, 210, 225)),
+                        egui::StrokeKind::Inside,
+                    );
                 }
 
                 // E. Drag Stopped
                 if response.drag_stopped() {
                     if let Some(drag_mode) = self.state.drag.take() {
                         match drag_mode {
+                            DragMode::Selecting { origin, .. } => {
+                                let selection = Rect::from_two_pos(origin, pos);
+                                self.state.selected_note_ids = self
+                                    .clip
+                                    .notes
+                                    .iter()
+                                    .filter_map(|note| {
+                                        if note.pitch < min_pitch || note.pitch > max_pitch {
+                                            return None;
+                                        }
+                                        let note_rect = Rect::from_min_size(
+                                            pos2(
+                                                beat_to_x(note.start_beat),
+                                                pitch_to_y(note.pitch) + 1.0,
+                                            ),
+                                            vec2(
+                                                (note.duration_beats as f32 * beat_width).max(5.0),
+                                                key_height - 2.0,
+                                            ),
+                                        );
+                                        selection.intersects(note_rect).then_some(note.id)
+                                    })
+                                    .collect();
+                            }
                             _ => {}
                         }
                         self.clip.sort_notes();

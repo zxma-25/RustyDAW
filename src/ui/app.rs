@@ -5446,6 +5446,14 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
                             self.export_midi_dialog(frame);
                         }
                         ui.separator();
+                        ui.label(
+                            egui::RichText::new(
+                                "Double-click to add · drag empty space to select",
+                            )
+                            .small()
+                            .color(egui::Color32::from_rgb(130, 155, 175)),
+                        );
+                        ui.separator();
 
                         // Snap Grid Dropdown
                         ui.label("Snap:");
