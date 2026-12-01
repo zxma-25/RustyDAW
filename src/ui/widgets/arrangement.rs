@@ -56,7 +56,7 @@ pub struct ArrangementOutput {
     pub selected_clip_id: Option<u64>,
     pub open_editor_clip_id: Option<u64>,
     pub open_editor_pattern_part_idx: Option<usize>,
-    pub rename_pattern_id: Option<u64>,
+    pub pattern_options_id: Option<u64>,
     pub delete_clip_id: Option<u64>,
     pub modified: bool,
 }
@@ -338,7 +338,7 @@ impl<'a> ArrangementWidget<'a> {
             }
         }
 
-        // Right-click patterns to rename; other clips retain the delete action.
+        // Right-click patterns for their Playlist options; other clips retain the delete action.
         if response.secondary_clicked() {
             if let Some(mouse_pos) = pointer_pos {
                 for clip in self.arrangement.clips.iter().rev() {
@@ -357,7 +357,7 @@ impl<'a> ArrangementWidget<'a> {
 
                     if clip_rect.contains(mouse_pos) {
                         if let Some(pattern_id) = clip.pattern_id {
-                            output.rename_pattern_id = Some(pattern_id);
+                            output.pattern_options_id = Some(pattern_id);
                         } else {
                             output.delete_clip_id = Some(clip.id);
                             output.modified = true;

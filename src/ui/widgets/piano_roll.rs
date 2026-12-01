@@ -1,13 +1,10 @@
 use crate::audio::{MidiClip, MidiNote};
-use egui::{Color32, CursorIcon, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{pos2, vec2, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, Ui};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DragMode {
     Move {
-        note_id: u64,
-        orig_start_beat: f64,
-        orig_pitch: u8,
         click_beat: f64,
         click_pitch: u8,
     },
@@ -20,6 +17,33 @@ pub enum DragMode {
         origin: Pos2,
         current: Pos2,
     },
+    SelectingTime {
+        start_beat: f64,
+        current_beat: f64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct NoteOrigin {
+    id: u64,
+    start_beat: f64,
+    pitch: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ClipboardNote {
+    pitch_offset: i16,
+    start_offset: f64,
+    duration_beats: f64,
+    velocity: u8,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct NoteClipboard {
+    notes: Vec<ClipboardNote>,
+    source_start_beat: f64,
+    length_beats: f64,
+    lowest_pitch: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -32,7 +56,10 @@ pub struct PianoRollState {
     pub scroll_to_c4_done: bool,
 
     drag: Option<DragMode>,
+    move_origins: Vec<NoteOrigin>,
     selected_note_ids: HashSet<u64>,
+    ruler_selection: Option<(f64, f64)>,
+    clipboard: Option<NoteClipboard>,
 }
 
 impl Default for PianoRollState {
@@ -45,7 +72,10 @@ impl Default for PianoRollState {
             max_pitch: 108,
             scroll_to_c4_done: false,
             drag: None,
+            move_origins: Vec::new(),
             selected_note_ids: HashSet::new(),
+            ruler_selection: None,
+            clipboard: None,
         }
     }
 }
@@ -65,6 +95,8 @@ impl<'a> PianoRollWidget<'a> {
     pub const RULER_HEIGHT: f32 = 24.0;
     pub const RESIZE_BORDER: f32 = 7.0;
     const BEATS_PER_BAR: f64 = 4.0;
+    const MIN_BEAT_WIDTH: f32 = 20.0;
+    const MAX_BEAT_WIDTH: f32 = 220.0;
 
     pub fn new(
         clip: &'a mut MidiClip,
@@ -82,6 +114,14 @@ impl<'a> PianoRollWidget<'a> {
         let mut output = PianoRollOutput {
             clip_modified: false,
         };
+
+        let piano_roll_viewport = ui.available_rect_before_wrap();
+        let (zoom_delta, pointer_pos) = ui
+            .ctx()
+            .input(|input| (input.zoom_delta(), input.pointer.hover_pos()));
+        if zoom_delta != 1.0 && pointer_pos.is_some_and(|pos| piano_roll_viewport.contains(pos)) {
+            self.state.beat_width = zoomed_beat_width(self.state.beat_width, zoom_delta);
+        }
 
         let min_pitch = self.state.min_pitch;
         let max_pitch = self.state.max_pitch;
@@ -107,7 +147,11 @@ impl<'a> PianoRollWidget<'a> {
             .max_width(viewport_width)
             .max_height(ui.available_height().max(200.0));
 
-        scroll_area.show(ui, |ui| {
+        let mut canvas_rect = None;
+        let mut canvas_hovered = false;
+        let mut viewport_rect = Rect::NOTHING;
+        let scroll_output = scroll_area.show(ui, |ui| {
+            viewport_rect = ui.clip_rect();
             // Scroll to Middle C (C4 = pitch 60) on initial load
             if !self.state.scroll_to_c4_done {
                 let c4_row = (max_pitch - 60) as f32;
@@ -119,9 +163,19 @@ impl<'a> PianoRollWidget<'a> {
 
             let (rect, response) =
                 ui.allocate_exact_size(vec2(canvas_width, canvas_height), Sense::click_and_drag());
+            canvas_rect = Some(rect);
+            canvas_hovered = response.hovered() || response.has_focus();
 
             let painter = ui.painter_at(rect);
             let mouse_pos = response.interact_pointer_pos();
+            let fixed_ruler_hit = ui.ctx().input(|input| {
+                input.pointer.interact_pos().is_some_and(|pos| {
+                    pos.y >= viewport_rect.min.y && pos.y < viewport_rect.min.y + Self::RULER_HEIGHT
+                })
+            });
+            if response.clicked_by(egui::PointerButton::Primary) && !fixed_ruler_hit {
+                response.request_focus();
+            }
 
             // Background canvas
             painter.rect_filled(rect, 0.0, Color32::from_rgb(20, 22, 26));
@@ -298,6 +352,27 @@ impl<'a> PianoRollWidget<'a> {
                 );
             }
 
+            if let Some((selection_start, selection_end)) = self.state.ruler_selection {
+                let selection_rect = Rect::from_min_max(
+                    pos2(beat_to_x(selection_start), rect.min.y + Self::RULER_HEIGHT),
+                    pos2(beat_to_x(selection_end), rect.max.y),
+                );
+                painter.rect_filled(
+                    selection_rect,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(255, 190, 65, 24),
+                );
+                for x in [selection_rect.left(), selection_rect.right()] {
+                    painter.line_segment(
+                        [
+                            pos2(x, selection_rect.top()),
+                            pos2(x, selection_rect.bottom()),
+                        ],
+                        Stroke::new(1.0, Color32::from_rgb(255, 190, 65)),
+                    );
+                }
+            }
+
             // 3. Top Musical Timeline Ruler
             let ruler_rect = Rect::from_min_size(
                 pos2(rect.min.x, rect.min.y),
@@ -311,6 +386,25 @@ impl<'a> PianoRollWidget<'a> {
                 ],
                 Stroke::new(1.0, Color32::from_rgb(50, 55, 65)),
             );
+
+            let ruler_step = snap.max(0.001);
+            let mut tick_beat = ruler_step;
+            while tick_beat < display_beats {
+                let beats_into_bar = tick_beat % Self::BEATS_PER_BAR;
+                if beats_into_bar.abs() > 1e-4 {
+                    let x = beat_to_x(tick_beat);
+                    let tick_color = if (tick_beat % 1.0).abs() < 1e-4 {
+                        Color32::from_rgb(70, 80, 95)
+                    } else {
+                        Color32::from_rgb(48, 54, 65)
+                    };
+                    painter.line_segment(
+                        [pos2(x, ruler_rect.center().y), pos2(x, ruler_rect.bottom())],
+                        Stroke::new(0.7, tick_color),
+                    );
+                }
+                tick_beat += ruler_step;
+            }
 
             // Bar numbers on ruler
             let mut b = 0.0;
@@ -410,12 +504,24 @@ impl<'a> PianoRollWidget<'a> {
                 let in_grid = pos.x >= rect.min.x + Self::KEYBOARD_WIDTH
                     && pos.x <= rect.max.x
                     && pos.y >= rect.min.y + Self::RULER_HEIGHT
-                    && pos.y <= rect.max.y;
+                    && pos.y <= rect.max.y
+                    && !fixed_ruler_hit;
+
+                if response.clicked_by(egui::PointerButton::Primary) && !fixed_ruler_hit {
+                    self.state.ruler_selection = None;
+                    if let Some(note_id) = hovered_note_id {
+                        if !self.state.selected_note_ids.contains(&note_id) {
+                            self.state.selected_note_ids.clear();
+                            self.state.selected_note_ids.insert(note_id);
+                        }
+                    }
+                }
 
                 // A. Grid Right-Click to Delete Note
                 if response.secondary_clicked() && in_grid {
                     if let Some(id) = hovered_note_id {
                         self.clip.remove_note(id);
+                        self.state.selected_note_ids.remove(&id);
                         output.clip_modified = true;
                     }
                 }
@@ -441,7 +547,9 @@ impl<'a> PianoRollWidget<'a> {
                 let press_in_grid = press_pos.x >= rect.min.x + Self::KEYBOARD_WIDTH
                     && press_pos.x <= rect.max.x
                     && press_pos.y >= rect.min.y + Self::RULER_HEIGHT
-                    && press_pos.y <= rect.max.y;
+                    && press_pos.y <= rect.max.y
+                    && !(press_pos.y >= viewport_rect.min.y
+                        && press_pos.y < viewport_rect.min.y + Self::RULER_HEIGHT);
 
                 // Primary drags move/resize notes or create a selection rectangle.
                 if response.drag_started_by(egui::PointerButton::Primary) && press_in_grid {
@@ -468,25 +576,41 @@ impl<'a> PianoRollWidget<'a> {
                     }
 
                     if let Some((id, pressed_edge)) = pressed_note {
+                        self.state.ruler_selection = None;
                         let note_opt = self.clip.notes.iter().find(|n| n.id == id).copied();
                         if let Some(note) = note_opt {
                             if pressed_edge {
+                                self.state.move_origins.clear();
                                 self.state.drag = Some(DragMode::ResizeRight {
                                     note_id: id,
                                     orig_duration: note.duration_beats,
                                     click_beat,
                                 });
                             } else {
+                                if !self.state.selected_note_ids.contains(&id) {
+                                    self.state.selected_note_ids.clear();
+                                    self.state.selected_note_ids.insert(id);
+                                }
+                                self.state.move_origins = self
+                                    .clip
+                                    .notes
+                                    .iter()
+                                    .filter(|note| self.state.selected_note_ids.contains(&note.id))
+                                    .map(|note| NoteOrigin {
+                                        id: note.id,
+                                        start_beat: note.start_beat,
+                                        pitch: note.pitch,
+                                    })
+                                    .collect();
                                 self.state.drag = Some(DragMode::Move {
-                                    note_id: id,
-                                    orig_start_beat: note.start_beat,
-                                    orig_pitch: note.pitch,
                                     click_beat,
                                     click_pitch,
                                 });
                             }
                         }
                     } else {
+                        self.state.ruler_selection = None;
+                        self.state.move_origins.clear();
                         self.state.selected_note_ids.clear();
                         self.state.drag = Some(DragMode::Selecting {
                             origin: press_pos,
@@ -503,28 +627,24 @@ impl<'a> PianoRollWidget<'a> {
                     if let Some(drag_mode) = self.state.drag {
                         match drag_mode {
                             DragMode::Move {
-                                note_id,
-                                orig_start_beat,
-                                orig_pitch,
                                 click_beat,
                                 click_pitch,
                             } => {
-                                if let Some(note) = self.clip.find_note_mut(note_id) {
-                                    let delta_beat = curr_beat - click_beat;
-                                    let new_start = snap_beat(orig_start_beat + delta_beat);
-                                    let pitch_diff = curr_pitch as i32 - click_pitch as i32;
-                                    let new_pitch = (orig_pitch as i32 + pitch_diff)
-                                        .clamp(min_pitch as i32, max_pitch as i32)
-                                        as u8;
-
-                                    if (note.start_beat - new_start).abs() > 1e-4
-                                        || note.pitch != new_pitch
-                                    {
-                                        note.start_beat = new_start;
-                                        note.pitch = new_pitch;
-                                        output.clip_modified = true;
-                                    }
-                                }
+                                let raw_delta = curr_beat - click_beat;
+                                let delta_beat = if snap > 0.001 {
+                                    (raw_delta / snap).round() * snap
+                                } else {
+                                    raw_delta
+                                };
+                                let pitch_diff = curr_pitch as i32 - click_pitch as i32;
+                                output.clip_modified |= move_notes(
+                                    self.clip,
+                                    &self.state.move_origins,
+                                    delta_beat,
+                                    pitch_diff,
+                                    min_pitch,
+                                    max_pitch,
+                                );
                             }
                             DragMode::ResizeRight {
                                 note_id,
@@ -570,6 +690,7 @@ impl<'a> PianoRollWidget<'a> {
                                     current: pos,
                                 });
                             }
+                            DragMode::SelectingTime { .. } => {}
                         }
                     }
                 }
@@ -617,10 +738,14 @@ impl<'a> PianoRollWidget<'a> {
                                     })
                                     .collect();
                             }
+                            mode @ DragMode::SelectingTime { .. } => {
+                                self.state.drag = Some(mode);
+                            }
                             _ => {}
                         }
                         self.clip.sort_notes();
                     }
+                    self.state.move_origins.clear();
                 }
             }
 
@@ -655,8 +780,407 @@ impl<'a> PianoRollWidget<'a> {
             }
         });
 
+        let ruler_rect = Rect::from_min_size(
+            scroll_output.inner_rect.min,
+            vec2(
+                scroll_output.inner_rect.width(),
+                Self::RULER_HEIGHT.min(scroll_output.inner_rect.height()),
+            ),
+        );
+        let ruler_response = ui.interact(
+            ruler_rect,
+            ui.make_persistent_id("piano_roll_fixed_ruler"),
+            Sense::click_and_drag(),
+        );
+        if ruler_response.clicked_by(egui::PointerButton::Primary) {
+            ruler_response.request_focus();
+        }
+        let content_rect = canvas_rect.unwrap_or(Rect::NOTHING);
+        let beat_at_ruler_x =
+            |x: f32| ((x - content_rect.min.x - Self::KEYBOARD_WIDTH) / beat_width).max(0.0) as f64;
+        let ruler_pointer = ruler_response.interact_pointer_pos().filter(|pos| {
+            pos.x >= content_rect.min.x + Self::KEYBOARD_WIDTH && pos.x <= content_rect.max.x
+        });
+
+        if ruler_response.clicked_by(egui::PointerButton::Primary) {
+            if let Some(pos) = ruler_pointer {
+                let beat = beat_at_ruler_x(pos.x);
+                self.state.ruler_selection = Some(snapped_range_for_beats(beat, beat, snap));
+            }
+        }
+        if ruler_response.drag_started_by(egui::PointerButton::Primary) {
+            if let Some(pos) = ruler_pointer {
+                self.state.drag = Some(DragMode::SelectingTime {
+                    start_beat: beat_at_ruler_x(pos.x),
+                    current_beat: beat_at_ruler_x(pos.x),
+                });
+            }
+        }
+        if ruler_response.dragged_by(egui::PointerButton::Primary) {
+            if let (Some(pos), Some(DragMode::SelectingTime { start_beat, .. })) =
+                (ruler_pointer, self.state.drag)
+            {
+                self.state.drag = Some(DragMode::SelectingTime {
+                    start_beat,
+                    current_beat: beat_at_ruler_x(pos.x),
+                });
+            }
+        }
+        if ruler_response.drag_stopped_by(egui::PointerButton::Primary) {
+            if let Some(DragMode::SelectingTime {
+                start_beat,
+                current_beat,
+            }) = self.state.drag.take()
+            {
+                self.state.ruler_selection =
+                    Some(snapped_range_for_beats(start_beat, current_beat, snap));
+                self.state.move_origins.clear();
+            }
+        }
+
+        let ruler_painter = ui.painter_at(ruler_rect);
+        ruler_painter.rect_filled(ruler_rect, 0.0, Color32::from_rgb(26, 29, 36));
+        if content_rect.is_positive() {
+            ruler_painter.rect_filled(
+                Rect::from_min_max(
+                    ruler_rect.min,
+                    pos2(
+                        (content_rect.min.x + Self::KEYBOARD_WIDTH).min(ruler_rect.max.x),
+                        ruler_rect.max.y,
+                    ),
+                ),
+                0.0,
+                Color32::from_rgb(35, 38, 46),
+            );
+            ruler_painter.text(
+                pos2(ruler_rect.left() + 6.0, ruler_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                "PITCH",
+                egui::FontId::proportional(9.0),
+                Color32::from_rgb(140, 155, 175),
+            );
+            if let Some((selection_start, selection_end)) = self.state.ruler_selection {
+                let selection_rect = Rect::from_min_max(
+                    pos2(
+                        (content_rect.min.x
+                            + Self::KEYBOARD_WIDTH
+                            + selection_start as f32 * beat_width)
+                            .max(ruler_rect.left()),
+                        ruler_rect.top(),
+                    ),
+                    pos2(
+                        (content_rect.min.x
+                            + Self::KEYBOARD_WIDTH
+                            + selection_end as f32 * beat_width)
+                            .min(ruler_rect.right()),
+                        ruler_rect.bottom(),
+                    ),
+                );
+                if selection_rect.is_positive() {
+                    ruler_painter.rect_filled(
+                        selection_rect,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(255, 190, 65, 50),
+                    );
+                }
+            }
+
+            let bar_count = (display_beats / Self::BEATS_PER_BAR).ceil() as usize;
+            for bar in 0..bar_count {
+                let beat = bar as f64 * Self::BEATS_PER_BAR;
+                let x = content_rect.min.x + Self::KEYBOARD_WIDTH + beat as f32 * beat_width;
+                let next_x = x + Self::BEATS_PER_BAR as f32 * beat_width;
+                if next_x < ruler_rect.left() || x > ruler_rect.right() {
+                    continue;
+                }
+                ruler_painter.line_segment(
+                    [pos2(x, ruler_rect.top()), pos2(x, ruler_rect.bottom())],
+                    Stroke::new(1.0, Color32::from_rgb(70, 80, 95)),
+                );
+                ruler_painter.text(
+                    pos2(x + 5.0, ruler_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    format!("BAR {}", bar + 1),
+                    egui::FontId::monospace(9.0),
+                    Color32::from_rgb(180, 205, 225),
+                );
+            }
+        }
+        ruler_painter.line_segment(
+            [ruler_rect.left_bottom(), ruler_rect.right_bottom()],
+            Stroke::new(1.0, Color32::from_rgb(50, 55, 65)),
+        );
+
+        let shortcuts_active =
+            canvas_hovered || ruler_response.hovered() || ruler_response.has_focus();
+        if shortcuts_active {
+            let (copy, paste, duplicate) = ui.ctx().input(|input| {
+                let control = input.modifiers.ctrl || input.modifiers.command;
+                (
+                    control && input.key_pressed(egui::Key::C),
+                    control && input.key_pressed(egui::Key::V),
+                    control && input.key_pressed(egui::Key::B),
+                )
+            });
+
+            if copy {
+                self.state.clipboard = self
+                    .state
+                    .ruler_selection
+                    .and_then(|range| make_range_clipboard(&self.clip.notes, range))
+                    .or_else(|| make_clipboard(&self.clip.notes, &self.state.selected_note_ids));
+            }
+
+            if duplicate {
+                if let Some(range) = self.state.ruler_selection {
+                    if let Some(clipboard) = make_range_clipboard(&self.clip.notes, range) {
+                        let destination = range.1;
+                        let pasted = paste_clipboard(
+                            self.clip,
+                            &clipboard,
+                            destination,
+                            clipboard.lowest_pitch,
+                        );
+                        let old_length = self.clip.length_beats;
+                        let latest_note_end = self
+                            .clip
+                            .notes
+                            .iter()
+                            .map(MidiNote::end_beat)
+                            .fold(0.0, f64::max);
+                        self.clip.set_length_beats(
+                            old_length
+                                .max(destination + clipboard.length_beats)
+                                .max(latest_note_end),
+                        );
+                        output.clip_modified |=
+                            !pasted.is_empty() || self.clip.length_beats > old_length;
+                        self.state.selected_note_ids = pasted.into_iter().collect();
+                        self.state.ruler_selection =
+                            Some((destination, destination + clipboard.length_beats));
+                    }
+                } else {
+                    let clipboard = make_clipboard(&self.clip.notes, &self.state.selected_note_ids)
+                        .or_else(|| {
+                            let beat = ruler_pointer
+                                .map(|pos| beat_at_ruler_x(pos.x))
+                                .or_else(|| {
+                                    ui.ctx().input(|input| {
+                                        input.pointer.interact_pos().and_then(|pos| {
+                                            content_rect.contains(pos).then(|| {
+                                                ((pos.x
+                                                    - content_rect.min.x
+                                                    - Self::KEYBOARD_WIDTH)
+                                                    / beat_width)
+                                                    .max(0.0)
+                                                    as f64
+                                            })
+                                        })
+                                    })
+                                })
+                                .unwrap_or(0.0);
+                            let start = (beat / Self::BEATS_PER_BAR).floor() * Self::BEATS_PER_BAR;
+                            make_range_clipboard(
+                                &self.clip.notes,
+                                (start, start + Self::BEATS_PER_BAR),
+                            )
+                        });
+                    if let Some(clipboard) = clipboard {
+                        let destination = clipboard.source_start_beat + clipboard.length_beats;
+                        let pasted = paste_clipboard(
+                            self.clip,
+                            &clipboard,
+                            destination,
+                            clipboard.lowest_pitch,
+                        );
+                        if !pasted.is_empty() {
+                            self.state.selected_note_ids = pasted.into_iter().collect();
+                            output.clip_modified = true;
+                        }
+                    }
+                }
+            } else if paste {
+                if let Some(clipboard) = self.state.clipboard.as_ref() {
+                    let destination = ruler_pointer
+                        .map(|pos| beat_at_ruler_x(pos.x))
+                        .or_else(|| {
+                            ui.ctx().input(|input| {
+                                input.pointer.interact_pos().and_then(|pos| {
+                                    content_rect.contains(pos).then(|| {
+                                        ((pos.x - content_rect.min.x - Self::KEYBOARD_WIDTH)
+                                            / beat_width)
+                                            .max(0.0) as f64
+                                    })
+                                })
+                            })
+                        })
+                        .unwrap_or(clipboard.source_start_beat + clipboard.length_beats);
+                    let pasted =
+                        paste_clipboard(self.clip, clipboard, destination, clipboard.lowest_pitch);
+                    if !pasted.is_empty() {
+                        self.state.selected_note_ids = pasted.into_iter().collect();
+                        output.clip_modified = true;
+                    }
+                }
+            }
+        }
+
         output
     }
+}
+
+fn make_clipboard(notes: &[MidiNote], selected_ids: &HashSet<u64>) -> Option<NoteClipboard> {
+    let selected: Vec<_> = notes
+        .iter()
+        .filter(|note| selected_ids.contains(&note.id))
+        .collect();
+    make_clipboard_from_notes(selected, None)
+}
+
+fn make_range_clipboard(
+    notes: &[MidiNote],
+    (start_beat, end_beat): (f64, f64),
+) -> Option<NoteClipboard> {
+    let selected = notes
+        .iter()
+        .filter(|note| note.start_beat >= start_beat && note.start_beat < end_beat)
+        .collect();
+    make_clipboard_from_notes(selected, Some((start_beat, end_beat)))
+}
+
+fn make_clipboard_from_notes(
+    selected: Vec<&MidiNote>,
+    range: Option<(f64, f64)>,
+) -> Option<NoteClipboard> {
+    if let Some((start_beat, end_beat)) = range {
+        if !start_beat.is_finite() || !end_beat.is_finite() || end_beat <= start_beat {
+            return None;
+        }
+        let lowest_pitch = selected.iter().map(|note| note.pitch).min().unwrap_or(60);
+        let mut copied_notes: Vec<_> = selected
+            .into_iter()
+            .map(|note| ClipboardNote {
+                pitch_offset: note.pitch as i16 - lowest_pitch as i16,
+                start_offset: note.start_beat - start_beat,
+                duration_beats: note.duration_beats,
+                velocity: note.velocity,
+            })
+            .collect();
+        copied_notes.sort_by(|left, right| {
+            left.start_offset
+                .total_cmp(&right.start_offset)
+                .then_with(|| left.pitch_offset.cmp(&right.pitch_offset))
+        });
+        return Some(NoteClipboard {
+            notes: copied_notes,
+            source_start_beat: start_beat,
+            length_beats: end_beat - start_beat,
+            lowest_pitch,
+        });
+    }
+
+    let start_beat = selected
+        .iter()
+        .map(|note| note.start_beat)
+        .fold(f64::INFINITY, f64::min);
+    let end_beat = selected
+        .iter()
+        .map(|note| note.end_beat())
+        .fold(f64::NEG_INFINITY, f64::max);
+    let lowest_pitch = selected.iter().map(|note| note.pitch).min()?;
+    if !start_beat.is_finite() || !end_beat.is_finite() {
+        return None;
+    }
+
+    let mut copied_notes: Vec<_> = selected
+        .into_iter()
+        .map(|note| ClipboardNote {
+            pitch_offset: note.pitch as i16 - lowest_pitch as i16,
+            start_offset: note.start_beat - start_beat,
+            duration_beats: note.duration_beats,
+            velocity: note.velocity,
+        })
+        .collect();
+    copied_notes.sort_by(|left, right| {
+        left.start_offset
+            .total_cmp(&right.start_offset)
+            .then_with(|| left.pitch_offset.cmp(&right.pitch_offset))
+    });
+
+    Some(NoteClipboard {
+        notes: copied_notes,
+        source_start_beat: start_beat,
+        length_beats: (end_beat - start_beat).max(0.0),
+        lowest_pitch,
+    })
+}
+
+fn zoomed_beat_width(current: f32, zoom_delta: f32) -> f32 {
+    (current * zoom_delta).clamp(
+        PianoRollWidget::MIN_BEAT_WIDTH,
+        PianoRollWidget::MAX_BEAT_WIDTH,
+    )
+}
+
+fn snapped_range_for_beats(first_beat: f64, last_beat: f64, step: f64) -> (f64, f64) {
+    let step = if step.is_finite() && step > 1e-4 {
+        step
+    } else {
+        0.25
+    };
+    let start_beat = first_beat.min(last_beat).max(0.0);
+    let end_beat = first_beat.max(last_beat).max(0.0);
+    let start = (start_beat / step).floor() * step;
+    let mut end = (end_beat / step).ceil() * step;
+    if end <= start + 1e-8 {
+        end = start + step;
+    }
+    (start, end)
+}
+
+fn paste_clipboard(
+    clip: &mut MidiClip,
+    clipboard: &NoteClipboard,
+    start_beat: f64,
+    lowest_pitch: u8,
+) -> Vec<u64> {
+    clipboard
+        .notes
+        .iter()
+        .map(|note| {
+            let pitch = (lowest_pitch as i16 + note.pitch_offset).clamp(0, 127) as u8;
+            clip.add_note(
+                pitch,
+                (start_beat + note.start_offset).max(0.0),
+                note.duration_beats,
+                note.velocity,
+            )
+        })
+        .collect()
+}
+
+fn move_notes(
+    clip: &mut MidiClip,
+    origins: &[NoteOrigin],
+    beat_delta: f64,
+    pitch_delta: i32,
+    min_pitch: u8,
+    max_pitch: u8,
+) -> bool {
+    let mut changed = false;
+    for origin in origins {
+        if let Some(note) = clip.find_note_mut(origin.id) {
+            let start_beat = (origin.start_beat + beat_delta).max(0.0);
+            let pitch =
+                (origin.pitch as i32 + pitch_delta).clamp(min_pitch as i32, max_pitch as i32) as u8;
+            if (note.start_beat - start_beat).abs() > 1e-4 || note.pitch != pitch {
+                note.start_beat = start_beat;
+                note.pitch = pitch;
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 fn extend_clip_to_fit_notes(clip: &mut MidiClip) -> bool {
@@ -687,5 +1211,98 @@ mod tests {
         assert!(extend_clip_to_fit_notes(&mut clip));
         assert_eq!(clip.length_beats, 8.0);
         assert!(!extend_clip_to_fit_notes(&mut clip));
+    }
+
+    #[test]
+    fn copying_and_pasting_notes_preserves_relative_timing_pitch_and_velocity() {
+        let mut clip = MidiClip::new("Copy", 4.0);
+        let first = clip.add_note(60, 1.0, 0.5, 90);
+        let second = clip.add_note(64, 2.0, 1.0, 110);
+        let selected = HashSet::from([first, second]);
+        let clipboard = make_clipboard(&clip.notes, &selected).expect("selection copied");
+
+        let pasted = paste_clipboard(&mut clip, &clipboard, 5.0, 67);
+
+        assert_eq!(pasted.len(), 2);
+        let pasted_first = clip.find_note_mut(pasted[0]).expect("first pasted note");
+        assert_eq!(pasted_first.pitch, 67);
+        assert_eq!(pasted_first.start_beat, 5.0);
+        assert_eq!(pasted_first.duration_beats, 0.5);
+        assert_eq!(pasted_first.velocity, 90);
+        let pasted_second = clip.find_note_mut(pasted[1]).expect("second pasted note");
+        assert_eq!(pasted_second.pitch, 71);
+        assert_eq!(pasted_second.start_beat, 6.0);
+        assert_eq!(pasted_second.duration_beats, 1.0);
+        assert_eq!(pasted_second.velocity, 110);
+    }
+
+    #[test]
+    fn copying_without_a_selection_does_not_replace_clipboard() {
+        let clip = MidiClip::new("Empty", 4.0);
+        assert!(make_clipboard(&clip.notes, &HashSet::new()).is_none());
+    }
+
+    #[test]
+    fn moving_selected_notes_preserves_their_relative_positions() {
+        let mut clip = MidiClip::new("Move group", 4.0);
+        let first = clip.add_note(60, 0.5, 0.25, 100);
+        let second = clip.add_note(64, 1.5, 0.5, 100);
+        let origins = clip
+            .notes
+            .iter()
+            .map(|note| NoteOrigin {
+                id: note.id,
+                start_beat: note.start_beat,
+                pitch: note.pitch,
+            })
+            .collect::<Vec<_>>();
+
+        assert!(move_notes(&mut clip, &origins, 2.0, -2, 21, 108,));
+
+        let moved_first = clip.find_note_mut(first).expect("first moved note");
+        assert_eq!(moved_first.start_beat, 2.5);
+        assert_eq!(moved_first.pitch, 58);
+        let moved_second = clip.find_note_mut(second).expect("second moved note");
+        assert_eq!(moved_second.start_beat, 3.5);
+        assert_eq!(moved_second.pitch, 62);
+    }
+
+    #[test]
+    fn ruler_selection_uses_snap_grid_in_either_direction() {
+        assert_eq!(snapped_range_for_beats(1.31, 1.31, 0.25), (1.25, 1.5));
+        assert_eq!(snapped_range_for_beats(1.5, 1.75, 0.25), (1.5, 1.75));
+        assert_eq!(snapped_range_for_beats(1.75, 1.5, 0.125), (1.5, 1.75));
+        assert_eq!(snapped_range_for_beats(0.0, 0.0, 0.5), (0.0, 0.5));
+    }
+
+    #[test]
+    fn piano_roll_zoom_is_incremental_and_bounded() {
+        assert_eq!(zoomed_beat_width(55.0, 1.1), 60.5);
+        assert_eq!(
+            zoomed_beat_width(210.0, 1.1),
+            PianoRollWidget::MAX_BEAT_WIDTH
+        );
+        assert_eq!(
+            zoomed_beat_width(22.0, 0.5),
+            PianoRollWidget::MIN_BEAT_WIDTH
+        );
+    }
+
+    #[test]
+    fn copying_a_ruler_range_preserves_the_full_bar_even_when_empty() {
+        let mut clip = MidiClip::new("Bars", 8.0);
+        clip.add_note(60, 4.5, 0.5, 90);
+        clip.add_note(64, 7.5, 0.75, 110);
+        clip.add_note(67, 8.0, 0.25, 100);
+        let clipboard = make_range_clipboard(&clip.notes, (4.0, 8.0)).expect("selected bar copied");
+
+        assert_eq!(clipboard.length_beats, 4.0);
+        assert_eq!(clipboard.notes.len(), 2);
+        assert_eq!(clipboard.notes[0].start_offset, 0.5);
+        assert_eq!(clipboard.notes[1].start_offset, 3.5);
+
+        let empty_bar = make_range_clipboard(&clip.notes, (0.0, 4.0)).expect("empty bar copied");
+        assert!(empty_bar.notes.is_empty());
+        assert_eq!(empty_bar.length_beats, 4.0);
     }
 }
