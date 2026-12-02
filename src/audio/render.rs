@@ -6,9 +6,12 @@ use super::messages::{AudioCommand, AudioTelemetry, PlaybackSource};
 use super::pattern::MidiPattern;
 use super::synth::{InstrumentSample, PluginKind, compile_midi_events};
 use super::track::{MAX_TRACKS, TrackChannelStrip};
+use super::vst_host::ExternalPluginManager;
 use rtrb::RingBuffer;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const WAV_SAMPLE_RATE: u32 = 44_100;
 const RENDER_BLOCK_FRAMES: usize = 2048;
@@ -27,6 +30,7 @@ pub struct OfflineRenderConfig {
     pub arrangement: Arrangement,
     pub patterns: Vec<MidiPattern>,
     pub instrument_samples: Vec<InstrumentSample>,
+    pub plugin_manager: Option<ExternalPluginManager>,
 }
 
 pub fn render_to_wav(config: OfflineRenderConfig, path: impl AsRef<Path>) -> Result<(), String> {
@@ -52,6 +56,21 @@ pub fn render_to_wav(config: OfflineRenderConfig, path: impl AsRef<Path>) -> Res
         return Err("Arrangement is too long to export as a standard WAV file.".into());
     }
     let midi_events = compile_midi_events(&config.arrangement, &config.patterns);
+    let external_plugin_ids = external_plugin_ids(&midi_events);
+    let offline_plugin_manager = if external_plugin_ids.is_empty() {
+        None
+    } else {
+        Some(
+            config
+                .plugin_manager
+                .as_ref()
+                .ok_or_else(|| {
+                    "Pattern uses an external instrument, but no plugin host is available."
+                        .to_string()
+                })?
+                .clone_for_offline_render(&external_plugin_ids, sample_rate as f64)?,
+        )
+    };
     let sample_tail_frames = midi_events
         .iter()
         .filter(|event| event.instrument.plugin == PluginKind::AudioSampler)
@@ -102,6 +121,9 @@ pub fn render_to_wav(config: OfflineRenderConfig, path: impl AsRef<Path>) -> Res
         telemetry_producer,
         disposal_producer,
     );
+    if let Some(manager) = offline_plugin_manager {
+        processor.set_plugin_manager(manager);
+    }
 
     let mut commands = vec![
         AudioCommand::SetBpm(config.bpm),
@@ -179,6 +201,79 @@ pub fn render_to_wav(config: OfflineRenderConfig, path: impl AsRef<Path>) -> Res
         .map_err(|error| format!("Could not finish {}: {error}", path.display()))
 }
 
+pub fn render_to_mp3(config: OfflineRenderConfig, path: impl AsRef<Path>) -> Result<(), String> {
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+    let path = path.as_ref();
+    let temp_path = std::env::temp_dir().join(format!(
+        "oxide-mp3-export-{}-{}.wav",
+        std::process::id(),
+        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _temp_file = TempAudioFile(temp_path.clone());
+    render_to_wav(config, &temp_path)?;
+
+    let mut reader = hound::WavReader::open(&temp_path)
+        .map_err(|error| format!("Could not read temporary WAV: {error}"))?;
+    let mut encoder = chelys_mp3::Encoder::new(chelys_mp3::Config::new(
+        WAV_SAMPLE_RATE,
+        chelys_mp3::ChannelMode::Stereo,
+        chelys_mp3::Rate::Constant { kbps: 192 },
+    ))
+    .map_err(|error| format!("Could not initialize MP3 encoder: {error}"))?;
+    let samples_per_chunk = encoder.samples_per_frame() * 2 * 4;
+    let mut pcm = Vec::with_capacity(samples_per_chunk);
+    let mut encoded = Vec::new();
+    let mut file = std::fs::File::create(path)
+        .map_err(|error| format!("Could not create {}: {error}", path.display()))?;
+
+    for sample in reader.samples::<i16>() {
+        let sample = sample.map_err(|error| format!("Could not read temporary WAV: {error}"))?;
+        pcm.push(sample as f32 / i16::MAX as f32);
+        if pcm.len() == samples_per_chunk {
+            encoder
+                .encode_interleaved(&pcm, &mut encoded)
+                .map_err(|error| format!("Could not encode MP3 audio: {error}"))?;
+            file.write_all(&encoded)
+                .map_err(|error| format!("Could not write {}: {error}", path.display()))?;
+            encoded.clear();
+            pcm.clear();
+        }
+    }
+    if !pcm.is_empty() {
+        encoder
+            .encode_interleaved(&pcm, &mut encoded)
+            .map_err(|error| format!("Could not encode MP3 audio: {error}"))?;
+        file.write_all(&encoded)
+            .map_err(|error| format!("Could not write {}: {error}", path.display()))?;
+    }
+    encoder.finish(&mut encoded);
+    file.write_all(&encoded)
+        .map_err(|error| format!("Could not finish {}: {error}", path.display()))
+}
+
+fn external_plugin_ids(events: &[super::synth::MidiEvent]) -> Vec<u64> {
+    let mut ids = events
+        .iter()
+        .filter_map(|event| match event.instrument.plugin {
+            PluginKind::ExternalVst2(slot_id)
+            | PluginKind::ExternalVst3(slot_id)
+            | PluginKind::ExternalClap(slot_id) => Some(slot_id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+struct TempAudioFile(PathBuf);
+
+impl Drop for TempAudioFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,6 +306,7 @@ mod tests {
             arrangement,
             patterns: Vec::new(),
             instrument_samples: Vec::new(),
+            plugin_manager: None,
         }
     }
 
@@ -301,6 +397,30 @@ mod tests {
                 .any(|sample| *sample != 0)
         );
         drop(reader);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn offline_render_encodes_pattern_audio_as_mp3() {
+        let path = std::env::temp_dir().join(format!(
+            "oxide-offline-mp3-render-{}.mp3",
+            std::process::id()
+        ));
+        let mut config = test_config();
+        config.arrangement.clips.clear();
+        let mut pattern = MidiPattern::new(1, "MP3 synth");
+        let mut midi = MidiClip::new("Lead", 1.0);
+        midi.add_note(69, 0.0, 0.75, 110);
+        pattern.add_part(1, midi).unwrap();
+        pattern
+            .add_to_playlist(&mut config.arrangement, 0.0, 4)
+            .unwrap();
+        config.patterns.push(pattern);
+
+        render_to_mp3(config, &path).unwrap();
+        let decoded = AudioClip::from_audio_file(&path).unwrap();
+        assert_eq!(decoded.sample_rate, WAV_SAMPLE_RATE);
+        assert!(decoded.samples.iter().any(|sample| sample.abs() > 0.01));
         std::fs::remove_file(path).unwrap();
     }
 

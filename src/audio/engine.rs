@@ -1,7 +1,7 @@
 use super::callback::AudioProcessor;
 use super::messages::{AudioCommand, AudioTelemetry};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, Stream, StreamConfig};
+use cpal::{BufferSize, SampleFormat, Stream, StreamConfig, SupportedBufferSize};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::Arc;
 
@@ -34,7 +34,16 @@ impl AudioEngine {
         let channels = default_config.channels();
         let sample_format = default_config.sample_format();
 
-        let stream_config: StreamConfig = default_config.into();
+        let mut stream_config: StreamConfig = default_config.clone().into();
+        if matches!(
+            default_config.buffer_size(),
+            SupportedBufferSize::Range { min, max }
+                if *min <= super::vst_host::EXTERNAL_PLUGIN_BLOCK_SIZE as u32
+                    && *max >= super::vst_host::EXTERNAL_PLUGIN_BLOCK_SIZE as u32
+        ) {
+            stream_config.buffer_size =
+                BufferSize::Fixed(super::vst_host::EXTERNAL_PLUGIN_BLOCK_SIZE as u32);
+        }
 
         // Lock-free ringbuffers
         let (cmd_producer, cmd_consumer) = RingBuffer::<AudioCommand>::new(512);

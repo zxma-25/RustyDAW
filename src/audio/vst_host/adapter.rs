@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use super::scanner::{DiscoveredPlugin, PluginFormat};
+use std::sync::{Arc, Mutex};
 
 /// A parameter exposed by a hosted plugin.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -15,6 +16,16 @@ pub struct PluginParameter {
 
 /// Generic trait representing an instantiated hosted plugin (VST2, VST3, CLAP, or mock).
 pub trait HostedPluginInstance: Send + 'static {
+    fn vst3_plugin_handle(
+        &self,
+    ) -> Option<Arc<Mutex<vst3_host::plugin::Plugin>>> {
+        None
+    }
+
+    fn service_ui(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Plugin format
     fn format(&self) -> PluginFormat;
 

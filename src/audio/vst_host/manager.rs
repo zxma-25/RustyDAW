@@ -1,8 +1,10 @@
+use super::{
+    DiscoveredPlugin, HostedMidiEvent, HostedPluginInstance, PluginParameter, load_hosted_plugin,
+};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use super::{
-    load_hosted_plugin, DiscoveredPlugin, HostedMidiEvent, HostedPluginInstance, PluginParameter,
-};
+
+pub const EXTERNAL_PLUGIN_BLOCK_SIZE: usize = 1024;
 
 /// Descriptor of an active external plugin slot.
 #[derive(Clone)]
@@ -12,6 +14,7 @@ pub struct HostedPluginSlot {
     pub instance: Arc<Mutex<Box<dyn HostedPluginInstance>>>,
     pub track_idx: Option<usize>, // None if on Master
     pub is_instrument: bool,
+    pub is_effect: bool,
 }
 
 /// Thread-safe registry that holds instantiated VST2, VST3, and CLAP plugins
@@ -38,8 +41,13 @@ impl ExternalPluginManager {
         sample_rate: f64,
     ) -> Result<u64, String> {
         let is_instrument = descriptor.plugin_type.is_generative();
-        let mut plugin = load_hosted_plugin(descriptor.clone())?;
-        plugin.initialize(sample_rate, 512)?;
+        let mut plugin = load_hosted_plugin(
+            descriptor.clone(),
+            sample_rate,
+            EXTERNAL_PLUGIN_BLOCK_SIZE,
+        )?;
+        plugin.initialize(sample_rate, EXTERNAL_PLUGIN_BLOCK_SIZE)?;
+        let is_effect = descriptor.plugin_type.is_effect();
 
         let mut id_lock = self.next_id.lock().map_err(|e| e.to_string())?;
         let id = *id_lock;
@@ -51,6 +59,7 @@ impl ExternalPluginManager {
             instance: Arc::new(Mutex::new(plugin)),
             track_idx,
             is_instrument,
+            is_effect,
         };
 
         let mut slots = self.slots.lock().map_err(|e| e.to_string())?;
@@ -65,6 +74,155 @@ impl ExternalPluginManager {
         } else {
             false
         }
+    }
+
+    pub fn set_track(&self, slot_id: u64, track_idx: Option<usize>) -> Result<(), String> {
+        let mut slots = self.slots.lock().map_err(|error| error.to_string())?;
+        let slot = slots
+            .get_mut(&slot_id)
+            .ok_or_else(|| format!("Plugin slot {slot_id} not found"))?;
+        slot.track_idx = track_idx;
+        if track_idx.is_some() {
+            slot.is_instrument = false;
+        }
+        Ok(())
+    }
+
+    pub fn list_effect_slots(&self) -> Vec<(u64, DiscoveredPlugin, Option<usize>)> {
+        self.slots
+            .lock()
+            .map(|slots| {
+                let mut effect_slots: Vec<_> = slots
+                    .values()
+                    .filter(|slot| slot.is_effect && !slot.is_instrument)
+                    .map(|slot| (slot.slot_id, slot.descriptor.clone(), slot.track_idx))
+                    .collect();
+                effect_slots.sort_by_key(|(slot_id, _, _)| *slot_id);
+                effect_slots
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn try_update_audio_routes(
+        &self,
+        instruments: &mut Vec<(u64, Option<usize>)>,
+        effects: &mut Vec<(u64, Option<usize>)>,
+    ) -> bool {
+        let Ok(slots) = self.slots.try_lock() else {
+            return false;
+        };
+
+        instruments.clear();
+        effects.clear();
+        for slot in slots.values() {
+            if slot.is_instrument {
+                instruments.push((slot.slot_id, slot.track_idx));
+            }
+            if slot.is_effect && !slot.is_instrument {
+                effects.push((slot.slot_id, slot.track_idx));
+            }
+        }
+        instruments.sort_unstable_by_key(|(slot_id, _)| *slot_id);
+        effects.sort_unstable_by_key(|(slot_id, _)| *slot_id);
+        true
+    }
+
+    pub fn clone_for_offline_render(
+        &self,
+        slot_ids: &[u64],
+        sample_rate: f64,
+    ) -> Result<Self, String> {
+        let mut snapshots = Vec::with_capacity(slot_ids.len());
+        {
+            let slots = self.slots.lock().map_err(|error| error.to_string())?;
+            for slot_id in slot_ids {
+                let slot = slots
+                    .get(slot_id)
+                    .ok_or_else(|| format!("External plugin slot {slot_id} is not loaded."))?;
+                if !slot.is_instrument {
+                    return Err(format!(
+                        "External plugin slot {slot_id} is assigned as an effect, not an instrument."
+                    ));
+                }
+                let instance = slot.instance.lock().map_err(|error| error.to_string())?;
+                let state = if instance.format() == super::scanner::PluginFormat::Clap {
+                    None
+                } else {
+                    Some(instance.get_state()?)
+                };
+                snapshots.push((slot.clone(), state, instance.parameters()));
+            }
+        }
+
+        let offline_manager = Self::new();
+        let mut next_id = 1;
+        for (slot, state, parameters) in snapshots {
+            let mut instance = load_hosted_plugin(
+                slot.descriptor.clone(),
+                sample_rate,
+                EXTERNAL_PLUGIN_BLOCK_SIZE,
+            )?;
+            instance.initialize(sample_rate, EXTERNAL_PLUGIN_BLOCK_SIZE)?;
+            if let Some(state) = state {
+                instance.set_state(&state)?;
+            } else {
+                for parameter in parameters {
+                    instance.set_parameter(parameter.id, parameter.value)?;
+                }
+            }
+            next_id = next_id.max(slot.slot_id.saturating_add(1));
+            offline_manager
+                .slots
+                .lock()
+                .map_err(|error| error.to_string())?
+                .insert(
+                    slot.slot_id,
+                    HostedPluginSlot {
+                        instance: Arc::new(Mutex::new(instance)),
+                        ..slot
+                    },
+                );
+        }
+        *offline_manager
+            .next_id
+            .lock()
+            .map_err(|error| error.to_string())? = next_id;
+        Ok(offline_manager)
+    }
+
+    pub fn vst3_plugin_handle(
+        &self,
+        slot_id: u64,
+    ) -> Result<Arc<Mutex<vst3_host::plugin::Plugin>>, String> {
+        let slots = self.slots.lock().map_err(|error| error.to_string())?;
+        let slot = slots
+            .get(&slot_id)
+            .ok_or_else(|| format!("Plugin slot {slot_id} not found"))?;
+        let instance = slot.instance.lock().map_err(|error| error.to_string())?;
+        instance
+            .vst3_plugin_handle()
+            .ok_or_else(|| format!("Plugin slot {slot_id} is not a VST3 plugin"))
+    }
+
+    pub fn service_plugin_ui(&self, slot_id: u64) -> Result<(), String> {
+        let slots = match self.slots.try_lock() {
+            Ok(slots) => slots,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+            Err(std::sync::TryLockError::Poisoned(error)) => {
+                return Err(error.to_string());
+            }
+        };
+        let slot = slots
+            .get(&slot_id)
+            .ok_or_else(|| format!("Plugin slot {slot_id} not found"))?;
+        let mut instance = match slot.instance.try_lock() {
+            Ok(instance) => instance,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+            Err(std::sync::TryLockError::Poisoned(error)) => {
+                return Err(error.to_string());
+            }
+        };
+        instance.service_ui()
     }
 
     /// Process audio through an effect plugin slot.

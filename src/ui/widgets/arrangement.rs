@@ -56,7 +56,7 @@ pub struct ArrangementOutput {
     pub selected_clip_id: Option<u64>,
     pub open_editor_clip_id: Option<u64>,
     pub open_editor_pattern_part_idx: Option<usize>,
-    pub pattern_options_id: Option<u64>,
+    pub pattern_options: Option<(u64, egui::Pos2)>,
     pub delete_clip_id: Option<u64>,
     pub modified: bool,
 }
@@ -357,7 +357,7 @@ impl<'a> ArrangementWidget<'a> {
 
                     if clip_rect.contains(mouse_pos) {
                         if let Some(pattern_id) = clip.pattern_id {
-                            output.pattern_options_id = Some(pattern_id);
+                            output.pattern_options = Some((pattern_id, mouse_pos));
                         } else {
                             output.delete_clip_id = Some(clip.id);
                             output.modified = true;

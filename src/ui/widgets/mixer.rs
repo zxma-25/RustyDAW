@@ -1,6 +1,7 @@
 use crate::audio::{
     EffectPluginKind, MAX_TRACKS, TrackChannelStrip, TrackEffectsConfig, TrackMetadata,
 };
+use crate::audio::vst_host::ExternalPluginManager;
 use crate::ui::widgets::{PeakMeter, SidebarDragPayload};
 use egui::{Color32, Rect, Stroke, Ui, vec2};
 
@@ -18,6 +19,8 @@ pub struct MixerAction {
     pub open_effects_for_track: Option<usize>,
     pub open_effect_editor: Option<(usize, EffectPluginKind)>,
     pub dropped_effect: Option<(usize, EffectPluginKind)>,
+    pub dropped_external_plugin: Option<(usize, u64)>,
+    pub open_external_plugin_editor: Option<u64>,
 }
 
 pub struct MixerConsole<'a> {
@@ -25,6 +28,7 @@ pub struct MixerConsole<'a> {
     strips: &'a mut [TrackChannelStrip; MAX_TRACKS],
     effects: &'a mut [TrackEffectsConfig; MAX_TRACKS],
     master_effects: &'a mut TrackEffectsConfig,
+    external_plugins: &'a ExternalPluginManager,
     master_volume: &'a mut f32,
     master_meter_l: f32,
     master_meter_r: f32,
@@ -39,6 +43,7 @@ impl<'a> MixerConsole<'a> {
         strips: &'a mut [TrackChannelStrip; MAX_TRACKS],
         effects: &'a mut [TrackEffectsConfig; MAX_TRACKS],
         master_effects: &'a mut TrackEffectsConfig,
+        external_plugins: &'a ExternalPluginManager,
         master_volume: &'a mut f32,
         master_meter_l: f32,
         master_meter_r: f32,
@@ -51,6 +56,7 @@ impl<'a> MixerConsole<'a> {
             strips,
             effects,
             master_effects,
+            external_plugins,
             master_volume,
             master_meter_l,
             master_meter_r,
@@ -82,11 +88,21 @@ impl<'a> MixerConsole<'a> {
                 let (rect, response) =
                     ui.allocate_exact_size(vec2(strip_width, strip_height), egui::Sense::click());
                 if let Some(payload) = response.dnd_release_payload::<SidebarDragPayload>()
-                    && let SidebarDragPayload::Effect(kind) = payload.as_ref()
                 {
-                    *self.selected_track_idx = i;
-                    action.selected_track_changed = Some(i);
-                    action.dropped_effect = Some((i, *kind));
+                    match payload.as_ref() {
+                        SidebarDragPayload::Effect(kind) => {
+                            *self.selected_track_idx = i;
+                            action.selected_track_changed = Some(i);
+                            action.dropped_effect = Some((i, *kind));
+                        }
+                        SidebarDragPayload::ExternalPlugin(slot_id) => {
+                            *self.selected_track_idx = i;
+                            action.selected_track_changed = Some(i);
+                            action.dropped_external_plugin = Some((i, *slot_id));
+                        }
+                        SidebarDragPayload::AudioSample { .. }
+                        | SidebarDragPayload::Instrument(_) => {}
+                    }
                 }
                 if response.clicked() {
                     *self.selected_track_idx = i;
@@ -312,6 +328,12 @@ impl<'a> MixerConsole<'a> {
                     &mut action.open_effect_editor,
                     i,
                 );
+                render_external_effects_row(
+                    &mut child,
+                    self.external_plugins,
+                    i,
+                    &mut action.open_external_plugin_editor,
+                );
             }
 
             // Vertical Separator before Master Strip
@@ -500,6 +522,8 @@ impl<'a> MixerConsole<'a> {
             open_effects_for_track: None,
             open_effect_editor: None,
             dropped_effect: None,
+            dropped_external_plugin: None,
+            open_external_plugin_editor: None,
         };
 
         let num_tracks = *self.track_count;
@@ -538,6 +562,35 @@ impl<'a> MixerConsole<'a> {
 
         action
     }
+}
+
+fn render_external_effects_row(
+    ui: &mut Ui,
+    plugins: &ExternalPluginManager,
+    track_idx: usize,
+    open_editor: &mut Option<u64>,
+) {
+    let effects = plugins
+        .list_effect_slots()
+        .into_iter()
+        .filter(|(_, _, assigned_track)| *assigned_track == Some(track_idx))
+        .collect::<Vec<_>>();
+    if effects.is_empty() {
+        return;
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+        for (slot_id, descriptor, _) in effects {
+            if ui
+                .small_button(format!("{} ·", descriptor.name))
+                .on_hover_text("Open the external plugin's editor")
+                .clicked()
+            {
+                *open_editor = Some(slot_id);
+            }
+        }
+    });
 }
 
 /// Renders the added effect plugins row under a track or master strip as a horizontal wrapped flow.

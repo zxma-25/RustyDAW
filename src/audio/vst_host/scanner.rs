@@ -44,15 +44,16 @@ pub enum ExternalPluginType {
     Synth,
     Effect,
     Analyzer,
+    Both,
 }
 
 impl ExternalPluginType {
     pub fn is_generative(&self) -> bool {
-        matches!(self, Self::Synth)
+        matches!(self, Self::Synth | Self::Both)
     }
 
     pub fn is_effect(&self) -> bool {
-        matches!(self, Self::Effect | Self::Analyzer)
+        matches!(self, Self::Effect | Self::Analyzer | Self::Both)
     }
 }
 
@@ -173,10 +174,15 @@ impl PluginScanner {
 
         for entry in entries.flatten() {
             let path = entry.path();
-            let is_vst3_bundle = path.extension().and_then(|s| s.to_str()).map(|ext| ext.eq_ignore_ascii_case("vst3")).unwrap_or(false);
+            let is_plugin_bundle = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|ext| {
+                    ext.eq_ignore_ascii_case("vst3") || ext.eq_ignore_ascii_case("vst")
+                })
+                .unwrap_or(false);
 
-            if is_vst3_bundle && path.is_dir() {
-                // VST3 package bundle folder
+            if is_plugin_bundle && path.is_dir() {
                 if let Some(plugin) = Self::inspect_file(&path) {
                     if seen_paths.insert(plugin.path.clone()) {
                         self.discovered.push(plugin);
@@ -202,7 +208,7 @@ impl PluginScanner {
         let format = match ext.as_str() {
             "vst3" => PluginFormat::Vst3,
             "clap" => PluginFormat::Clap,
-            "dll" | "so" => PluginFormat::Vst2,
+            "dll" | "so" | "dylib" | "vst" => PluginFormat::Vst2,
             _ => return None,
         };
 
@@ -210,23 +216,15 @@ impl PluginScanner {
         let name = file_stem.replace('_', " ");
         let id = format!("{}:{}", format.label(), path.to_string_lossy());
 
-        let plugin_type = if name.to_lowercase().contains("synth")
-            || name.to_lowercase().contains("instrument")
-            || name.to_lowercase().contains("bass")
-            || name.to_lowercase().contains("keys")
-        {
-            ExternalPluginType::Synth
-        } else {
-            ExternalPluginType::Effect
-        };
-
         Some(DiscoveredPlugin {
             id,
             name,
             vendor: "External".to_string(),
             version: "1.0".to_string(),
             format,
-            plugin_type,
+            // Plugin roles cannot be reliably determined from a filename.
+            // Keep each plugin available to both the Pattern editor and Mixer.
+            plugin_type: ExternalPluginType::Both,
             path: path.to_path_buf(),
         })
     }
@@ -248,12 +246,14 @@ mod tests {
         let vst3_file = Path::new("/usr/lib/vst3/AnalogSynth.vst3");
         let disc = PluginScanner::inspect_file(vst3_file).expect("should identify vst3");
         assert_eq!(disc.format, PluginFormat::Vst3);
-        assert_eq!(disc.plugin_type, ExternalPluginType::Synth);
+        assert_eq!(disc.plugin_type, ExternalPluginType::Both);
 
         let clap_file = Path::new("/usr/lib/clap/ProReverb.clap");
         let disc = PluginScanner::inspect_file(clap_file).expect("should identify clap");
         assert_eq!(disc.format, PluginFormat::Clap);
-        assert_eq!(disc.plugin_type, ExternalPluginType::Effect);
+        assert_eq!(disc.plugin_type, ExternalPluginType::Both);
+        assert!(disc.plugin_type.is_generative());
+        assert!(disc.plugin_type.is_effect());
 
         let invalid_file = Path::new("/usr/lib/foo.txt");
         assert!(PluginScanner::inspect_file(invalid_file).is_none());
