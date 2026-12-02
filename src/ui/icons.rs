@@ -62,6 +62,7 @@ pub enum IconName {
     Audio,
     Midi,
     Plugin,
+    ExternalPlugin,
 }
 
 impl IconName {
@@ -82,6 +83,7 @@ impl IconName {
             IconName::Audio => "audio.svg",
             IconName::Midi => "midi.svg",
             IconName::Plugin => "plugin.svg",
+            IconName::ExternalPlugin => "plugin-external.svg",
         }
     }
 
@@ -117,6 +119,7 @@ impl IconSet {
             IconName::Audio,
             IconName::Midi,
             IconName::Plugin,
+            IconName::ExternalPlugin,
         ];
 
         for name in icon_names {

@@ -6,7 +6,7 @@ use crate::audio::{
     compile_midi_events,
     pattern::MidiPattern,
     project::{LoadedProject, ProjectCapture, ProjectSnapshot},
-    render::{OfflineRenderConfig, render_to_wav},
+    render::{OfflineRenderConfig, render_to_mp3, render_to_wav},
 };
 use crate::ui::icons::{IconName, IconSet};
 use crate::ui::widgets::{
@@ -41,6 +41,12 @@ enum FileDialogKind {
     #[default]
     AudioFile,
     DrumkitFolder,
+}
+
+#[derive(Clone, Copy)]
+enum PatternAudioFormat {
+    Wav,
+    Mp3,
 }
 
 #[derive(Clone)]
@@ -344,6 +350,7 @@ pub struct DawApp {
     export_path_input: String,
     export_status_message: Option<String>,
     export_wav_rx: Option<Receiver<Result<Option<PathBuf>, String>>>,
+    pattern_audio_export_rx: Option<Receiver<Result<Option<PathBuf>, String>>>,
     instrument_sample_load_rx:
         Option<Receiver<Result<Option<(u64, usize, PathBuf, AudioClip)>, String>>>,
 
@@ -360,7 +367,7 @@ pub struct DawApp {
     pattern_name_input: String,
     rename_pattern_target: Option<u64>,
     rename_pattern_input: String,
-    playlist_pattern_options_target: Option<u64>,
+    playlist_pattern_options: Option<(u64, egui::Pos2)>,
     pattern_track_idx: usize,
     pattern_status_message: Option<String>,
     plugin_picker_target: Option<PluginPickerTarget>,
@@ -379,6 +386,7 @@ pub struct DawApp {
     plugin_manager: crate::audio::vst_host::ExternalPluginManager,
     plugin_manager_status: Option<String>,
     vst_editor_target: Option<u64>,
+    vst3_editor_window: Option<(u64, vst3_host::PluginWindow)>,
 
     // Settings
     settings: DawSettings,
@@ -477,6 +485,7 @@ impl DawApp {
             export_path_input: String::new(),
             export_status_message: None,
             export_wav_rx: None,
+            pattern_audio_export_rx: None,
             instrument_sample_load_rx: None,
             arrangement,
             arrangement_state: ArrangementState::default(),
@@ -493,7 +502,7 @@ impl DawApp {
             pattern_name_input: "Pattern 1".to_string(),
             rename_pattern_target: None,
             rename_pattern_input: String::new(),
-            playlist_pattern_options_target: None,
+            playlist_pattern_options: None,
             pattern_track_idx: 1,
             pattern_status_message: None,
             plugin_picker_target: None,
@@ -510,6 +519,7 @@ impl DawApp {
             plugin_manager,
             plugin_manager_status: None,
             vst_editor_target: None,
+            vst3_editor_window: None,
             settings,
             meter_l: 0.0,
             meter_r: 0.0,
@@ -1317,6 +1327,7 @@ impl DawApp {
             arrangement: self.arrangement.clone(),
             patterns: self.patterns.clone(),
             instrument_samples: self.instrument_samples.clone(),
+            plugin_manager: Some(self.plugin_manager.clone()),
         }
     }
 
@@ -1328,6 +1339,7 @@ impl DawApp {
             || self.project_open_rx.is_some()
             || self.project_save_rx.is_some()
             || self.export_wav_rx.is_some()
+            || self.pattern_audio_export_rx.is_some()
     }
 
     fn open_project_dialog(&mut self, frame: &eframe::Frame) {
@@ -1526,6 +1538,61 @@ impl DawApp {
         });
     }
 
+    fn export_pattern_audio_dialog(
+        &mut self,
+        pattern: MidiPattern,
+        format: PatternAudioFormat,
+        frame: &eframe::Frame,
+    ) {
+        if self.pattern_audio_export_rx.is_some() {
+            return;
+        }
+        let mut render_config = self.capture_render_config();
+        render_config.arrangement = pattern.to_arrangement(self.time_sig_num);
+        render_config.patterns = vec![pattern.clone()];
+        render_config.active_audio_clip = None;
+        let filename = pattern
+            .name
+            .chars()
+            .map(|character| {
+                if character.is_control() || "<>:\"/\\|?*".contains(character) {
+                    '_'
+                } else {
+                    character
+                }
+            })
+            .collect::<String>();
+        let (filter_name, extension) = match format {
+            PatternAudioFormat::Wav => ("WAV Audio", "wav"),
+            PatternAudioFormat::Mp3 => ("MP3 Audio", "mp3"),
+        };
+        let (tx, rx) = channel();
+        self.pattern_audio_export_rx = Some(rx);
+        self.export_status_message = Some(format!(
+            "Choose a {extension} destination for '{}'...",
+            pattern.name
+        ));
+        let dialog = rfd::FileDialog::new()
+            .add_filter(filter_name, &[extension])
+            .set_file_name(format!("{filename}.{extension}"))
+            .set_title(format!("Export Pattern as {extension}"))
+            .set_parent(frame);
+        std::thread::spawn(move || {
+            let result = dialog
+                .save_file()
+                .map(|mut path| {
+                    path.set_extension(extension);
+                    match format {
+                        PatternAudioFormat::Wav => render_to_wav(render_config, &path),
+                        PatternAudioFormat::Mp3 => render_to_mp3(render_config, &path),
+                    }
+                    .map(|()| path)
+                })
+                .transpose();
+            let _ = tx.send(result);
+        });
+    }
+
     fn import_midi_from_path(&mut self) {
         if self.midi_import_rx.is_some() {
             return;
@@ -1624,7 +1691,7 @@ impl DawApp {
             .max(1);
         self.plugin_picker_target = None;
         self.plugin_editor_part = None;
-        self.playlist_pattern_options_target = None;
+        self.playlist_pattern_options = None;
         self.rename_pattern_target = None;
         self.effect_picker_target = None;
         self.effect_picker_selection = EffectPluginKind::OxideLimiter;
@@ -1961,6 +2028,33 @@ impl DawApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+
+        if let Some(rx) = &self.pattern_audio_export_rx {
+            match rx.try_recv() {
+                Ok(Ok(Some(path))) => {
+                    self.pattern_audio_export_rx = None;
+                    self.export_status_message =
+                        Some(format!("Pattern audio exported to {}.", path.display()));
+                }
+                Ok(Ok(None)) => {
+                    self.pattern_audio_export_rx = None;
+                    self.export_status_message = Some(
+                        "Pattern audio export cancelled; no destination was selected.".to_string(),
+                    );
+                }
+                Ok(Err(error)) => {
+                    self.pattern_audio_export_rx = None;
+                    self.export_status_message =
+                        Some(format!("Pattern audio export failed: {error}"));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.pattern_audio_export_rx = None;
+                    self.export_status_message =
+                        Some("Pattern audio export stopped before it could finish.".to_string());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
     }
 
     fn open_audio_dialog(&mut self, frame: &eframe::Frame) {
@@ -2128,6 +2222,45 @@ impl eframe::App for DawApp {
         };
         if shortcuts.0 {
             self.open_project_dialog(frame);
+        }
+
+        fn render_external_plugin_controls(
+            ui: &mut egui::Ui,
+            plugin_manager: &crate::audio::vst_host::ExternalPluginManager,
+            slot_id: u64,
+        ) {
+            let mut parameters = plugin_manager.get_parameters(slot_id);
+            if parameters.is_empty() {
+                ui.label("This plugin does not currently expose editable host parameters.");
+                return;
+            }
+
+            let mut parameter_error = None;
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for parameter in &mut parameters {
+                    let mut value = parameter.value;
+                    ui.horizontal(|ui| {
+                        ui.label(&parameter.name);
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut value, parameter.min..=parameter.max)
+                                    .suffix(&parameter.label),
+                            )
+                            .changed()
+                        {
+                            if let Err(error) =
+                                plugin_manager.set_parameter(slot_id, parameter.id, value)
+                            {
+                                parameter_error = Some(error);
+                            }
+                        }
+                    });
+                }
+            });
+
+            if let Some(error) = parameter_error {
+                ui.colored_label(egui::Color32::LIGHT_RED, error);
+            }
         }
         if shortcuts.1 {
             self.save_project(frame, true);
@@ -2570,36 +2703,69 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
                                 );
                             }
                         }
-                        // External plugins
+                        // External plugins can be used as instruments or mixer effects.
                         let slots = self.plugin_manager.list_slots();
-                        for (slot_id, desc, _track, is_inst) in slots {
-                            if is_inst {
-                                let format_label = desc.format.label();
-                                let plugin = match desc.format {
-                                    crate::audio::vst_host::PluginFormat::Vst2 => {
-                                        PluginKind::ExternalVst2(slot_id)
-                                    }
-                                    crate::audio::vst_host::PluginFormat::Vst3 => {
-                                        PluginKind::ExternalVst3(slot_id)
-                                    }
-                                    crate::audio::vst_host::PluginFormat::Clap => {
-                                        PluginKind::ExternalClap(slot_id)
-                                    }
-                                };
-                                let drag_id = ui.make_persistent_id((
-                                    "sidebar_external_instrument",
-                                    slot_id,
-                                ));
-                                sidebar_drag_row(
-                                    ui,
-                                    &self.icons,
-                                    drag_id,
-                                    SidebarDragPayload::Instrument(plugin),
-                                    IconName::Plugin,
-                                    &format!("{} [{}]", desc.name, format_label),
-                                    "Drag this instrument into the Pattern editor.",
+                        for (slot_id, desc, _track, _is_inst) in &slots {
+                            let drag_id = ui.make_persistent_id(("sidebar_external_plugin", slot_id));
+                            sidebar_drag_row(
+                                ui,
+                                &self.icons,
+                                drag_id,
+                                SidebarDragPayload::ExternalPlugin(*slot_id),
+                                IconName::ExternalPlugin,
+                                &format!("{} [{}]", desc.name, desc.format.label()),
+                                "Drag to a Pattern editor part or a Mixer track.",
+                            );
+                        }
+
+                        let loaded_plugin_ids: std::collections::HashSet<_> =
+                            slots.iter().map(|(_, plugin, _, _)| plugin.id.as_str()).collect();
+                        let discovered_plugins: Vec<_> = self
+                            .plugin_scanner
+                            .discovered
+                            .iter()
+                            .filter(|plugin| !loaded_plugin_ids.contains(plugin.id.as_str()))
+                            .cloned()
+                            .collect();
+                        for descriptor in discovered_plugins {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::Image::new(self.icons.get(IconName::ExternalPlugin))
+                                        .fit_to_exact_size(egui::vec2(16.0, 16.0)),
                                 );
-                            }
+                                ui.label(format!(
+                                    "{} [{}]",
+                                    descriptor.name,
+                                    descriptor.format.label()
+                                ))
+                                .on_hover_text(descriptor.path.display().to_string());
+                                if ui.small_button("Load").clicked() {
+                                    let sample_rate = self
+                                        .engine
+                                        .as_ref()
+                                        .map(|engine| engine.sample_rate as f64)
+                                        .unwrap_or(44_100.0);
+                                    match self.plugin_manager.load_plugin(
+                                        descriptor.clone(),
+                                        None,
+                                        sample_rate,
+                                    ) {
+                                        Ok(_) => {
+                                            self.plugin_manager_status = Some(format!(
+                                                "Loaded {} [{}]. It can now be dragged to a Pattern or Mixer track.",
+                                                descriptor.name,
+                                                descriptor.format.label()
+                                            ));
+                                        }
+                                        Err(error) => {
+                                            self.plugin_manager_status = Some(format!(
+                                                "Failed to load {}: {error}",
+                                                descriptor.name
+                                            ));
+                                        }
+                                    }
+                                }
+                            });
                         }
                         ui.add_space(4.0);
                         ui.label(egui::RichText::new("Effects:").small().color(egui::Color32::from_rgb(120, 150, 180)));
@@ -3494,8 +3660,8 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
                                     }
                                 }
                             }
-                            if let Some(pattern_id) = out.pattern_options_id {
-                                self.playlist_pattern_options_target = Some(pattern_id);
+                            if let Some(pattern_options) = out.pattern_options {
+                                self.playlist_pattern_options = Some(pattern_options);
                             }
                             if let Some(clip_id) = out.delete_clip_id {
                                 self.arrangement.remove_clip(clip_id);
@@ -3513,9 +3679,9 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
                 }
 
             if self.active_view == ActiveView::Pattern {
-                let frame = egui::Frame::group(ui.style());
+                let pattern_frame = egui::Frame::group(ui.style());
                 let (_, dropped_payload) =
-                    ui.dnd_drop_zone::<SidebarDragPayload, _>(frame, |ui| {
+                    ui.dnd_drop_zone::<SidebarDragPayload, _>(pattern_frame, |ui| {
                     if let Some(pattern) = self
                         .selected_pattern_id
                         .and_then(|id| self.patterns.iter().find(|pattern| pattern.id == id))
@@ -3666,6 +3832,24 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
                                                     );
                                                     ui.close();
                                                 }
+                                                ui.menu_button("Export Pattern as Audio", |ui| {
+                                                    if ui.button("WAV…").clicked() {
+                                                        self.export_pattern_audio_dialog(
+                                                            pattern.clone(),
+                                                            PatternAudioFormat::Wav,
+                                                            frame,
+                                                        );
+                                                        ui.close();
+                                                    }
+                                                    if ui.button("MP3…").clicked() {
+                                                        self.export_pattern_audio_dialog(
+                                                            pattern.clone(),
+                                                            PatternAudioFormat::Mp3,
+                                                            frame,
+                                                        );
+                                                        ui.close();
+                                                    }
+                                                });
                                                 if ui.button("Replace Plugin").clicked() {
                                                     self.plugin_editor_part = None;
                                                     self.open_plugin_picker(
@@ -3891,25 +4075,70 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
                         self.pattern_status_message =
                             Some("Select a pattern before dropping an instrument.".into());
                     }
+                } else if let Some(SidebarDragPayload::ExternalPlugin(slot_id)) =
+                    dropped_payload.as_deref()
+                {
+                    if let Some(pattern_id) = self.selected_pattern_id {
+                        if let Some((_, descriptor, _, _)) = self
+                            .plugin_manager
+                            .list_slots()
+                            .into_iter()
+                            .find(|(id, _, _, _)| id == slot_id)
+                        {
+                            let plugin = match descriptor.format {
+                                crate::audio::vst_host::PluginFormat::Vst2 => {
+                                    PluginKind::ExternalVst2(*slot_id)
+                                }
+                                crate::audio::vst_host::PluginFormat::Vst3 => {
+                                    PluginKind::ExternalVst3(*slot_id)
+                                }
+                                crate::audio::vst_host::PluginFormat::Clap => {
+                                    PluginKind::ExternalClap(*slot_id)
+                                }
+                            };
+                            self.add_instrument_to_pattern(
+                                pattern_id,
+                                self.pattern_track_idx,
+                                plugin,
+                            );
+                        } else {
+                            self.pattern_status_message =
+                                Some("That external plugin is no longer loaded.".into());
+                        }
+                    } else {
+                        self.pattern_status_message =
+                            Some("Select a pattern before dropping an external plugin.".into());
+                    }
                 } else if dropped_payload.is_some() {
-                    self.pattern_status_message =
-                        Some("Effects can only be dropped onto mixer tracks.".into());
+                    self.pattern_status_message = Some(
+                        "Drop audio into the Playlist or a sampler pattern, or drop plugins into a pattern.".into(),
+                    );
                 }
                 ui.add_space(4.0);
             }
 
-            if let Some(pattern_id) = self.playlist_pattern_options_target {
-                let mut dialog_open = true;
+            if let Some((pattern_id, position)) = self.playlist_pattern_options {
                 let mut rename = false;
-                egui::Window::new("MIDI Pattern Options")
-                    .collapsible(false)
-                    .resizable(false)
-                    .open(&mut dialog_open)
+                let popup = egui::Area::new(egui::Id::unique("playlist_pattern_options_popup"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(position)
+                    .constrain_to(ui.ctx().content_rect())
                     .show(ui.ctx(), |ui| {
-                        ui.label("Playlist pattern actions");
-                        if ui.button("Rename").clicked() {
-                            rename = true;
-                        }
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.style_mut().spacing.button_padding = egui::vec2(2.0, 0.0);
+                            ui.style_mut().visuals.widgets.active.bg_stroke = egui::Stroke::NONE;
+                            ui.style_mut().visuals.widgets.open.bg_stroke = egui::Stroke::NONE;
+                            ui.style_mut().visuals.widgets.hovered.bg_stroke = egui::Stroke::NONE;
+                            ui.style_mut().visuals.widgets.inactive.weak_bg_fill =
+                                egui::Color32::TRANSPARENT;
+                            ui.style_mut().visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+                            if ui
+                                .add_sized([130.0, 24.0], egui::Button::new("Rename"))
+                                .clicked()
+                            {
+                                rename = true;
+                            }
+                        });
                     });
                 if rename {
                     if let Some(pattern) =
@@ -3921,9 +4150,11 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
                         self.pattern_status_message =
                             Some("The selected pattern no longer exists.".into());
                     }
-                    self.playlist_pattern_options_target = None;
-                } else if !dialog_open {
-                    self.playlist_pattern_options_target = None;
+                    self.playlist_pattern_options = None;
+                } else if ui.input(|input| input.key_pressed(egui::Key::Escape))
+                    || popup.response.clicked_elsewhere()
+                {
+                    self.playlist_pattern_options = None;
                 }
             }
 
@@ -4782,6 +5013,31 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
                 }
             }
 
+            let external_vst3_slot = self.plugin_editor_part.and_then(|(pattern_id, part_idx)| {
+                let plugin = self
+                    .patterns
+                    .iter()
+                    .find(|pattern| pattern.id == pattern_id)
+                    .and_then(|pattern| pattern.parts.get(part_idx))
+                    .map(|part| part.instrument.plugin)?;
+                let slot_id = match plugin {
+                    PluginKind::ExternalVst3(slot_id) => slot_id,
+                    _ => return None,
+                };
+                self.plugin_manager
+                    .list_slots()
+                    .into_iter()
+                    .any(|(id, descriptor, _, _)| {
+                        id == slot_id
+                            && descriptor.format == crate::audio::vst_host::PluginFormat::Vst3
+                    })
+                    .then_some(slot_id)
+            });
+            if let Some(slot_id) = external_vst3_slot {
+                self.vst_editor_target = Some(slot_id);
+                self.plugin_editor_part = None;
+            }
+
             if let Some((pattern_id, part_idx)) = self.plugin_editor_part {
                 let mut instrument = self
                     .patterns
@@ -4805,7 +5061,29 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
                     let def_win_w = 640.0f32.min(max_win_w);
                     let def_win_h = 560.0f32.min(max_win_h);
 
-                    egui::Window::new(format!("{} Settings", instrument.plugin.label()))
+                    let external_slot_id = match instrument.plugin {
+                        PluginKind::ExternalVst2(slot_id)
+                        | PluginKind::ExternalVst3(slot_id)
+                        | PluginKind::ExternalClap(slot_id) => Some(slot_id),
+                        _ => None,
+                    };
+                    let external_plugin_title = external_slot_id
+                        .and_then(|slot_id| {
+                            self.plugin_manager
+                                .list_slots()
+                                .into_iter()
+                                .find(|(id, _, _, _)| *id == slot_id)
+                                .map(|(_, descriptor, _, _)| {
+                                    format!(
+                                        "{} · {} Controls",
+                                        descriptor.name,
+                                        descriptor.format.label()
+                                    )
+                                })
+                        })
+                        .unwrap_or_else(|| format!("{} Settings", instrument.plugin.label()));
+
+                    egui::Window::new(external_plugin_title)
                         .open(&mut editor_open)
                         .constrain_to(window_area)
                         .default_size(egui::vec2(def_win_w, def_win_h))
@@ -4815,7 +5093,13 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
                             egui::ScrollArea::both()
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
-                            if instrument.plugin == PluginKind::AudioSampler {
+                            if let Some(slot_id) = external_slot_id {
+                                render_external_plugin_controls(
+                                    ui,
+                                    &self.plugin_manager,
+                                    slot_id,
+                                );
+                            } else if instrument.plugin == PluginKind::AudioSampler {
                                 let sample = instrument
                                     .sample_id
                                     .and_then(|sample_id| {
@@ -5394,7 +5678,25 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
                             if ui.button("Playlist").clicked() {
                                 self.active_view = ActiveView::Arrangement;
                             }
-                            if ui.button("🎹 Instrument Settings").clicked() {
+                            let editor_button = if matches!(
+                                self.patterns
+                                    .iter()
+                                    .find(|pattern| Some(pattern.id) == self.editing_pattern_id)
+                                    .and_then(|pattern| {
+                                        pattern.parts.get(self.editing_pattern_part_idx)
+                                    })
+                                    .map(|part| part.instrument.plugin),
+                                Some(
+                                    PluginKind::ExternalVst2(_)
+                                        | PluginKind::ExternalVst3(_)
+                                        | PluginKind::ExternalClap(_)
+                                )
+                            ) {
+                                "Open Plugin Editor"
+                            } else {
+                                "🎹 Instrument Settings"
+                            };
+                            if ui.button(editor_button).clicked() {
                                 self.plugin_editor_part =
                                     Some((pattern_id, self.editing_pattern_part_idx));
                             }
@@ -5629,6 +5931,7 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
                         &mut self.track_strips,
                         &mut self.track_effects,
                         &mut self.master_effects,
+                        &self.plugin_manager,
                         &mut self.volume,
                         self.meter_l,
                         self.meter_r,
@@ -5754,6 +6057,31 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
                                 track_idx + 1
                             ));
                         }
+                    }
+                    if let Some((track_idx, slot_id)) = action.dropped_external_plugin {
+                        match self.plugin_manager.set_track(slot_id, Some(track_idx)) {
+                            Ok(()) => {
+                                let plugin_name = self
+                                    .plugin_manager
+                                    .list_slots()
+                                    .into_iter()
+                                    .find(|(id, _, _, _)| *id == slot_id)
+                                    .map(|(_, descriptor, _, _)| descriptor.name)
+                                    .unwrap_or_else(|| "External plugin".into());
+                                self.mixer_status_message = Some(format!(
+                                    "Added {plugin_name} to Track {}.",
+                                    track_idx + 1
+                                ));
+                                self.mark_project_modified();
+                            }
+                            Err(error) => {
+                                self.mixer_status_message =
+                                    Some(format!("Could not add external plugin: {error}"));
+                            }
+                        }
+                    }
+                    if let Some(slot_id) = action.open_external_plugin_editor {
+                        self.vst_editor_target = Some(slot_id);
                     }
                 });
 
@@ -6067,32 +6395,107 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
 
                 });
                 });
-            // 6. External Plugin Parameters Editor Window
+            // 6. External Plugin Editors
+            let mut editor_closed_by_user = false;
+            if let Some((slot_id, editor_window)) = self.vst3_editor_window.as_ref() {
+                ui.ctx()
+                    .request_repaint_after(Duration::from_millis(16));
+                if let Err(error) = editor_window.service_platform_events() {
+                    self.plugin_manager_status =
+                        Some(format!("VST3 editor event error: {error}"));
+                }
+                if let Err(error) = self.plugin_manager.service_plugin_ui(*slot_id) {
+                    self.plugin_manager_status =
+                        Some(format!("VST3 plugin UI event error: {error}"));
+                }
+                editor_closed_by_user = editor_window.closed_by_user();
+            }
+            if editor_closed_by_user {
+                self.vst3_editor_window = None;
+                self.plugin_editor_part = None;
+            }
+
             if let Some(target_slot_id) = self.vst_editor_target {
-                let mut open = true;
-                let mut params = self.plugin_manager.get_parameters(target_slot_id);
-                egui::Window::new(format!("Plugin #{target_slot_id} Parameters"))
-                    .open(&mut open)
-                    .default_size(egui::vec2(380.0, 320.0))
-                    .resizable(true)
-                    .show(ui.ctx(), |ui| {
-                        if params.is_empty() {
-                            ui.label("No automatable parameters exposed by this plugin.");
-                        } else {
-                            egui::ScrollArea::vertical().show(ui, |ui| {
-                                for p in &mut params {
-                                    let mut val = p.value;
-                                    ui.horizontal(|ui| {
-                                        ui.label(&p.name);
-                                        if ui.add(egui::Slider::new(&mut val, p.min..=p.max).suffix(&p.label)).changed() {
-                                            let _ = self.plugin_manager.set_parameter(target_slot_id, p.id, val);
+                let descriptor = self
+                    .plugin_manager
+                    .list_slots()
+                    .into_iter()
+                    .find(|(slot_id, _, _, _)| *slot_id == target_slot_id)
+                    .map(|(_, descriptor, _, _)| descriptor);
+                let is_vst3 = descriptor.as_ref().is_some_and(|descriptor| {
+                    descriptor.format == crate::audio::vst_host::PluginFormat::Vst3
+                });
+                match descriptor {
+                    Some(descriptor)
+                        if descriptor.format == crate::audio::vst_host::PluginFormat::Vst3 =>
+                    {
+                        let already_open = self
+                            .vst3_editor_window
+                            .as_ref()
+                            .is_some_and(|(slot_id, _)| *slot_id == target_slot_id);
+                        if !already_open {
+                            self.vst3_editor_window = None;
+                            match self.plugin_manager.vst3_plugin_handle(target_slot_id) {
+                                Ok(plugin) => {
+                                    let mut editor =
+                                        vst3_host::PluginWindow::new(plugin);
+                                    match editor.open() {
+                                        Ok(()) => {
+                                            self.plugin_manager_status = Some(format!(
+                                                "Opened native editor for {}.",
+                                                descriptor.name
+                                            ));
+                                            self.vst3_editor_window =
+                                                Some((target_slot_id, editor));
                                         }
-                                    });
+                                        Err(error) => {
+                                            let message = format!(
+                                                "Could not open native editor for {}: {error}",
+                                                descriptor.name
+                                            );
+                                            self.plugin_manager_status = Some(message.clone());
+                                            self.pattern_status_message = Some(message);
+                                        }
+                                    }
                                 }
-                            });
+                                Err(error) => {
+                                    let message = format!(
+                                        "Could not open native VST3 editor: {error}"
+                                    );
+                                    self.plugin_manager_status = Some(message.clone());
+                                    self.pattern_status_message = Some(message);
+                                }
+                            }
                         }
-                    });
-                if !open {
+                    }
+                    Some(descriptor) => {
+                        let mut open = true;
+                        egui::Window::new(format!(
+                            "{} · {} Controls",
+                            descriptor.name,
+                            descriptor.format.label()
+                        ))
+                        .open(&mut open)
+                        .default_size(egui::vec2(380.0, 320.0))
+                        .resizable(true)
+                        .show(ui.ctx(), |ui| {
+                            render_external_plugin_controls(
+                                ui,
+                                &self.plugin_manager,
+                                target_slot_id,
+                            );
+                        });
+                        if !open {
+                            self.vst_editor_target = None;
+                        }
+                    }
+                    None => {
+                        self.vst_editor_target = None;
+                        self.pattern_status_message =
+                            Some("That external plugin is no longer loaded.".into());
+                    }
+                }
+                if is_vst3 {
                     self.vst_editor_target = None;
                 }
             }

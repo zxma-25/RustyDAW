@@ -14,6 +14,7 @@ pub enum SidebarDragPayload {
     AudioSample { path: PathBuf, name: String },
     Instrument(PluginKind),
     Effect(EffectPluginKind),
+    ExternalPlugin(u64),
 }
 
 #[allow(unused_imports)]

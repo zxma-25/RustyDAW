@@ -4,10 +4,18 @@ use super::effects::TrackEffects;
 use super::messages::{AudioCommand, AudioTelemetry, PlaybackSource};
 use super::synth::{InstrumentSample, MidiEvent, PluginKind, SynthVoice};
 use super::track::{MAX_TRACKS, TrackChannelStrip, is_track_active};
-use super::vst_host::{ExternalPluginManager, HostedMidiEvent};
+use super::vst_host::{EXTERNAL_PLUGIN_BLOCK_SIZE, ExternalPluginManager, HostedMidiEvent};
 use rtrb::{Consumer, Producer};
 use std::f32::consts::PI;
 use std::sync::Arc;
+
+#[derive(Clone, Copy)]
+struct PendingExternalNoteOff {
+    slot_id: u64,
+    track_idx: usize,
+    pitch: u8,
+    end_beat: f64,
+}
 
 /// Internal state running on the hard real-time audio thread.
 /// Guaranteed NO heap allocations, NO locks, and NO syscalls.
@@ -59,6 +67,15 @@ pub struct AudioProcessor {
     midi_event_cursor: usize,
     last_midi_beat: f64,
     synth_voices: [SynthVoice; 128],
+    pending_external_note_offs: [Option<PendingExternalNoteOff>; 256],
+    external_track_left: [Vec<f32>; MAX_TRACKS],
+    external_track_right: [Vec<f32>; MAX_TRACKS],
+    external_instrument_routes: Vec<(u64, Option<usize>)>,
+    external_effect_routes: Vec<(u64, Option<usize>)>,
+    external_plugin_events: Vec<(usize, HostedMidiEvent)>,
+    external_chunk_events: Vec<HostedMidiEvent>,
+    external_plugin_left: Vec<f32>,
+    external_plugin_right: Vec<f32>,
     instrument_samples: Arc<[InstrumentSample]>,
 
     cmd_consumer: Consumer<AudioCommand>,
@@ -129,6 +146,15 @@ impl AudioProcessor {
             midi_event_cursor: 0,
             last_midi_beat: -1.0,
             synth_voices: [SynthVoice::default(); 128],
+            pending_external_note_offs: [None; 256],
+            external_track_left: std::array::from_fn(|_| vec![0.0; EXTERNAL_PLUGIN_BLOCK_SIZE]),
+            external_track_right: std::array::from_fn(|_| vec![0.0; EXTERNAL_PLUGIN_BLOCK_SIZE]),
+            external_instrument_routes: Vec::with_capacity(16),
+            external_effect_routes: Vec::with_capacity(16),
+            external_plugin_events: Vec::with_capacity(512),
+            external_chunk_events: Vec::with_capacity(256),
+            external_plugin_left: vec![0.0; EXTERNAL_PLUGIN_BLOCK_SIZE],
+            external_plugin_right: vec![0.0; EXTERNAL_PLUGIN_BLOCK_SIZE],
             instrument_samples: Arc::from([]),
 
             cmd_consumer,
@@ -155,6 +181,7 @@ impl AudioProcessor {
     }
 
     fn reset_midi_playback(&mut self, beat: f64) {
+        self.release_external_notes();
         let events = match self.playback_source {
             PlaybackSource::Playlist => &self.playlist_midi_events,
             PlaybackSource::Pattern => &self.pattern_midi_events,
@@ -162,6 +189,209 @@ impl AudioProcessor {
         self.midi_event_cursor = events.partition_point(|event| event.start_beat < beat);
         self.synth_voices.fill(SynthVoice::default());
         self.last_midi_beat = beat;
+    }
+
+    fn release_external_notes(&mut self) {
+        let Some(manager) = &self.plugin_manager else {
+            self.pending_external_note_offs.fill(None);
+            return;
+        };
+
+        for pending in &mut self.pending_external_note_offs {
+            let Some(note) = pending.take() else {
+                continue;
+            };
+            let mut left = [0.0];
+            let mut right = [0.0];
+            let mut outputs: [&mut [f32]; 2] = [&mut left, &mut right];
+            let _ = manager.process_instrument(
+                note.slot_id,
+                &mut outputs,
+                &[HostedMidiEvent::note_off(0, note.pitch)],
+            );
+        }
+    }
+
+    fn schedule_external_note_off(&mut self, note: PendingExternalNoteOff) -> bool {
+        if let Some(slot) = self
+            .pending_external_note_offs
+            .iter_mut()
+            .find(|slot| slot.is_none())
+        {
+            *slot = Some(note);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_due_external_note_off(
+        &mut self,
+        beat: f64,
+    ) -> Option<PendingExternalNoteOff> {
+        let index = self
+            .pending_external_note_offs
+            .iter()
+            .position(|slot| slot.is_some_and(|note| beat + 1e-8 >= note.end_beat))?;
+        self.pending_external_note_offs[index].take()
+    }
+
+    fn process_external_instruments_block(
+        &mut self,
+        frames: usize,
+        start_beat: f64,
+        frames_per_beat: f64,
+        midi_events: &[MidiEvent],
+    ) {
+        for track in 0..MAX_TRACKS {
+            self.external_track_left[track].resize(frames, 0.0);
+            self.external_track_right[track].resize(frames, 0.0);
+            self.external_track_left[track].fill(0.0);
+            self.external_track_right[track].fill(0.0);
+        }
+
+        if frames == 0 || frames_per_beat <= 0.0 {
+            return;
+        }
+
+        let block_end_beat = start_beat + frames as f64 / frames_per_beat;
+        let Some(manager) = self.plugin_manager.clone() else {
+            return;
+        };
+
+        for route_index in 0..self.external_instrument_routes.len() {
+            let (slot_id, assigned_track) = self.external_instrument_routes[route_index];
+            self.external_plugin_events.clear();
+            let mut output_track = assigned_track.or_else(|| {
+                midi_events.iter().find_map(|event| {
+                    let event_slot_id = match event.instrument.plugin {
+                        PluginKind::ExternalVst2(id)
+                        | PluginKind::ExternalVst3(id)
+                        | PluginKind::ExternalClap(id) => id,
+                        _ => return None,
+                    };
+                    (event_slot_id == slot_id).then_some(event.track_idx)
+                })
+            });
+            for pending in &mut self.pending_external_note_offs {
+                let Some(note) = *pending else {
+                    continue;
+                };
+                if note.slot_id != slot_id {
+                    continue;
+                }
+                output_track.get_or_insert(note.track_idx);
+                if note.end_beat >= block_end_beat {
+                    continue;
+                }
+
+                let frame_offset = ((note.end_beat - start_beat) * frames_per_beat)
+                    .round()
+                    .clamp(0.0, frames.saturating_sub(1) as f64)
+                    as usize;
+                self.external_plugin_events.push((
+                    frame_offset,
+                    HostedMidiEvent::note_off(0, note.pitch),
+                ));
+                output_track.get_or_insert(note.track_idx);
+                *pending = None;
+            }
+
+            for event in midi_events {
+                if event.start_beat < start_beat - 1e-8 {
+                    continue;
+                }
+                if event.start_beat >= block_end_beat {
+                    break;
+                }
+                let event_slot_id = match event.instrument.plugin {
+                    PluginKind::ExternalVst2(id)
+                    | PluginKind::ExternalVst3(id)
+                    | PluginKind::ExternalClap(id) => id,
+                    _ => continue,
+                };
+                if event_slot_id != slot_id
+                    || assigned_track.is_some_and(|track| track != event.track_idx)
+                {
+                    continue;
+                }
+
+                let frame_offset = ((event.start_beat - start_beat) * frames_per_beat)
+                    .round()
+                    .clamp(0.0, frames.saturating_sub(1) as f64)
+                    as usize;
+                output_track.get_or_insert(event.track_idx);
+                if event.velocity == 0 {
+                    self.external_plugin_events.push((
+                        frame_offset,
+                        HostedMidiEvent::note_off(0, event.pitch),
+                    ));
+                    continue;
+                }
+
+                self.external_plugin_events.push((
+                    frame_offset,
+                    HostedMidiEvent::note_on(0, event.pitch, event.velocity),
+                ));
+                if event.end_beat < block_end_beat {
+                    let note_off_offset = ((event.end_beat - start_beat) * frames_per_beat)
+                        .round()
+                        .clamp(0.0, frames.saturating_sub(1) as f64)
+                        as usize;
+                    self.external_plugin_events.push((
+                        note_off_offset,
+                        HostedMidiEvent::note_off(0, event.pitch),
+                    ));
+                } else {
+                    self.schedule_external_note_off(PendingExternalNoteOff {
+                        slot_id,
+                        track_idx: event.track_idx,
+                        pitch: event.pitch,
+                        end_beat: event.end_beat,
+                    });
+                }
+            }
+
+            let Some(track_idx) = output_track.filter(|track| *track < MAX_TRACKS) else {
+                continue;
+            };
+            self.external_plugin_events
+                .sort_by_key(|(frame_offset, _)| *frame_offset);
+
+            let mut block_offset = 0;
+            while block_offset < frames {
+                let chunk_frames = (frames - block_offset).min(EXTERNAL_PLUGIN_BLOCK_SIZE);
+                self.external_plugin_left[..chunk_frames].fill(0.0);
+                self.external_plugin_right[..chunk_frames].fill(0.0);
+                self.external_chunk_events.clear();
+
+                for (event_frame, event) in &self.external_plugin_events {
+                    if *event_frame >= block_offset && *event_frame < block_offset + chunk_frames {
+                        self.external_chunk_events.push(HostedMidiEvent {
+                            delta_frames: event_frame - block_offset,
+                            ..*event
+                        });
+                    }
+                }
+
+                let mut outputs: [&mut [f32]; 2] = [
+                    &mut self.external_plugin_left[..chunk_frames],
+                    &mut self.external_plugin_right[..chunk_frames],
+                ];
+                let _ = manager.process_instrument(
+                    slot_id,
+                    &mut outputs,
+                    &self.external_chunk_events,
+                );
+                for sample in 0..chunk_frames {
+                    self.external_track_left[track_idx][block_offset + sample] +=
+                        self.external_plugin_left[sample];
+                    self.external_track_right[track_idx][block_offset + sample] +=
+                        self.external_plugin_right[sample];
+                }
+                block_offset += chunk_frames;
+            }
+        }
     }
 
     /// Process incoming commands without blocking or allocating.
@@ -305,11 +535,34 @@ impl AudioProcessor {
                 PlaybackSource::Playlist => self.playlist_arrangement.as_ref().map(Arc::clone),
                 PlaybackSource::Pattern => self.pattern_arrangement.as_ref().map(Arc::clone),
             };
+            if let Some(manager) = &self.plugin_manager {
+                manager.try_update_audio_routes(
+                    &mut self.external_instrument_routes,
+                    &mut self.external_effect_routes,
+                );
+            } else {
+                self.external_instrument_routes.clear();
+                self.external_effect_routes.clear();
+            }
 
             let frames_per_beat = self.clock.frames_per_beat();
             let frames_per_bar = self.clock.frames_per_bar();
+            let midi_events = match self.playback_source {
+                PlaybackSource::Playlist => Arc::clone(&self.playlist_midi_events),
+                PlaybackSource::Pattern => Arc::clone(&self.pattern_midi_events),
+            };
+            let start_beat = self.playhead_frame as f64 / frames_per_beat;
+            self.process_external_instruments_block(
+                frames,
+                start_beat,
+                frames_per_beat,
+                &midi_events,
+            );
 
-            for frame in output.chunks_exact_mut(self.channels) {
+            for (frame_index, frame) in output
+                .chunks_exact_mut(self.channels)
+                .enumerate()
+            {
                 self.volume += (self.target_volume - self.volume) * SMOOTHING;
 
                 // 1. Musical Beat Transition Check (for Metronome)
@@ -365,10 +618,6 @@ impl AudioProcessor {
                     }
                 }
 
-                let midi_events = match self.playback_source {
-                    PlaybackSource::Playlist => &self.playlist_midi_events,
-                    PlaybackSource::Pattern => &self.pattern_midi_events,
-                };
                 while self.midi_event_cursor < midi_events.len()
                     && midi_events[self.midi_event_cursor].start_beat <= total_beats + 1e-8
                 {
@@ -378,23 +627,7 @@ impl AudioProcessor {
                         match event.instrument.plugin {
                             PluginKind::ExternalVst2(slot_id)
                             | PluginKind::ExternalVst3(slot_id)
-                            | PluginKind::ExternalClap(slot_id) => {
-                                // Send MIDI directly to the external plugin instance
-                                if let Some(pm) = &self.plugin_manager {
-                                    let delta_frames = ((event.start_beat - total_beats) * frames_per_beat).max(0.0) as usize;
-                                    let hosted_event = if event.velocity > 0 {
-                                        HostedMidiEvent::note_on(delta_frames, event.pitch, event.velocity)
-                                    } else {
-                                        HostedMidiEvent::note_off(delta_frames, event.pitch)
-                                    };
-                                    let mut out_l = [raw_track_l[event.track_idx]];
-                                    let mut out_r = [raw_track_r[event.track_idx]];
-                                    let mut outputs: [&mut [f32]; 2] = [&mut out_l, &mut out_r];
-                                    let _ = pm.process_instrument(slot_id, &mut outputs, &[hosted_event]);
-                                    raw_track_l[event.track_idx] = outputs[0][0];
-                                    raw_track_r[event.track_idx] = outputs[1][0];
-                                }
-                            }
+                            | PluginKind::ExternalClap(slot_id) => {}
                             _ => {
                                 // Built-in instrument (OxideSynth, AudioSampler)
                                 let voice_idx = self
@@ -427,7 +660,12 @@ impl AudioProcessor {
                     }
                     self.midi_event_cursor += 1;
                 }
+
                 self.last_midi_beat = total_beats;
+                for track_idx in 0..MAX_TRACKS {
+                    raw_track_l[track_idx] += self.external_track_left[track_idx][frame_index];
+                    raw_track_r[track_idx] += self.external_track_right[track_idx][frame_index];
+                }
                 for voice in &mut self.synth_voices {
                     if voice.active {
                         let track_idx = voice.event.track_idx;
@@ -435,63 +673,6 @@ impl AudioProcessor {
                             voice.sample(&self.instrument_samples, total_beats, self.clock.bpm);
                         raw_track_l[track_idx] += sample_l;
                         raw_track_r[track_idx] += sample_r;
-                    }
-                }
-
-                // Process external instrument plugins that are globally loaded to tracks (not per-pattern-part)
-                if let Some(pm) = &self.plugin_manager {
-                    for track_idx in 0..MAX_TRACKS {
-                        for (slot_id, _, slot_track, is_inst) in pm.list_slots() {
-                            if slot_track == Some(track_idx) && is_inst {
-                                // Only process if not already handled per-pattern-part above
-                                // Check if any pattern part on this track uses this specific slot_id
-                                let mut skip = false;
-                                let midi_events = match self.playback_source {
-                                    PlaybackSource::Playlist => &self.playlist_midi_events,
-                                    PlaybackSource::Pattern => &self.pattern_midi_events,
-                                };
-                                for event in midi_events.iter().skip(self.midi_event_cursor) {
-                                    if event.track_idx == track_idx && event.end_beat > total_beats {
-                                        if let PluginKind::ExternalVst2(id) | PluginKind::ExternalVst3(id) | PluginKind::ExternalClap(id) = event.instrument.plugin {
-                                            if id == slot_id {
-                                                skip = true;
-                                                break;
-                                            }
-                                        }
-                                    } else if event.start_beat > total_beats {
-                                        break;
-                                    }
-                                }
-                                if skip {
-                                    continue;
-                                }
-
-                                // Collect MIDI events for this track at this frame
-                                let mut hosted_events = Vec::new();
-                                let mut temp_cursor = self.midi_event_cursor;
-                                while temp_cursor < midi_events.len() {
-                                    let event = midi_events[temp_cursor];
-                                    if event.track_idx == track_idx && event.end_beat > total_beats {
-                                        let delta_frames = ((event.start_beat - total_beats) * frames_per_beat).max(0.0) as usize;
-                                        if event.velocity > 0 {
-                                            hosted_events.push(HostedMidiEvent::note_on(delta_frames, event.pitch, event.velocity));
-                                        } else {
-                                            hosted_events.push(HostedMidiEvent::note_off(delta_frames, event.pitch));
-                                        }
-                                    } else if event.start_beat > total_beats {
-                                        break;
-                                    }
-                                    temp_cursor += 1;
-                                }
-
-                                let mut out_l = [raw_track_l[track_idx]];
-                                let mut out_r = [raw_track_r[track_idx]];
-                                let mut outputs: [&mut [f32]; 2] = [&mut out_l, &mut out_r];
-                                let _ = pm.process_instrument(slot_id, &mut outputs, &hosted_events);
-                                raw_track_l[track_idx] = outputs[0][0];
-                                raw_track_r[track_idx] = outputs[1][0];
-                            }
-                        }
                     }
                 }
 
@@ -517,16 +698,15 @@ impl AudioProcessor {
 
                     // Process external track insert effects if any
                     if let Some(pm) = &self.plugin_manager {
-                        let in_l = [cur_l];
-                        let in_r = [cur_r];
-                        let mut out_l = [cur_l];
-                        let mut out_r = [cur_r];
-                        let inputs: [&[f32]; 2] = [&in_l, &in_r];
-                        let mut outputs: [&mut [f32]; 2] = [&mut out_l, &mut out_r];
-
-                        for (slot_id, _, slot_track, is_inst) in pm.list_slots() {
-                            if slot_track == Some(track_idx) && !is_inst {
-                                let _ = pm.process_effect(slot_id, &inputs, &mut outputs);
+                        for (slot_id, slot_track) in &self.external_effect_routes {
+                            if *slot_track == Some(track_idx) {
+                                let in_l = [cur_l];
+                                let in_r = [cur_r];
+                                let mut out_l = [cur_l];
+                                let mut out_r = [cur_r];
+                                let inputs: [&[f32]; 2] = [&in_l, &in_r];
+                                let mut outputs: [&mut [f32]; 2] = [&mut out_l, &mut out_r];
+                                let _ = pm.process_effect(*slot_id, &inputs, &mut outputs);
                                 cur_l = outputs[0][0];
                                 cur_r = outputs[1][0];
                             }
@@ -602,16 +782,15 @@ impl AudioProcessor {
 
                 // Process external Master insert effects if any
                 if let Some(pm) = &self.plugin_manager {
-                    let in_l = [pre_master_l];
-                    let in_r = [pre_master_r];
-                    let mut out_l = [pre_master_l];
-                    let mut out_r = [pre_master_r];
-                    let inputs: [&[f32]; 2] = [&in_l, &in_r];
-                    let mut outputs: [&mut [f32]; 2] = [&mut out_l, &mut out_r];
-
-                    for (slot_id, _, slot_track, is_inst) in pm.list_slots() {
-                        if slot_track.is_none() && !is_inst {
-                            let _ = pm.process_effect(slot_id, &inputs, &mut outputs);
+                    for (slot_id, slot_track) in &self.external_effect_routes {
+                        if slot_track.is_none() {
+                            let in_l = [pre_master_l];
+                            let in_r = [pre_master_r];
+                            let mut out_l = [pre_master_l];
+                            let mut out_r = [pre_master_r];
+                            let inputs: [&[f32]; 2] = [&in_l, &in_r];
+                            let mut outputs: [&mut [f32]; 2] = [&mut out_l, &mut out_r];
+                            let _ = pm.process_effect(*slot_id, &inputs, &mut outputs);
                             pre_master_l = outputs[0][0];
                             pre_master_r = outputs[1][0];
                         }
@@ -804,6 +983,35 @@ mod tests {
         output.fill(0.0);
         processor.process_buffer(&mut output);
         assert!(output.iter().any(|sample| sample.abs() > 0.001));
+    }
+
+    #[test]
+    fn external_note_off_is_released_at_its_midi_end_beat() {
+        let (_commands, command_consumer) = RingBuffer::<AudioCommand>::new(64);
+        let (telemetry_producer, _telemetry_consumer) = RingBuffer::<AudioTelemetry>::new(8);
+        let (disposal_producer, _disposal_consumer) = RingBuffer::<Arc<[f32]>>::new(8);
+        let mut processor = AudioProcessor::new(
+            44_100.0,
+            2,
+            command_consumer,
+            telemetry_producer,
+            disposal_producer,
+        );
+        processor.schedule_external_note_off(PendingExternalNoteOff {
+            slot_id: 7,
+            track_idx: 2,
+            pitch: 60,
+            end_beat: 1.0,
+        });
+
+        assert!(processor.take_due_external_note_off(0.999).is_none());
+        assert_eq!(
+            processor.take_due_external_note_off(1.0).map(|note| {
+                (note.slot_id, note.track_idx, note.pitch)
+            }),
+            Some((7, 2, 60))
+        );
+        assert!(processor.take_due_external_note_off(1.01).is_none());
     }
 
     #[test]

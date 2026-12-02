@@ -1,5 +1,6 @@
 #![allow(deprecated)]
 use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
 use super::adapter::{HostedMidiEvent, HostedPluginInstance, PluginParameter};
 use super::scanner::{DiscoveredPlugin, PluginFormat};
 use vst::host::{Host, PluginLoader, PluginInstance};
@@ -31,8 +32,36 @@ unsafe impl Send for Vst2HostedPlugin {}
 impl Vst2HostedPlugin {
     pub fn load(descriptor: DiscoveredPlugin) -> Result<Self, String> {
         let host = Arc::new(Mutex::new(SimpleVst2Host));
+        let library_path = if descriptor
+            .path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("vst"))
+            && descriptor.path.is_dir()
+        {
+            let executable_dir = descriptor.path.join("Contents/MacOS");
+            let executable = std::fs::read_dir(&executable_dir)
+                .map_err(|error| {
+                    format!(
+                        "Failed to read VST2 bundle at {:?}: {error}",
+                        descriptor.path
+                    )
+                })?
+                .flatten()
+                .map(|entry| entry.path())
+                .find(|path| path.is_file())
+                .ok_or_else(|| {
+                    format!(
+                        "No VST2 binary found in bundle at {:?}",
+                        descriptor.path
+                    )
+                })?;
+            executable
+        } else {
+            PathBuf::from(&descriptor.path)
+        };
 
-        let mut loader = PluginLoader::load(&descriptor.path, host)
+        let mut loader = PluginLoader::load(&library_path, host)
             .map_err(|e| format!("Failed to load VST2 plugin at {:?}: {:?}", descriptor.path, e))?;
 
         let mut instance = loader
@@ -78,32 +107,35 @@ impl HostedPluginInstance for Vst2HostedPlugin {
         midi_events: &[HostedMidiEvent],
     ) -> Result<(), String> {
         if !midi_events.is_empty() {
-            let mut events_vec: Vec<vst::api::Event> = Vec::with_capacity(midi_events.len());
-            for ev in midi_events {
-                let midi_ev = vst::api::MidiEvent {
-                    event_type: vst::api::EventType::Midi,
-                    byte_size: std::mem::size_of::<vst::api::MidiEvent>() as i32,
-                    delta_frames: ev.delta_frames as i32,
-                    flags: 0,
-                    note_length: 0,
-                    note_offset: 0,
-                    midi_data: [ev.status, ev.data1, ev.data2],
-                    _midi_reserved: 0,
-                    detune: 0,
-                    note_off_velocity: 0,
-                    _reserved1: 0,
-                    _reserved2: 0,
-                };
-                unsafe {
-                    let ev_ptr = &midi_ev as *const vst::api::MidiEvent as *const vst::api::Event;
-                    events_vec.push(*ev_ptr);
-                }
-            }
+            let mut native_events: [Option<vst::api::MidiEvent>; 2] =
+                std::array::from_fn(|index| {
+                    midi_events.get(index).map(|event| vst::api::MidiEvent {
+                        event_type: vst::api::EventType::Midi,
+                        byte_size: std::mem::size_of::<vst::api::MidiEvent>() as i32,
+                        delta_frames: event.delta_frames as i32,
+                        flags: 0,
+                        note_length: 0,
+                        note_offset: 0,
+                        midi_data: [event.status, event.data1, event.data2],
+                        _midi_reserved: 0,
+                        detune: 0,
+                        note_off_velocity: 0,
+                        _reserved1: 0,
+                        _reserved2: 0,
+                    })
+                });
+            let num_events = native_events.iter().filter(|event| event.is_some()).count();
             let mut api_events = vst::api::Events {
-                num_events: events_vec.len() as i32,
+                num_events: num_events as i32,
                 _reserved: 0,
                 events: [std::ptr::null_mut(); 2],
             };
+            for (index, event) in native_events.iter_mut().take(num_events).enumerate() {
+                if let Some(event) = event {
+                    api_events.events[index] =
+                        event as *mut vst::api::MidiEvent as *mut vst::api::Event;
+                }
+            }
             self.instance.process_events(&mut api_events);
         }
 

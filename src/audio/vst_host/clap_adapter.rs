@@ -4,9 +4,15 @@ use clack_host::prelude::*;
 use clack_host::process::{
     PluginAudioConfiguration, StartedPluginAudioProcessor,
 };
+use clack_host::entry::PluginEntry;
 use clack_host::plugin::PluginInstance;
+use clap_sys::events::{
+    clap_event_header, clap_event_midi, clap_input_events, CLAP_CORE_EVENT_SPACE_ID,
+    CLAP_EVENT_MIDI,
+};
 use clap_sys::process::{clap_process, CLAP_PROCESS_CONTINUE, CLAP_PROCESS_SLEEP};
 use clap_sys::audio_buffer::clap_audio_buffer;
+use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
 struct ClackShared {
@@ -43,6 +49,8 @@ pub struct ClapHostedPlugin {
     block_size: usize,
     parameters: Vec<PluginParameter>,
     parameter_changes: Arc<Mutex<Vec<(u32, f32)>>>,
+    steady_time: u64,
+    _entry: PluginEntry,
 }
 
 unsafe impl Send for ClapHostedPlugin {}
@@ -89,8 +97,31 @@ impl ClapHostedPlugin {
             block_size: 512,
             parameters: Vec::new(),
             parameter_changes,
+            steady_time: 0,
+            _entry: entry,
         })
     }
+}
+
+unsafe extern "C" fn midi_event_count(events: *const clap_input_events) -> u32 {
+    let Some(events) = (unsafe { events.as_ref() }) else {
+        return 0;
+    };
+    let midi_events = unsafe { &*(events.ctx as *const Vec<clap_event_midi>) };
+    midi_events.len() as u32
+}
+
+unsafe extern "C" fn midi_event_at(
+    events: *const clap_input_events,
+    index: u32,
+) -> *const clap_event_header {
+    let Some(events) = (unsafe { events.as_ref() }) else {
+        return std::ptr::null();
+    };
+    let midi_events = unsafe { &*(events.ctx as *const Vec<clap_event_midi>) };
+    midi_events
+        .get(index as usize)
+        .map_or(std::ptr::null(), |event| &event.header)
 }
 
 impl HostedPluginInstance for ClapHostedPlugin {
@@ -129,9 +160,12 @@ impl HostedPluginInstance for ClapHostedPlugin {
         &mut self,
         inputs: &[&[f32]],
         outputs: &mut [&mut [f32]],
-        _midi_events: &[HostedMidiEvent],
+        midi_events: &[HostedMidiEvent],
     ) -> Result<(), String> {
-        let _ = self.audio_processor.as_mut().ok_or("Plugin not initialized")?;
+        let processor = self
+            .audio_processor
+            .as_mut()
+            .ok_or("CLAP plugin is not initialized")?;
 
         let num_out = outputs.len();
         let frames = if num_out > 0 { outputs[0].len() } else { 0 };
@@ -140,46 +174,18 @@ impl HostedPluginInstance for ClapHostedPlugin {
             return Ok(());
         }
 
-        let in_channels = inputs.len().max(1);
-        let out_channels = num_out.max(1);
-
-        let mut input_ptrs: Vec<*const f32> = Vec::with_capacity(in_channels);
-        let mut output_ptrs: Vec<*mut f32> = Vec::with_capacity(out_channels);
-
-        for ch in 0..in_channels {
-            if ch < inputs.len() {
-                input_ptrs.push(inputs[ch].as_ptr());
-            } else if !inputs.is_empty() {
-                input_ptrs.push(inputs[0].as_ptr());
-            } else {
-                input_ptrs.push(std::ptr::null());
-            }
-        }
-
-        for ch in 0..out_channels {
-            if ch < outputs.len() {
-                output_ptrs.push(outputs[ch].as_mut_ptr());
-            } else if !outputs.is_empty() {
-                output_ptrs.push(outputs[0].as_mut_ptr());
-            } else {
-                output_ptrs.push(std::ptr::null_mut());
-            }
-        }
-
-        let plugin = self.instance.as_ref().ok_or("Plugin instance missing")?;
-        let raw_plugin = plugin.raw_instance();
-
-        let process_fn = (*raw_plugin).process;
-        if process_fn.is_none() {
-            return Err("Plugin has no process function".to_string());
-        }
-
-        let process = process_fn.unwrap();
-
+        let mut input_ptrs: Vec<*mut f32> = inputs
+            .iter()
+            .map(|channel| channel.as_ptr() as *mut f32)
+            .collect();
+        let mut output_ptrs: Vec<*mut f32> =
+            outputs.iter_mut().map(|channel| channel.as_mut_ptr()).collect();
+        let input_channels = input_ptrs.len();
+        let output_channels = output_ptrs.len();
         let mut audio_in = clap_audio_buffer {
-            data32: input_ptrs.as_mut_ptr() as *mut *mut f32,
+            data32: input_ptrs.as_mut_ptr(),
             data64: std::ptr::null_mut(),
-            channel_count: in_channels as u32,
+            channel_count: input_channels as u32,
             latency: 0,
             constant_mask: 0,
         };
@@ -187,20 +193,48 @@ impl HostedPluginInstance for ClapHostedPlugin {
         let mut audio_out = clap_audio_buffer {
             data32: output_ptrs.as_mut_ptr(),
             data64: std::ptr::null_mut(),
-            channel_count: out_channels as u32,
+            channel_count: output_channels as u32,
             latency: 0,
             constant_mask: 0,
         };
 
+        let midi_buffer: Vec<_> = midi_events
+            .iter()
+            .map(|event| clap_event_midi {
+                header: clap_event_header {
+                    size: std::mem::size_of::<clap_event_midi>() as u32,
+                    time: event.delta_frames.min(frames.saturating_sub(1)) as u32,
+                    space_id: CLAP_CORE_EVENT_SPACE_ID,
+                    type_: CLAP_EVENT_MIDI,
+                    flags: 0,
+                },
+                port_index: 0,
+                data: [event.status, event.data1, event.data2],
+            })
+            .collect();
+        let input_events = clap_input_events {
+            ctx: (&midi_buffer as *const Vec<clap_event_midi>).cast_mut().cast::<c_void>(),
+            size: Some(midi_event_count),
+            get: Some(midi_event_at),
+        };
+        let plugin = processor.plugin_handle();
+        let raw_plugin = plugin.as_raw();
+        let process = raw_plugin
+            .process
+            .ok_or_else(|| "CLAP plugin has no process function".to_string())?;
         let process_context = clap_process {
-            steady_time: 0,
+            steady_time: self.steady_time.min(i64::MAX as u64) as i64,
             frames_count: frames as u32,
             transport: std::ptr::null(),
-            audio_inputs: &mut audio_in as *mut _,
+            audio_inputs: if input_channels > 0 {
+                &mut audio_in as *mut _
+            } else {
+                std::ptr::null()
+            },
             audio_outputs: &mut audio_out as *mut _,
-            audio_inputs_count: in_channels as u32,
-            audio_outputs_count: out_channels as u32,
-            in_events: std::ptr::null(),
+            audio_inputs_count: u32::from(input_channels > 0),
+            audio_outputs_count: u32::from(output_channels > 0),
+            in_events: &input_events,
             out_events: std::ptr::null(),
         };
 
@@ -210,6 +244,7 @@ impl HostedPluginInstance for ClapHostedPlugin {
             return Err(format!("CLAP process returned error status: {}", status));
         }
 
+        self.steady_time = self.steady_time.saturating_add(frames as u64);
         if let Ok(mut changes) = self.parameter_changes.lock() {
             changes.clear();
         }

@@ -18,7 +18,7 @@ mod tests {
             vendor: "Acme Audio".to_string(),
             version: "2.1".to_string(),
             format: PluginFormat::Vst3,
-            plugin_type: ExternalPluginType::Synth,
+            plugin_type: ExternalPluginType::Both,
             path: PathBuf::from("/nonexistent/synth.vst3"),
         });
 
@@ -26,7 +26,7 @@ mod tests {
         let found = &scanner.discovered[0];
         assert_eq!(found.format.label(), "VST3");
         assert!(found.plugin_type.is_generative());
-        assert!(!found.plugin_type.is_effect());
+        assert!(found.plugin_type.is_effect());
     }
 
     #[test]
@@ -41,7 +41,8 @@ mod tests {
             path: PathBuf::from("/nonexistent/delay.clap"),
         };
 
-        let mut instance = load_hosted_plugin(desc).expect("should load mock plugin");
+        let mut instance =
+            load_hosted_plugin(desc, 44100.0, 512).expect("should load mock plugin");
         instance.initialize(48000.0, 256).expect("init success");
 
         let in_left = vec![0.5f32; 128];
@@ -128,5 +129,65 @@ mod tests {
         // Unload plugin
         assert!(manager.unload_plugin(slot_id));
         assert!(manager.list_slots().is_empty());
+    }
+
+    #[test]
+    fn both_role_plugin_is_not_processed_as_instrument_and_effect_simultaneously() {
+        let manager = ExternalPluginManager::new();
+        let descriptor = DiscoveredPlugin {
+            id: "VST3:hybrid".to_string(),
+            name: "Hybrid Plugin".to_string(),
+            vendor: "TestVendor".to_string(),
+            version: "1.0".to_string(),
+            format: PluginFormat::Vst3,
+            plugin_type: ExternalPluginType::Both,
+            path: PathBuf::from("/nonexistent/hybrid.vst3"),
+        };
+        let slot_id = manager
+            .load_plugin(descriptor, None, 44_100.0)
+            .expect("load plugin");
+        let mut instruments = Vec::new();
+        let mut effects = Vec::new();
+
+        assert!(manager.try_update_audio_routes(&mut instruments, &mut effects));
+        assert_eq!(instruments, [(slot_id, None)]);
+        assert!(effects.is_empty());
+
+        manager
+            .set_track(slot_id, Some(2))
+            .expect("assign plugin as mixer effect");
+        assert!(manager.try_update_audio_routes(&mut instruments, &mut effects));
+        assert!(instruments.is_empty());
+        assert_eq!(effects, [(slot_id, Some(2))]);
+    }
+
+    #[test]
+    fn offline_plugin_clone_preserves_slot_and_parameter_state_independently() {
+        let manager = ExternalPluginManager::new();
+        let descriptor = DiscoveredPlugin {
+            id: "VST2:synth".to_string(),
+            name: "Test Synth".to_string(),
+            vendor: "TestVendor".to_string(),
+            version: "1.0".to_string(),
+            format: PluginFormat::Vst2,
+            plugin_type: ExternalPluginType::Synth,
+            path: PathBuf::from("/nonexistent/test-synth.so"),
+        };
+        let slot_id = manager
+            .load_plugin(descriptor, None, 44_100.0)
+            .expect("load plugin");
+        manager
+            .set_parameter(slot_id, 0, 1.5)
+            .expect("set source parameter");
+
+        let offline = manager
+            .clone_for_offline_render(&[slot_id], 44_100.0)
+            .expect("clone for rendering");
+        assert_eq!(offline.list_slots()[0].0, slot_id);
+        assert_eq!(offline.get_parameters(slot_id)[0].value, 1.5);
+        offline
+            .set_parameter(slot_id, 0, 0.5)
+            .expect("set offline parameter");
+        assert_eq!(manager.get_parameters(slot_id)[0].value, 1.5);
     }
 }
