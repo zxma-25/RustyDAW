@@ -25,6 +25,7 @@ Source: "..\..\settings.toml"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsn
 
 [Icons]
 Name: "{autoprograms}\Oxide"; Filename: "{app}\oxide.exe"; WorkingDir: "{app}"
+Name: "{group}\Uninstall Oxide"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Oxide"; Filename: "{app}\oxide.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Tasks]

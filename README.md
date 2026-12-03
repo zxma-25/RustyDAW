@@ -143,6 +143,15 @@ src/
 
 ## How to Run
 
+### Install
+
+- **Linux x86_64:** Download `oxide-linux-x86_64-install.sh` from the [latest release](https://github.com/zxma-25/RustyDAW/releases/latest), then run `sh ./oxide-linux-x86_64-install.sh` in its download directory. It installs Oxide and adds it to the applications menu.
+- **Windows x86_64:** Download and run `oxide-windows-x86_64-setup.exe` from the [latest release](https://github.com/zxma-25/RustyDAW/releases/latest).
+
+On Linux, uninstall with `~/.local/opt/oxide/uninstall-linux.sh`; this preserves `settings.toml`. On Windows, use **Uninstall Oxide** in the Start Menu or the Windows installed-apps list.
+
+Prebuilt installers are also published on the [GitHub Releases](https://github.com/zxma-25/RustyDAW/releases) page.
+
 ```bash
 # Build and run the DAW
 cargo run --release

@@ -3,15 +3,15 @@ set -eu
 
 version='@VERSION@'
 asset="oxide-linux-x86_64.tar.gz"
-base_url="https://github.com/zxma-25/RustyDAW/releases/download/$version"
+if [ "$version" = "@VERSION@" ]; then
+    version="latest"
+    base_url="https://github.com/zxma-25/RustyDAW/releases/latest/download"
+else
+    base_url="https://github.com/zxma-25/RustyDAW/releases/download/$version"
+fi
 install_dir="$HOME/.local/opt/oxide"
 temporary_dir=$(mktemp -d)
 trap 'rm -rf "$temporary_dir"' EXIT HUP INT TERM
-
-if [ "$version" = "@VERSION@" ]; then
-    echo "This is an installer template. Download the generated Linux installer from GitHub Releases." >&2
-    exit 1
-fi
 
 printf 'Downloading Oxide %s...\n' "$version"
 if command -v curl >/dev/null 2>&1; then
@@ -29,6 +29,7 @@ mkdir -p "$install_dir"
 tar -xzf "$temporary_dir/$asset" -C "$temporary_dir"
 install -m 755 "$temporary_dir/oxide" "$install_dir/oxide"
 install -m 755 "$temporary_dir/update-linux.sh" "$install_dir/update-linux.sh"
+install -m 755 "$temporary_dir/uninstall-linux.sh" "$install_dir/uninstall-linux.sh"
 if [ ! -e "$install_dir/settings.toml" ]; then
     install -m 644 "$temporary_dir/settings.toml" "$install_dir/settings.toml"
 fi
