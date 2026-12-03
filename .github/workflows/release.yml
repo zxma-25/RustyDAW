@@ -91,6 +91,7 @@ jobs:
           cp settings.toml staging/
           if [ "${{ runner.os }}" = "Linux" ]; then
             cp packaging/linux/update-linux.sh staging/
+            cp images/oxide-icon-dark.svg staging/oxide.svg
             cp target/${{ matrix.target }}/release/${{ matrix.binary_name }} oxide-linux-x86_64
             sed "s/@VERSION@/${GITHUB_REF_NAME}/g" packaging/linux/install-linux.sh \
               > oxide-linux-x86_64-install.sh

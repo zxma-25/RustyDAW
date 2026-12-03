@@ -8,16 +8,23 @@ install_dir="$HOME/.local/opt/oxide"
 temporary_dir=$(mktemp -d)
 trap 'rm -rf "$temporary_dir"' EXIT HUP INT TERM
 
+if [ "$version" = "@VERSION@" ]; then
+    echo "This is an installer template. Download the generated Linux installer from GitHub Releases." >&2
+    exit 1
+fi
+
+printf 'Downloading Oxide %s...\n' "$version"
 if command -v curl >/dev/null 2>&1; then
-    curl --fail --location --silent --show-error \
+    curl --fail --location --show-error --progress-bar \
         "$base_url/$asset" --output "$temporary_dir/$asset"
 elif command -v wget >/dev/null 2>&1; then
-    wget --quiet "$base_url/$asset" -O "$temporary_dir/$asset"
+    wget "$base_url/$asset" -O "$temporary_dir/$asset"
 else
     echo "Install requires curl or wget." >&2
     exit 1
 fi
 
+printf 'Installing Oxide into %s...\n' "$install_dir"
 mkdir -p "$install_dir"
 tar -xzf "$temporary_dir/$asset" -C "$temporary_dir"
 install -m 755 "$temporary_dir/oxide" "$install_dir/oxide"
@@ -27,7 +34,10 @@ if [ ! -e "$install_dir/settings.toml" ]; then
 fi
 
 applications_dir="$HOME/.local/share/applications"
+icons_dir="$HOME/.local/share/icons/hicolor/scalable/apps"
 mkdir -p "$applications_dir"
+mkdir -p "$icons_dir"
+install -m 644 "$temporary_dir/oxide.svg" "$icons_dir/oxide.svg"
 cat > "$applications_dir/oxide.desktop" <<EOF
 [Desktop Entry]
 Type=Application
@@ -35,6 +45,7 @@ Name=Oxide DAW
 Comment=Digital audio workstation
 Exec=$install_dir/oxide
 Path=$install_dir
+Icon=oxide
 Terminal=false
 Categories=AudioVideo;Audio;
 EOF
