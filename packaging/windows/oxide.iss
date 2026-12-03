@@ -11,7 +11,7 @@ AppVersion={#AppVersion}
 DefaultDirName={localappdata}\Programs\Oxide
 DefaultGroupName=Oxide
 PrivilegesRequired=lowest
-OutputDir=staging
+OutputDir=..\..\staging
 OutputBaseFilename=oxide-windows-x86_64-setup
 Compression=lzma
 SolidCompression=yes
@@ -20,8 +20,8 @@ CloseApplications=yes
 Uninstallable=yes
 
 [Files]
-Source: "target\x86_64-pc-windows-msvc\release\oxide.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "settings.toml"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "..\..\target\x86_64-pc-windows-msvc\release\oxide.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\settings.toml"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
 
 [Icons]
 Name: "{autoprograms}\Oxide"; Filename: "{app}\oxide.exe"; WorkingDir: "{app}"
