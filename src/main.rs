@@ -1,4 +1,5 @@
 mod audio;
+mod update;
 mod ui;
 
 use ui::DawApp;

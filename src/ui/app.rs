@@ -14,6 +14,7 @@ use crate::ui::widgets::{
     SidebarDragPayload, TimelineView, serum_adsr_screen, serum_filter_screen, serum_knob,
     serum_wave_screen,
 };
+use crate::update::{self, InstallUpdateResult, UpdateRelease};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -390,6 +391,10 @@ pub struct DawApp {
 
     // Settings
     settings: DawSettings,
+    update_check_rx: Option<Receiver<Result<Option<UpdateRelease>, String>>>,
+    update_install_rx: Option<Receiver<Result<InstallUpdateResult, String>>>,
+    update_check_status: String,
+    update_notification: Option<UpdateRelease>,
 
     // UI State
     sidebar_open: bool,
@@ -521,6 +526,10 @@ impl DawApp {
             vst_editor_target: None,
             vst3_editor_window: None,
             settings,
+            update_check_rx: None,
+            update_install_rx: None,
+            update_check_status: "Not checked yet.".to_string(),
+            update_notification: None,
             meter_l: 0.0,
             meter_r: 0.0,
             telemetry: AudioTelemetry::default(),
@@ -556,7 +565,91 @@ impl DawApp {
             });
         }
 
+        app.start_update_check();
         app
+    }
+
+    fn start_update_check(&mut self) {
+        if self.update_check_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        self.update_check_rx = Some(rx);
+        self.update_check_status = "Checking GitHub for updates…".to_string();
+        std::thread::spawn(move || {
+            let _ = tx.send(update::check_for_update());
+        });
+    }
+
+    fn start_update_install(&mut self, release: UpdateRelease) {
+        if self.update_install_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        self.update_install_rx = Some(rx);
+        self.update_check_status = format!("Downloading Oxide {} and verifying it…", release.version);
+        std::thread::spawn(move || {
+            let _ = tx.send(update::download_and_launch(release));
+        });
+    }
+
+    fn poll_update_install(&mut self) -> bool {
+        let Some(rx) = &self.update_install_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Ok(InstallUpdateResult::Launched)) => {
+                self.update_install_rx = None;
+                self.update_check_status = "Update installer launched. Oxide will restart when it finishes.".into();
+                true
+            }
+            Ok(Ok(InstallUpdateResult::UnsupportedPlatform)) => {
+                self.update_install_rx = None;
+                self.update_check_status =
+                    "In-app updates require Oxide's per-user installer.".into();
+                false
+            }
+            Ok(Err(error)) => {
+                self.update_install_rx = None;
+                self.update_check_status = format!("Update failed: {error}");
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.update_install_rx = None;
+                self.update_check_status = "Update stopped unexpectedly.".into();
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    fn poll_update_check(&mut self) {
+        let Some(rx) = &self.update_check_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(Some(release))) => {
+                self.update_check_rx = None;
+                self.update_check_status = format!("Oxide {} is available.", release.version);
+                self.update_notification = Some(release);
+            }
+            Ok(Ok(None)) => {
+                self.update_check_rx = None;
+                self.update_check_status = format!(
+                    "You are using the latest version ({}).",
+                    env!("CARGO_PKG_VERSION")
+                );
+            }
+            Ok(Err(error)) => {
+                self.update_check_rx = None;
+                self.update_check_status = error;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.update_check_rx = None;
+                self.update_check_status = "Update check stopped unexpectedly.".to_string();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
     }
 
     fn send_command(&mut self, cmd: AudioCommand) {
@@ -2200,6 +2293,14 @@ impl DawApp {
 impl eframe::App for DawApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.poll_telemetry();
+        self.poll_update_check();
+        if self.update_install_rx.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+        if self.poll_update_install() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         let shortcuts = if ui.ctx().egui_wants_keyboard_input() {
             (false, false, false, false, false, false, false, false)
         } else {
@@ -2254,6 +2355,7 @@ impl eframe::App for DawApp {
                                 parameter_error = Some(error);
                             }
                         }
+
                     });
                 }
             });
@@ -6386,6 +6488,68 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
                             ui.label("MIT OR Apache-2.0");
                         });
                     });
+
+                    ui.add_space(12.0);
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("⬆ Updates")
+                                    .strong()
+                                    .size(16.0),
+                            );
+                            if ui
+                                .add_enabled(
+                                    self.update_check_rx.is_none()
+                                        && self.update_install_rx.is_none(),
+                                    egui::Button::new("Check for Updates"),
+                                )
+                                .clicked()
+                            {
+                                self.update_notification = None;
+                                self.start_update_check();
+                            }
+                        });
+                        ui.label(format!("Current version: {}", env!("CARGO_PKG_VERSION")));
+                        ui.label(&self.update_check_status);
+                        if let Some(release) = self.update_notification.clone() {
+                            ui.horizontal(|ui| {
+                                if release.has_install_asset() && update::can_install_update() {
+                                    if ui
+                                        .add_enabled(
+                                            self.update_install_rx.is_none(),
+                                            egui::Button::new(format!(
+                                                "Update to {}",
+                                                release.version
+                                            )),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.start_update_install(release.clone());
+                                    }
+                                }
+                                if ui.button("View Release").clicked() {
+                                    ui.ctx()
+                                        .open_url(egui::OpenUrl::new_tab(&release.page_url));
+                                }
+                            });
+                            if !update::can_install_update() {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Install the per-user version to enable in-app updates.",
+                                    )
+                                    .small()
+                                    .color(egui::Color32::GRAY),
+                                );
+                            }
+                        }
+                        ui.label(
+                            egui::RichText::new(
+                                "Updates are downloaded from public GitHub release assets and verified before installation.",
+                            )
+                            .small()
+                            .color(egui::Color32::GRAY),
+                        );
+                    });
                 });
 
                 ui.add_space(4.0);
@@ -6531,8 +6695,51 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
             }
         }
 
+        if self.update_check_rx.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
         if self.has_pending_file_operation() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+
+        if let Some(release) = self.update_notification.clone() {
+            let mut dismiss = false;
+            egui::Window::new("Oxide update available")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 48.0))
+                .show(ui.ctx(), |ui| {
+                    ui.label(format!(
+                        "Oxide {} is available (you have {}).",
+                        release.version,
+                        env!("CARGO_PKG_VERSION")
+                    ));
+                    ui.horizontal(|ui| {
+                        if release.has_install_asset() && update::can_install_update() {
+                            if ui
+                                .add_enabled(
+                                    self.update_install_rx.is_none(),
+                                    egui::Button::new("Update now"),
+                                )
+                                .clicked()
+                            {
+                                self.start_update_install(release.clone());
+                                dismiss = true;
+                            }
+                        }
+                        if ui.button("View Release").clicked() {
+                            ui.ctx()
+                                .open_url(egui::OpenUrl::new_tab(&release.page_url));
+                            dismiss = true;
+                        }
+                        if ui.button("Later").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                });
+            if dismiss {
+                self.update_notification = None;
+            }
         }
     }
 }
