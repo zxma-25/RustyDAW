@@ -1,6 +1,5 @@
 use eframe::egui;
 use std::collections::HashMap;
-use std::path::Path;
 
 fn rasterize_svg(svg_bytes: &[u8], size: u32) -> Vec<u8> {
     let options = resvg::usvg::Options::default();
@@ -37,9 +36,25 @@ fn rasterize_svg(svg_bytes: &[u8], size: u32) -> Vec<u8> {
         .collect()
 }
 
-fn load_svg_file(name: &str) -> Vec<u8> {
-    let path = Path::new("images").join(name);
-    std::fs::read(&path).unwrap_or_else(|_| panic!("Failed to load icon: {}", path.display()))
+fn load_svg_file(name: IconName) -> &'static [u8] {
+    match name {
+        IconName::Play => include_bytes!("../../images/play.svg"),
+        IconName::Pause => include_bytes!("../../images/pause.svg"),
+        IconName::Playlist => include_bytes!("../../images/playlist.svg"),
+        IconName::Pattern => include_bytes!("../../images/pattern.svg"),
+        IconName::PianoRoll => include_bytes!("../../images/piano-roll.svg"),
+        IconName::Mixer => include_bytes!("../../images/mixer.svg"),
+        IconName::Browser => include_bytes!("../../images/browser.svg"),
+        IconName::Settings => include_bytes!("../../images/settings.svg"),
+        IconName::Add => include_bytes!("../../images/add.svg"),
+        IconName::Remove => include_bytes!("../../images/remove.svg"),
+        IconName::Folder => include_bytes!("../../images/folder.svg"),
+        IconName::File => include_bytes!("../../images/file.svg"),
+        IconName::Audio => include_bytes!("../../images/audio.svg"),
+        IconName::Midi => include_bytes!("../../images/midi.svg"),
+        IconName::Plugin => include_bytes!("../../images/plugin.svg"),
+        IconName::ExternalPlugin => include_bytes!("../../images/plugin-external.svg"),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -66,27 +81,6 @@ pub enum IconName {
 }
 
 impl IconName {
-    pub fn filename(&self) -> &'static str {
-        match self {
-            IconName::Play => "play.svg",
-            IconName::Pause => "pause.svg",
-            IconName::Playlist => "playlist.svg",
-            IconName::Pattern => "pattern.svg",
-            IconName::PianoRoll => "piano-roll.svg",
-            IconName::Mixer => "mixer.svg",
-            IconName::Browser => "browser.svg",
-            IconName::Settings => "settings.svg",
-            IconName::Add => "add.svg",
-            IconName::Remove => "remove.svg",
-            IconName::Folder => "folder.svg",
-            IconName::File => "file.svg",
-            IconName::Audio => "audio.svg",
-            IconName::Midi => "midi.svg",
-            IconName::Plugin => "plugin.svg",
-            IconName::ExternalPlugin => "plugin-external.svg",
-        }
-    }
-
     pub fn size(&self) -> u32 {
         match self {
             IconName::Play | IconName::Pause => 20,
@@ -123,7 +117,7 @@ impl IconSet {
         ];
 
         for name in icon_names {
-            let svg_bytes = load_svg_file(name.filename());
+            let svg_bytes = load_svg_file(name);
             let size = name.size();
             let rgba = rasterize_svg(&svg_bytes, size);
             let color_image = egui::ColorImage::from_rgba_unmultiplied(
