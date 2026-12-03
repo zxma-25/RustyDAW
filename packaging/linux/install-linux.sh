@@ -46,7 +46,7 @@ Name=Oxide DAW
 Comment=Digital audio workstation
 Exec=$install_dir/oxide
 Path=$install_dir
-Icon=oxide
+Icon=$icons_dir/oxide.svg
 Terminal=false
 Categories=AudioVideo;Audio;
 EOF
