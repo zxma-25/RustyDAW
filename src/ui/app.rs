@@ -2653,6 +2653,30 @@ impl eframe::App for DawApp {
                             ui.label(egui::RichText::new("No project loaded").small().italics().color(egui::Color32::from_rgb(100, 110, 120)));
                         }
                         ui.add_space(8.0);
+                        ui.label(egui::RichText::new("PATTERNS").small().strong().color(egui::Color32::from_rgb(120, 140, 160)));
+                        if self.patterns.is_empty() {
+                            ui.label(egui::RichText::new("No patterns in this project").small().italics().color(egui::Color32::from_rgb(100, 110, 120)));
+                        } else {
+                            let mut pattern_to_open = None;
+                            for pattern in &self.patterns {
+                                let response = sidebar_drag_row(
+                                    ui,
+                                    &self.icons,
+                                    ui.make_persistent_id(("sidebar_pattern", pattern.id)),
+                                    SidebarDragPayload::Pattern(pattern.id),
+                                    IconName::Pattern,
+                                    &pattern.name,
+                                    "Double-click to open; drag into the Playlist.",
+                                );
+                                if response.inner.double_clicked() {
+                                    pattern_to_open = Some(pattern.id);
+                                }
+                            }
+                            if let Some(pattern_id) = pattern_to_open {
+                                self.open_pattern_view(pattern_id);
+                            }
+                        }
+                        ui.add_space(8.0);
                         ui.separator();
                         ui.add_space(4.0);
 
@@ -3690,9 +3714,67 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
                                         ));
                                     }
                                 }
+                            } else if let Some(SidebarDragPayload::Pattern(pattern_id)) =
+                                dropped_payload.as_deref()
+                            {
+                                let start_beat = drop_position
+                                    .map(|pos| {
+                                        let beat = (pos.x
+                                            - widget_origin.x
+                                            - ArrangementWidget::HEADER_WIDTH)
+                                            / self.arrangement_state.beat_width;
+                                        self.arrangement_state
+                                            .snap_grid
+                                            .snap(f64::from(beat.max(0.0)))
+                                    })
+                                    .unwrap_or(0.0);
+                                let lane_idx = drop_position
+                                    .map(|pos| {
+                                        let lane = (pos.y
+                                            - widget_origin.y
+                                            - ArrangementWidget::RULER_HEIGHT)
+                                            / self.arrangement_state.lane_height;
+                                        lane.floor().max(0.0) as usize
+                                    })
+                                    .unwrap_or(0)
+                                    .min(self.arrangement.lane_count.saturating_sub(1));
+
+                                if let Some(pattern) = self
+                                    .patterns
+                                    .iter()
+                                    .find(|pattern| pattern.id == *pattern_id)
+                                    .cloned()
+                                {
+                                    match pattern.add_to_playlist(
+                                        &mut self.arrangement,
+                                        start_beat,
+                                        self.time_sig_num,
+                                    ) {
+                                        Ok(clip_id) => {
+                                            if let Some(clip) =
+                                                self.arrangement.find_clip_mut(clip_id)
+                                            {
+                                                clip.lane_idx = lane_idx;
+                                            }
+                                            self.arrangement_state.selected_clip_id =
+                                                Some(clip_id);
+                                            self.sync_arrangement_with_engine();
+                                            self.arrangement_status_message = Some(format!(
+                                                "Placed pattern '{}' at {:.1} beats.",
+                                                pattern.name, start_beat
+                                            ));
+                                        }
+                                        Err(error) => {
+                                            self.arrangement_status_message = Some(error);
+                                        }
+                                    }
+                                } else {
+                                    self.arrangement_status_message =
+                                        Some("The dragged pattern is no longer available.".into());
+                                }
                             } else if dropped_payload.is_some() {
                                 self.arrangement_status_message =
-                                    Some("Only audio files can be dropped into the Playlist.".into());
+                                    Some("Only audio files and patterns can be dropped into the Playlist.".into());
                             }
 
                             if let Some(seek_frame) = out.seek_target_frame {

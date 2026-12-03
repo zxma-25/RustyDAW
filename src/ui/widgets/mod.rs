@@ -12,6 +12,7 @@ use std::path::PathBuf;
 #[derive(Clone, Debug)]
 pub enum SidebarDragPayload {
     AudioSample { path: PathBuf, name: String },
+    Pattern(u64),
     Instrument(PluginKind),
     Effect(EffectPluginKind),
     ExternalPlugin(u64),

@@ -101,6 +101,7 @@ impl<'a> MixerConsole<'a> {
                             action.dropped_external_plugin = Some((i, *slot_id));
                         }
                         SidebarDragPayload::AudioSample { .. }
+                        | SidebarDragPayload::Pattern(_)
                         | SidebarDragPayload::Instrument(_) => {}
                     }
                 }
