@@ -1118,7 +1118,7 @@ impl DawApp {
             .snap(self.telemetry.total_beats);
         match pattern.add_to_playlist(&mut self.arrangement, start_beat, self.time_sig_num) {
             Ok(clip_id) => {
-                self.arrangement_state.selected_clip_id = Some(clip_id);
+                self.arrangement_state.select_clip(clip_id);
                 self.playback_source = PlaybackSource::Playlist;
                 self.send_command(AudioCommand::SetPlaybackSource(self.playback_source));
                 self.sync_arrangement_with_engine();
@@ -1144,7 +1144,7 @@ impl DawApp {
             self.time_sig_num,
         ) {
             Ok(clip_id) => {
-                self.arrangement_state.selected_clip_id = Some(clip_id);
+                self.arrangement_state.select_clip(clip_id);
                 self.sync_arrangement_with_engine();
                 self.pattern_status_message = Some(
                     "Created a blank Playlist pattern. Drag an instrument into it to add a part."
@@ -1178,7 +1178,7 @@ impl DawApp {
             Arc::new(clip),
             (240, 140, 40),
         ));
-        self.arrangement_state.selected_clip_id = Some(clip_id);
+        self.arrangement_state.select_clip(clip_id);
         self.sync_arrangement_with_engine();
         self.active_view = ActiveView::Arrangement;
         self.clip_status_message = Some("Placed audio clip in the Playlist.".into());
@@ -1266,7 +1266,9 @@ impl DawApp {
             first_added_id.get_or_insert(clip_id);
             start_beat += length_beats;
         }
-        self.arrangement_state.selected_clip_id = first_added_id;
+        if let Some(clip_id) = first_added_id {
+            self.arrangement_state.select_clip(clip_id);
+        }
         self.sync_arrangement_with_engine();
         self.clip_status_message = Some(format!(
             "Chopped selection into {slice_count} Playlist clips."
@@ -1809,7 +1811,7 @@ impl DawApp {
             strip.muted = saved_track.muted;
             strip.soloed = saved_track.soloed;
         }
-        self.arrangement_state.selected_clip_id = None;
+        self.arrangement_state.clear_selection();
         self.editing_arrangement_clip_id = None;
         self.editing_pattern_id = None;
         self.editing_pattern_part_idx = 0;
@@ -3507,34 +3509,112 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
                                 }
 
                                 if let Some(clip_id) = self.arrangement_state.selected_clip_id {
-                                    if secondary_btn(ui, "🗑 Delete").clicked() {
-                                        self.arrangement.remove_clip(clip_id);
-                                        self.arrangement_state.selected_clip_id = None;
+                                    let selected_count =
+                                        self.arrangement_state.selected_clip_ids.len();
+                                    let delete_label = if selected_count > 1 {
+                                        format!("🗑 Delete ({selected_count})")
+                                    } else {
+                                        "🗑 Delete".to_string()
+                                    };
+                                    let duplicate_label = if selected_count > 1 {
+                                        format!("⎘ Duplicate ({selected_count})")
+                                    } else {
+                                        "⎘ Duplicate".to_string()
+                                    };
+                                    if secondary_btn(ui, &delete_label).clicked() {
+                                        let selected_ids = self
+                                            .arrangement
+                                            .clips
+                                            .iter()
+                                            .filter(|clip| {
+                                                self.arrangement_state
+                                                    .selected_clip_ids
+                                                    .contains(&clip.id)
+                                            })
+                                            .map(|clip| clip.id)
+                                            .collect::<Vec<_>>();
+                                        for selected_id in selected_ids {
+                                            self.arrangement.remove_clip(selected_id);
+                                        }
+                                        self.arrangement_state.clear_selection();
                                         self.sync_arrangement_with_engine();
-                                        self.arrangement_status_message = Some("Clip deleted.".to_string());
+                                        self.arrangement_status_message =
+                                            Some("Selected clips deleted.".to_string());
                                     }
-                                    if secondary_btn(ui, "⎘ Duplicate").clicked() {
-                                        if let Some(new_id) = self.arrangement.duplicate_clip(clip_id) {
-                                            self.arrangement_state.selected_clip_id = Some(new_id);
+                                    if secondary_btn(ui, &duplicate_label).clicked() {
+                                        let selected = self
+                                            .arrangement
+                                            .clips
+                                            .iter()
+                                            .filter(|clip| {
+                                                self.arrangement_state
+                                                    .selected_clip_ids
+                                                    .contains(&clip.id)
+                                            })
+                                            .cloned()
+                                            .collect::<Vec<_>>();
+                                        if selected.len() == 1 {
+                                            if let Some(new_id) = self
+                                                .arrangement
+                                                .duplicate_clip(selected[0].id)
+                                            {
+                                                self.arrangement_state.select_clip(new_id);
+                                                self.sync_arrangement_with_engine();
+                                                self.arrangement_status_message =
+                                                    Some("Clip duplicated.".to_string());
+                                            }
+                                        } else if selected.len() > 1 {
+                                            let first_start = selected
+                                                .iter()
+                                                .map(|clip| clip.start_beat)
+                                                .fold(f64::INFINITY, f64::min);
+                                            let next_start = selected
+                                                .iter()
+                                                .map(|clip| clip.end_beat())
+                                                .fold(0.0, f64::max);
+                                            let mut duplicate_ids = Vec::new();
+                                            for mut clip in selected {
+                                                clip.id = 0;
+                                                clip.start_beat =
+                                                    next_start + (clip.start_beat - first_start);
+                                                duplicate_ids.push(
+                                                    self.arrangement.add_clip(clip),
+                                                );
+                                            }
+                                            self.arrangement_state
+                                                .set_selected_clips(duplicate_ids.iter().copied());
+                                            self.arrangement_state.selected_clip_id =
+                                                duplicate_ids.first().copied();
                                             self.sync_arrangement_with_engine();
                                             self.arrangement_status_message =
-                                                Some("Clip duplicated.".to_string());
+                                                Some("Selected clips duplicated.".to_string());
                                         }
                                     }
-                                    if let Some(clip) = self.arrangement.find_clip(clip_id) {
-                                        if clip.kind == ArrangementClipKind::Midi {
+                                    let selected_clip = self
+                                        .arrangement
+                                        .find_clip(clip_id)
+                                        .map(|clip| {
+                                            (
+                                                clip.id,
+                                                clip.kind,
+                                                clip.midi_clip.clone(),
+                                                clip.pattern_id,
+                                            )
+                                        });
+                                    if let Some((id, kind, midi_clip, pattern_id)) = selected_clip {
+                                        if kind == ArrangementClipKind::Midi {
                                             if secondary_btn(ui, "✏ Edit in Piano Roll").clicked() {
-                                                if let Some(midi) = &clip.midi_clip {
-                                                    self.active_midi_clip = midi.clone();
-                                                    self.editing_arrangement_clip_id = Some(clip.id);
+                                                if let Some(midi) = midi_clip {
+                                                    self.active_midi_clip = midi;
+                                                    self.editing_arrangement_clip_id = Some(id);
                                                     self.editing_pattern_id = None;
                                                     self.active_view = ActiveView::PianoRoll;
                                                 }
                                             }
-                                        } else if clip.kind == ArrangementClipKind::Pattern
+                                        } else if kind == ArrangementClipKind::Pattern
                                             && secondary_btn(ui, "✏ Edit Pattern").clicked()
                                         {
-                                            if let Some(pattern_id) = clip.pattern_id {
+                                            if let Some(pattern_id) = pattern_id {
                                                 self.open_pattern_view(pattern_id);
                                             }
                                         }
@@ -3700,7 +3780,7 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
                                                 (240, 140, 40),
                                             ),
                                         );
-                                        self.arrangement_state.selected_clip_id = Some(clip_id);
+                                        self.arrangement_state.select_clip(clip_id);
                                         self.sync_arrangement_with_engine();
                                         self.mark_project_modified();
                                         self.arrangement_status_message = Some(format!(
@@ -3756,8 +3836,7 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
                                             {
                                                 clip.lane_idx = lane_idx;
                                             }
-                                            self.arrangement_state.selected_clip_id =
-                                                Some(clip_id);
+                                            self.arrangement_state.select_clip(clip_id);
                                             self.sync_arrangement_with_engine();
                                             self.arrangement_status_message = Some(format!(
                                                 "Placed pattern '{}' at {:.1} beats.",
@@ -3782,7 +3861,6 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
                                 self.mark_project_modified();
                             }
                             if let Some(clip_id) = out.selected_clip_id {
-                                self.arrangement_state.selected_clip_id = Some(clip_id);
                                 if let Some(pattern_id) = self
                                     .arrangement
                                     .find_clip(clip_id)
@@ -3849,9 +3927,7 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
                             }
                             if let Some(clip_id) = out.delete_clip_id {
                                 self.arrangement.remove_clip(clip_id);
-                                if self.arrangement_state.selected_clip_id == Some(clip_id) {
-                                    self.arrangement_state.selected_clip_id = None;
-                                }
+                                self.arrangement_state.deselect_clip(clip_id);
                                 self.sync_arrangement_with_engine();
                                 self.arrangement_status_message = Some("Clip deleted.".to_string());
                             }

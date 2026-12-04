@@ -4,6 +4,7 @@ use crate::audio::{
     TransportClock,
 };
 use egui::{Color32, CursorIcon, Rect, Sense, Stroke, Ui, pos2, vec2};
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ArrangementDragMode {
@@ -13,12 +14,19 @@ pub enum ArrangementDragMode {
         orig_lane_idx: usize,
         click_beat: f64,
     },
+    Selecting {
+        origin: egui::Pos2,
+        current: egui::Pos2,
+    },
+    SelectingTime {
+        start_beat: f64,
+        current_beat: f64,
+    },
     ResizeRight {
         clip_id: u64,
         orig_length: f64,
         click_beat: f64,
     },
-    RulerSeek,
     MoveLoopStart {
         orig_bar: usize,
         click_beat: f64,
@@ -32,20 +40,66 @@ pub enum ArrangementDragMode {
 #[derive(Debug, Clone)]
 pub struct ArrangementState {
     pub selected_clip_id: Option<u64>,
+    pub selected_clip_ids: HashSet<u64>,
     pub snap_grid: SnapGrid,
     pub beat_width: f32,  // Pixels per musical beat
     pub lane_height: f32, // Height of each track lane
+    pub ruler_selection: Option<(f64, f64)>,
     drag: Option<ArrangementDragMode>,
+    move_origins: Vec<ClipOrigin>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ClipOrigin {
+    id: u64,
+    start_beat: f64,
+    lane_idx: usize,
 }
 
 impl Default for ArrangementState {
     fn default() -> Self {
         Self {
             selected_clip_id: None,
+            selected_clip_ids: HashSet::new(),
             snap_grid: SnapGrid::Bar1,
             beat_width: 26.0,
             lane_height: 64.0,
+            ruler_selection: None,
             drag: None,
+            move_origins: Vec::new(),
+        }
+    }
+}
+
+impl ArrangementState {
+    pub fn select_clip(&mut self, clip_id: u64) {
+        self.selected_clip_id = Some(clip_id);
+        self.selected_clip_ids.clear();
+        self.selected_clip_ids.insert(clip_id);
+        self.ruler_selection = None;
+    }
+
+    pub fn set_selected_clips(&mut self, clip_ids: impl IntoIterator<Item = u64>) {
+        let clip_ids = clip_ids.into_iter().collect::<Vec<_>>();
+        self.selected_clip_ids = clip_ids.iter().copied().collect();
+        if self
+            .selected_clip_id
+            .map_or(true, |selected| !self.selected_clip_ids.contains(&selected))
+        {
+            self.selected_clip_id = clip_ids.first().copied();
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected_clip_id = None;
+        self.selected_clip_ids.clear();
+        self.ruler_selection = None;
+    }
+
+    pub fn deselect_clip(&mut self, clip_id: u64) {
+        self.selected_clip_ids.remove(&clip_id);
+        if self.selected_clip_id == Some(clip_id) {
+            self.selected_clip_id = self.selected_clip_ids.iter().next().copied();
         }
     }
 }
@@ -96,7 +150,7 @@ impl<'a> ArrangementWidget<'a> {
         }
     }
 
-    pub fn show(self, ui: &mut Ui) -> ArrangementOutput {
+    pub fn show(mut self, ui: &mut Ui) -> ArrangementOutput {
         let mut output = ArrangementOutput::default();
 
         let beats_per_bar = self.clock.time_sig_num as f64;
@@ -131,8 +185,14 @@ impl<'a> ArrangementWidget<'a> {
         // 1. DRAG & CLICK INTERACTION HANDLING
         // -------------------------------------------------------------
         if response.drag_started() {
-            if let (Some(mouse_pos), Some(mouse_beat)) = (pointer_pos, current_mouse_beat) {
-                if ruler_rect.contains(mouse_pos) {
+            if let Some(mouse_pos) = pointer_pos {
+                let press_pos = ui
+                    .ctx()
+                    .input(|input| input.pointer.press_origin())
+                    .unwrap_or(mouse_pos);
+                let press_beat =
+                    ((press_pos.x - grid_min_x) / self.state.beat_width).max(0.0) as f64;
+                if ruler_rect.contains(press_pos) {
                     // Check loop bracket handles
                     let loop_start_x = grid_min_x
                         + (self.arrangement.loop_start_bar.saturating_sub(1) as f64 * beats_per_bar)
@@ -142,77 +202,130 @@ impl<'a> ArrangementWidget<'a> {
                         + (self.arrangement.loop_end_bar as f64 * beats_per_bar) as f32
                             * self.state.beat_width;
 
-                    if (mouse_pos.x - loop_start_x).abs() <= 10.0 {
+                    if (press_pos.x - loop_start_x).abs() <= 10.0 {
                         self.state.drag = Some(ArrangementDragMode::MoveLoopStart {
                             orig_bar: self.arrangement.loop_start_bar,
-                            click_beat: mouse_beat,
+                            click_beat: press_beat,
                         });
-                    } else if (mouse_pos.x - loop_end_x).abs() <= 10.0 {
+                    } else if (press_pos.x - loop_end_x).abs() <= 10.0 {
                         self.state.drag = Some(ArrangementDragMode::MoveLoopEnd {
                             orig_bar: self.arrangement.loop_end_bar,
-                            click_beat: mouse_beat,
+                            click_beat: press_beat,
                         });
                     } else {
-                        // Ruler click -> Seek
-                        self.state.drag = Some(ArrangementDragMode::RulerSeek);
-                        let target_frame =
-                            (mouse_beat * self.clock.frames_per_beat()).round() as usize;
-                        output.seek_target_frame = Some(target_frame);
+                        self.state.ruler_selection = Some(snapped_range_for_beats(
+                            press_beat,
+                            press_beat,
+                            self.state.snap_grid,
+                        ));
+                        self.state.drag = Some(ArrangementDragMode::SelectingTime {
+                            start_beat: press_beat,
+                            current_beat: press_beat,
+                        });
                     }
-                } else if grid_body_rect.contains(mouse_pos) {
+                } else if grid_body_rect.contains(press_pos) {
                     // Find if a clip was clicked
                     let mut hit_clip: Option<(&ArrangementClip, bool)> = None;
 
                     for clip in self.arrangement.clips.iter().rev() {
-                        let c_start_x =
-                            grid_min_x + (clip.start_beat as f32 * self.state.beat_width);
-                        let c_end_x =
-                            c_start_x + (clip.length_beats as f32 * self.state.beat_width);
-                        let c_top = rect.min.y
-                            + Self::RULER_HEIGHT
-                            + clip.lane_idx as f32 * self.state.lane_height
-                            + 4.0;
-                        let c_bottom = rect.min.y
-                            + Self::RULER_HEIGHT
-                            + (clip.lane_idx + 1) as f32 * self.state.lane_height
-                            - 4.0;
-                        let clip_rect =
-                            Rect::from_min_max(pos2(c_start_x, c_top), pos2(c_end_x, c_bottom));
+                        let clip_rect = clip_rect(
+                            clip,
+                            grid_min_x,
+                            rect.min.y,
+                            self.state.beat_width,
+                            self.state.lane_height,
+                        );
 
-                        if clip_rect.contains(mouse_pos) {
+                        if clip_rect.contains(press_pos) {
                             let is_right_edge =
-                                (mouse_pos.x - c_end_x).abs() <= Self::RESIZE_BORDER;
+                                (press_pos.x - clip_rect.max.x).abs() <= Self::RESIZE_BORDER;
                             hit_clip = Some((clip, is_right_edge));
                             break;
                         }
                     }
 
                     if let Some((clip, is_right_edge)) = hit_clip {
-                        self.state.selected_clip_id = Some(clip.id);
+                        self.state.ruler_selection = None;
+                        let additive_selection = ui.ctx().input(|input| {
+                            input.modifiers.shift || input.modifiers.ctrl || input.modifiers.command
+                        });
+                        if additive_selection {
+                            self.state.selected_clip_ids.insert(clip.id);
+                            self.state.selected_clip_id = Some(clip.id);
+                        } else if !self.state.selected_clip_ids.contains(&clip.id) {
+                            self.state.select_clip(clip.id);
+                        } else {
+                            self.state.selected_clip_id = Some(clip.id);
+                        }
                         output.selected_clip_id = Some(clip.id);
 
                         if is_right_edge {
+                            if self.state.selected_clip_ids.len() > 1 {
+                                self.state.select_clip(clip.id);
+                            }
                             self.state.drag = Some(ArrangementDragMode::ResizeRight {
                                 clip_id: clip.id,
                                 orig_length: clip.length_beats,
-                                click_beat: mouse_beat,
+                                click_beat: press_beat,
                             });
                         } else {
+                            self.state.move_origins = self
+                                .arrangement
+                                .clips
+                                .iter()
+                                .filter(|candidate| {
+                                    self.state.selected_clip_ids.contains(&candidate.id)
+                                })
+                                .map(|selected| ClipOrigin {
+                                    id: selected.id,
+                                    start_beat: selected.start_beat,
+                                    lane_idx: selected.lane_idx,
+                                })
+                                .collect();
                             self.state.drag = Some(ArrangementDragMode::Move {
                                 clip_id: clip.id,
                                 orig_start_beat: clip.start_beat,
                                 orig_lane_idx: clip.lane_idx,
-                                click_beat: mouse_beat,
+                                click_beat: press_beat,
                             });
                         }
                     } else {
-                        // Clicked empty area on grid -> deselect
-                        self.state.selected_clip_id = None;
-                        // Seek to clicked beat on grid
-                        let target_frame =
-                            (mouse_beat * self.clock.frames_per_beat()).round() as usize;
-                        output.seek_target_frame = Some(target_frame);
+                        self.state.clear_selection();
+                        self.state.ruler_selection = None;
+                        self.state.drag = Some(ArrangementDragMode::Selecting {
+                            origin: press_pos,
+                            current: press_pos,
+                        });
                     }
+                }
+            }
+        }
+
+        if response.clicked() {
+            if let Some(mouse_pos) = pointer_pos {
+                if ruler_rect.contains(mouse_pos) {
+                    let beat =
+                        (mouse_pos.x - grid_min_x).max(0.0) as f64 / self.state.beat_width as f64;
+                    self.state.ruler_selection =
+                        Some(snapped_range_for_beats(beat, beat, self.state.snap_grid));
+                    self.select_clips_in_time_range(self.state.ruler_selection.unwrap());
+                    output.seek_target_frame =
+                        Some((beat * self.clock.frames_per_beat()).round() as usize);
+                } else if grid_body_rect.contains(mouse_pos)
+                    && !self.arrangement.clips.iter().any(|clip| {
+                        clip_rect(
+                            clip,
+                            grid_min_x,
+                            rect.min.y,
+                            self.state.beat_width,
+                            self.state.lane_height,
+                        )
+                        .contains(mouse_pos)
+                    })
+                {
+                    let beat = ((mouse_pos.x - grid_min_x) / self.state.beat_width).max(0.0);
+                    output.seek_target_frame =
+                        Some((f64::from(beat) * self.clock.frames_per_beat()).round() as usize);
                 }
             }
         }
@@ -221,11 +334,6 @@ impl<'a> ArrangementWidget<'a> {
         if response.dragged() {
             if let (Some(mouse_pos), Some(mouse_beat)) = (pointer_pos, current_mouse_beat) {
                 match self.state.drag {
-                    Some(ArrangementDragMode::RulerSeek) => {
-                        let target_frame =
-                            (mouse_beat * self.clock.frames_per_beat()).round() as usize;
-                        output.seek_target_frame = Some(target_frame);
-                    }
                     Some(ArrangementDragMode::MoveLoopStart {
                         orig_bar,
                         click_beat,
@@ -267,26 +375,73 @@ impl<'a> ArrangementWidget<'a> {
                     Some(ArrangementDragMode::Move {
                         clip_id,
                         orig_start_beat,
-                        orig_lane_idx: _,
+                        orig_lane_idx,
                         click_beat,
                     }) => {
                         let delta_beats = mouse_beat - click_beat;
-                        let raw_start = (orig_start_beat + delta_beats).max(0.0);
-                        self.arrangement
-                            .move_clip(clip_id, raw_start, self.state.snap_grid);
-
-                        // Vertical lane movement
                         let track_y_rel = mouse_pos.y - (rect.min.y + Self::RULER_HEIGHT);
                         let target_lane = (track_y_rel / self.state.lane_height).floor() as isize;
-                        if target_lane >= 0 && target_lane < self.arrangement.lane_count as isize {
-                            if let Some(clip) = self.arrangement.find_clip_mut(clip_id) {
-                                if clip.lane_idx != target_lane as usize {
-                                    clip.lane_idx = target_lane as usize;
+                        let (min_lane, max_lane) = self
+                            .state
+                            .move_origins
+                            .iter()
+                            .map(|origin| origin.lane_idx)
+                            .fold((usize::MAX, 0), |(min, max), lane| {
+                                (min.min(lane), max.max(lane))
+                            });
+                        let lane_delta = if min_lane == usize::MAX {
+                            0
+                        } else {
+                            (target_lane - orig_lane_idx as isize).clamp(
+                                -(min_lane as isize),
+                                self.arrangement.lane_count as isize - 1 - max_lane as isize,
+                            )
+                        };
+
+                        for origin in &self.state.move_origins {
+                            let new_start = self
+                                .state
+                                .snap_grid
+                                .snap((origin.start_beat + delta_beats).max(0.0));
+                            let new_lane = (origin.lane_idx as isize + lane_delta) as usize;
+                            if let Some(clip) = self.arrangement.find_clip_mut(origin.id) {
+                                if (clip.start_beat - new_start).abs() > 1e-8
+                                    || clip.lane_idx != new_lane
+                                {
+                                    clip.start_beat = new_start;
+                                    clip.lane_idx = new_lane;
                                     output.modified = true;
                                 }
                             }
                         }
-                        output.modified = true;
+                        if self.state.move_origins.is_empty() {
+                            self.arrangement.move_clip(
+                                clip_id,
+                                (orig_start_beat + delta_beats).max(0.0),
+                                self.state.snap_grid,
+                            );
+                            output.modified = true;
+                        }
+                    }
+                    Some(ArrangementDragMode::Selecting { origin, .. }) => {
+                        let selection = Rect::from_two_pos(origin, mouse_pos);
+                        self.select_clips_in_rect(selection, grid_min_x, rect.min.y);
+                        self.state.drag = Some(ArrangementDragMode::Selecting {
+                            origin,
+                            current: mouse_pos,
+                        });
+                    }
+                    Some(ArrangementDragMode::SelectingTime { start_beat, .. }) => {
+                        self.state.ruler_selection = Some(snapped_range_for_beats(
+                            start_beat,
+                            mouse_beat,
+                            self.state.snap_grid,
+                        ));
+                        self.select_clips_in_time_range(self.state.ruler_selection.unwrap());
+                        self.state.drag = Some(ArrangementDragMode::SelectingTime {
+                            start_beat,
+                            current_beat: mouse_beat,
+                        });
                     }
                     None => {}
                 }
@@ -295,6 +450,7 @@ impl<'a> ArrangementWidget<'a> {
 
         if response.drag_stopped() {
             self.state.drag = None;
+            self.state.move_origins.clear();
         }
 
         // Double click check for opening editor (Piano Roll for MIDI / Waveform for Audio)
@@ -545,6 +701,49 @@ impl<'a> ArrangementWidget<'a> {
             );
         }
 
+        if let Some((start_beat, end_beat)) = self.state.ruler_selection {
+            let range_rect = Rect::from_min_max(
+                pos2(
+                    grid_min_x + start_beat as f32 * self.state.beat_width,
+                    rect.min.y,
+                ),
+                pos2(
+                    grid_min_x + end_beat as f32 * self.state.beat_width,
+                    bottom_y,
+                ),
+            );
+            painter.rect_filled(
+                Rect::from_min_max(
+                    range_rect.min,
+                    pos2(range_rect.max.x, rect.min.y + Self::RULER_HEIGHT),
+                ),
+                0.0,
+                Color32::from_rgba_unmultiplied(255, 190, 65, 65),
+            );
+            painter.rect_filled(
+                Rect::from_min_max(
+                    pos2(range_rect.min.x, rect.min.y + Self::RULER_HEIGHT),
+                    range_rect.max,
+                ),
+                0.0,
+                Color32::from_rgba_unmultiplied(255, 190, 65, 22),
+            );
+            painter.line_segment(
+                [
+                    pos2(range_rect.min.x, rect.min.y + Self::RULER_HEIGHT),
+                    pos2(range_rect.min.x, bottom_y),
+                ],
+                Stroke::new(1.0, Color32::from_rgb(255, 190, 65)),
+            );
+            painter.line_segment(
+                [
+                    pos2(range_rect.max.x, rect.min.y + Self::RULER_HEIGHT),
+                    pos2(range_rect.max.x, bottom_y),
+                ],
+                Stroke::new(1.0, Color32::from_rgb(255, 190, 65)),
+            );
+        }
+
         // -------------------------------------------------------------
         // 4. RENDERING CLIPS ACROSS TRACK LANES
         // -------------------------------------------------------------
@@ -564,7 +763,8 @@ impl<'a> ArrangementWidget<'a> {
                 pos2(c_end_x, lane_y + self.state.lane_height - 4.0),
             );
 
-            let is_selected = self.state.selected_clip_id == Some(clip.id);
+            let is_selected = self.state.selected_clip_ids.contains(&clip.id)
+                || self.state.selected_clip_id == Some(clip.id);
             let clip_color =
                 Color32::from_rgb(clip.color_rgb.0, clip.color_rgb.1, clip.color_rgb.2);
             let fill_color = Color32::from_rgba_unmultiplied(
@@ -767,6 +967,21 @@ impl<'a> ArrangementWidget<'a> {
             );
         }
 
+        if let Some(ArrangementDragMode::Selecting { origin, current }) = self.state.drag {
+            let selection = Rect::from_two_pos(origin, current);
+            painter.rect_filled(
+                selection,
+                1.0,
+                Color32::from_rgba_unmultiplied(35, 185, 210, 45),
+            );
+            painter.rect_stroke(
+                selection,
+                1.0,
+                Stroke::new(1.0, Color32::from_rgb(60, 210, 225)),
+                egui::StrokeKind::Inside,
+            );
+        }
+
         // -------------------------------------------------------------
         // 5. PLAYHEAD INDICATOR (Vertical cursor line + yellow flag)
         // -------------------------------------------------------------
@@ -857,5 +1072,105 @@ impl<'a> ArrangementWidget<'a> {
         }
 
         output
+    }
+
+    fn select_clips_in_rect(&mut self, selection: Rect, grid_min_x: f32, top_y: f32) {
+        let selected = self
+            .arrangement
+            .clips
+            .iter()
+            .filter(|clip| {
+                clip.lane_idx < self.arrangement.lane_count
+                    && selection.intersects(clip_rect(
+                        clip,
+                        grid_min_x,
+                        top_y,
+                        self.state.beat_width,
+                        self.state.lane_height,
+                    ))
+            })
+            .map(|clip| clip.id)
+            .collect::<Vec<_>>();
+        self.state.set_selected_clips(selected);
+    }
+
+    fn select_clips_in_time_range(&mut self, range: (f64, f64)) {
+        let selected = clip_ids_in_time_range(&self.arrangement.clips, range);
+        self.state.set_selected_clips(selected);
+    }
+}
+
+fn clip_rect(
+    clip: &ArrangementClip,
+    grid_min_x: f32,
+    top_y: f32,
+    beat_width: f32,
+    lane_height: f32,
+) -> Rect {
+    let start_x = grid_min_x + clip.start_beat as f32 * beat_width;
+    let end_x = start_x + (clip.length_beats as f32 * beat_width).max(8.0);
+    let lane_y = top_y + ArrangementWidget::RULER_HEIGHT + clip.lane_idx as f32 * lane_height;
+    Rect::from_min_max(
+        pos2(start_x, lane_y + 4.0),
+        pos2(end_x, lane_y + lane_height - 4.0),
+    )
+}
+
+fn snapped_range_for_beats(first_beat: f64, last_beat: f64, snap_grid: SnapGrid) -> (f64, f64) {
+    let step = snap_grid.step_beats();
+    let step = if step.is_finite() && step > 1e-4 {
+        step
+    } else {
+        0.25
+    };
+    let start_beat = first_beat.min(last_beat).max(0.0);
+    let end_beat = first_beat.max(last_beat).max(0.0);
+    let start = (start_beat / step).floor() * step;
+    let mut end = (end_beat / step).ceil() * step;
+    if end <= start + 1e-8 {
+        end = start + step;
+    }
+    (start, end)
+}
+
+fn clip_ids_in_time_range(clips: &[ArrangementClip], range: (f64, f64)) -> Vec<u64> {
+    clips
+        .iter()
+        .filter(|clip| clip.start_beat < range.1 && clip.end_beat() > range.0)
+        .map(|clip| clip.id)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::MidiClip;
+
+    #[test]
+    fn ruler_selection_snaps_to_grid_in_either_direction() {
+        assert_eq!(
+            snapped_range_for_beats(1.31, 1.31, SnapGrid::BeatQuarter),
+            (1.25, 1.5)
+        );
+        assert_eq!(
+            snapped_range_for_beats(1.75, 1.5, SnapGrid::BeatEighth),
+            (1.5, 1.75)
+        );
+        assert_eq!(
+            snapped_range_for_beats(0.0, 0.0, SnapGrid::Off),
+            (0.0, 0.25)
+        );
+    }
+
+    #[test]
+    fn time_range_selects_clips_that_overlap_across_lanes() {
+        let clips = vec![
+            ArrangementClip::new_pattern(1, 1, "Pattern", 0, 0.0, 4.0, (0, 0, 0)),
+            ArrangementClip::new_midi(2, "MIDI", 1, 4.0, MidiClip::new("MIDI", 4.0), (0, 0, 0)),
+            ArrangementClip::new_pattern(3, 2, "Later", 2, 8.0, 4.0, (0, 0, 0)),
+        ];
+
+        assert_eq!(clip_ids_in_time_range(&clips, (3.5, 4.5)), vec![1, 2]);
+        assert!(clip_ids_in_time_range(&clips, (12.0, 16.0)).is_empty());
     }
 }
