@@ -10,6 +10,8 @@ AppName={#AppName}
 AppVersion={#AppVersion}
 DefaultDirName={localappdata}\Programs\Oxide
 DefaultGroupName=Oxide
+SetupIconFile=..\..\images\oxide-app.ico
+UninstallDisplayIcon={app}\oxide-app.ico
 PrivilegesRequired=lowest
 OutputDir=..\..\staging
 OutputBaseFilename=oxide-windows-x86_64-setup
@@ -22,11 +24,12 @@ Uninstallable=yes
 [Files]
 Source: "..\..\target\x86_64-pc-windows-msvc\release\oxide.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\settings.toml"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "..\..\images\oxide-app.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Oxide"; Filename: "{app}\oxide.exe"; WorkingDir: "{app}"
+Name: "{autoprograms}\Oxide"; Filename: "{app}\oxide.exe"; WorkingDir: "{app}"; IconFilename: "{app}\oxide-app.ico"
 Name: "{group}\Uninstall Oxide"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\Oxide"; Filename: "{app}\oxide.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autodesktop}\Oxide"; Filename: "{app}\oxide.exe"; WorkingDir: "{app}"; IconFilename: "{app}\oxide-app.ico"; Tasks: desktopicon
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"
