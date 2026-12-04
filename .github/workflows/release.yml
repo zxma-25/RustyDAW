@@ -61,9 +61,25 @@ jobs:
         shell: pwsh
         run: |
           $version = $env:GITHUB_REF_NAME.TrimStart('v')
-          $content = Get-Content Cargo.toml -Raw
-          $content = [regex]::Replace($content, '^(?<key>version = )".*"$', '${key}"' + $version + '"', [System.Text.RegularExpressions.RegexOptions]::Multiline)
-          Set-Content Cargo.toml $content -NoNewline
+          $content = [System.IO.File]::ReadAllText("Cargo.toml")
+          $versionLine = [regex]::Match($content, '(?m)^version = "[^"]*"\r?$')
+          if (-not $versionLine.Success) {
+            throw "Could not find the package version in Cargo.toml."
+          }
+          $lineEnding = if ($versionLine.Value.EndsWith("`r")) { "`r" } else { "" }
+          $replacement = 'version = "' + $version + '"' + $lineEnding
+          $content = $content.Substring(0, $versionLine.Index) +
+            $replacement +
+            $content.Substring($versionLine.Index + $versionLine.Length)
+          [System.IO.File]::WriteAllText(
+            "Cargo.toml",
+            $content,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+          $updatedVersion = [regex]::Match($content, '(?m)^version = "([^"]+)"\r?$')
+          if (-not $updatedVersion.Success -or $updatedVersion.Groups[1].Value -ne $version) {
+            throw "Cargo.toml version does not match release tag '$version'."
+          }
 
       - name: Run Tests
         run: cargo test --release --target ${{ matrix.target }}
