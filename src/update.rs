@@ -12,6 +12,10 @@ const RELEASE_DOWNLOADS: &str =
     "https://github.com/zxma-25/RustyDAW/releases/download/";
 const RELEASE_PAGE: &str =
     "https://github.com/zxma-25/RustyDAW/releases/";
+const RELEASE_LATEST_PAGE: &str =
+    "https://github.com/zxma-25/RustyDAW/releases/latest";
+const RELEASE_TAG_PREFIX: &str =
+    "https://github.com/zxma-25/RustyDAW/releases/tag/";
 
 #[derive(Debug, Clone)]
 pub(crate) struct ReleaseAsset {
@@ -40,7 +44,7 @@ pub(crate) enum InstallUpdateResult {
 }
 
 pub(crate) fn check_for_update() -> Result<Option<UpdateRelease>, String> {
-    let response = ureq::AgentBuilder::new()
+    match ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
         .timeout_read(Duration::from_secs(8))
         .build()
@@ -48,17 +52,57 @@ pub(crate) fn check_for_update() -> Result<Option<UpdateRelease>, String> {
         .set("User-Agent", "Oxide-DAW")
         .set("Accept", "application/vnd.github+json")
         .call()
+    {
+        Ok(response) => {
+            let release: Value = response
+                .into_json()
+                .map_err(|error| format!("GitHub returned an invalid release response: {error}"))?;
+            parse_release(release)
+        }
+        Err(ureq::Error::Status(403, _)) => check_for_update_via_redirect(),
+        Err(ureq::Error::Status(404, _)) => Err(
+            "GitHub did not find a public release. The repository must be public and have at least one published release."
+                .to_string(),
+        ),
+        Err(error) => Err(format!("Could not check GitHub releases: {error}")),
+    }
+}
+
+fn check_for_update_via_redirect() -> Result<Option<UpdateRelease>, String> {
+    let response = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(8))
+        .redirects(0)
+        .build()
+        .get(RELEASE_LATEST_PAGE)
+        .set("User-Agent", "Oxide-DAW")
+        .call()
         .map_err(|error| {
-            if matches!(&error, ureq::Error::Status(404, _)) {
-                "GitHub did not find a public release. The repository must be public and have at least one published release.".to_string()
-            } else {
-                format!("Could not check GitHub releases: {error}")
-            }
+            format!("GitHub API rate limit reached and fallback check failed: {error}")
         })?;
-    let release: Value = response
-        .into_json()
-        .map_err(|error| format!("GitHub returned an invalid release response: {error}"))?;
-    parse_release(release)
+
+    let location = response
+        .header("Location")
+        .ok_or_else(|| "GitHub API rate limit reached and no release redirect was found.".to_string())?;
+    parse_release_redirect_url(location)
+}
+
+pub(crate) fn parse_release_redirect_url(location: &str) -> Result<Option<UpdateRelease>, String> {
+    let tag = location
+        .strip_prefix(RELEASE_TAG_PREFIX)
+        .map(|rest| rest.split(['?', '#']).next().unwrap_or(rest))
+        .filter(|tag| !tag.is_empty())
+        .ok_or_else(|| "GitHub release redirect URL was invalid.".to_string())?;
+    let latest = Version::parse(tag.strip_prefix('v').unwrap_or(tag))
+        .map_err(|error| format!("GitHub release tag '{tag}' is not a valid version: {error}"))?;
+    let current = Version::parse(env!("CARGO_PKG_VERSION"))
+        .map_err(|error| format!("Application version is invalid: {error}"))?;
+
+    Ok((latest > current).then(|| UpdateRelease {
+        version: latest,
+        page_url: format!("{RELEASE_TAG_PREFIX}{tag}"),
+        asset: None,
+    }))
 }
 
 pub(crate) fn parse_release(release: Value) -> Result<Option<UpdateRelease>, String> {
@@ -266,7 +310,7 @@ fn linux_install_dir() -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_release, select_update_asset};
+    use super::{parse_release, parse_release_redirect_url, select_update_asset};
     use serde_json::json;
 
     #[test]
@@ -322,5 +366,30 @@ mod tests {
             }]
         });
         assert!(select_update_asset(&missing_digest).is_none());
+    }
+
+    #[test]
+    fn redirect_fallback_parses_newer_tag_and_rejects_external_urls() {
+        let current = semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+        let newer_url = format!(
+            "https://github.com/zxma-25/RustyDAW/releases/tag/v{}.{}.{}",
+            current.major,
+            current.minor,
+            current.patch + 1
+        );
+        let update = parse_release_redirect_url(&newer_url)
+            .unwrap()
+            .expect("newer redirect tag should be reported");
+        assert_eq!(update.version.patch, current.patch + 1);
+        assert_eq!(update.page_url, newer_url);
+        assert!(!update.has_install_asset());
+
+        let current_url = format!(
+            "https://github.com/zxma-25/RustyDAW/releases/tag/v{}",
+            env!("CARGO_PKG_VERSION")
+        );
+        assert!(parse_release_redirect_url(&current_url).unwrap().is_none());
+
+        assert!(parse_release_redirect_url("https://example.com/releases/tag/v99.0.0").is_err());
     }
 }
