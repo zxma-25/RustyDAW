@@ -129,6 +129,155 @@ fn sidebar_drag_row(
     egui::InnerResponse::new(inner, response.on_hover_text(hover_text))
 }
 
+fn is_supported_audio_file(path: &std::path::Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("wav")
+                    || ext.eq_ignore_ascii_case("wave")
+                    || ext.eq_ignore_ascii_case("mp3")
+            })
+}
+
+fn read_drumkit_dir(dir: &std::path::Path) -> std::io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let mut subfolders = Vec::new();
+    let mut audio_files = Vec::new();
+
+    for entry in std::fs::read_dir(dir)? {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        let is_hidden = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.starts_with('.'));
+        if is_hidden {
+            continue;
+        }
+        if path.is_dir() {
+            subfolders.push(path);
+        } else if is_supported_audio_file(&path) {
+            audio_files.push(path);
+        }
+    }
+
+    let sort_by_name = |a: &PathBuf, b: &PathBuf| {
+        let a_name = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let b_name = b.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        a_name
+            .to_ascii_lowercase()
+            .cmp(&b_name.to_ascii_lowercase())
+            .then_with(|| a.file_name().cmp(&b.file_name()))
+    };
+    subfolders.sort_by(sort_by_name);
+    audio_files.sort_by(sort_by_name);
+
+    Ok((subfolders, audio_files))
+}
+
+fn render_drumkit_folder_contents(
+    ui: &mut egui::Ui,
+    icons: &IconSet,
+    folder_path: &std::path::Path,
+    depth: usize,
+    audio_file_to_load: &mut Option<PathBuf>,
+) {
+    const MAX_DRUMKIT_DEPTH: usize = 16;
+    if depth >= MAX_DRUMKIT_DEPTH {
+        return;
+    }
+
+    match read_drumkit_dir(folder_path) {
+        Ok((subfolders, audio_files)) => {
+            if subfolders.is_empty() && audio_files.is_empty() {
+                ui.label(
+                    egui::RichText::new("  (empty folder)")
+                        .small()
+                        .italics()
+                        .color(egui::Color32::from_rgb(80, 90, 100)),
+                );
+                return;
+            }
+
+            for subfolder in subfolders {
+                let subfolder_name = subfolder
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Unknown Folder");
+                let id = ui.make_persistent_id(("sidebar_drumkit_subfolder", &subfolder));
+                let mut state =
+                    egui::collapsing_header::CollapsingState::load_with_default_open(
+                        ui.ctx(),
+                        id,
+                        false,
+                    );
+
+                let header_response = ui.horizontal(|ui| {
+                    state.show_toggle_button(ui, egui::collapsing_header::paint_default_icon);
+                    icons.show(ui, IconName::Folder);
+                    let label_response = ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(subfolder_name)
+                                .small()
+                                .color(egui::Color32::from_rgb(180, 200, 220)),
+                        )
+                        .sense(egui::Sense::click()),
+                    );
+                    if label_response.clicked() {
+                        state.toggle(ui);
+                    }
+                });
+
+                state.show_body_indented(&header_response.response, ui, |ui| {
+                    render_drumkit_folder_contents(
+                        ui,
+                        icons,
+                        &subfolder,
+                        depth + 1,
+                        audio_file_to_load,
+                    );
+                });
+            }
+
+            for path in audio_files {
+                let name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Unknown");
+                let payload = SidebarDragPayload::AudioSample {
+                    path: path.clone(),
+                    name: name.to_string(),
+                };
+                let drag_id = ui.make_persistent_id(("sidebar_audio", path.clone()));
+                let response = sidebar_drag_row(
+                    ui,
+                    icons,
+                    drag_id,
+                    payload,
+                    IconName::Audio,
+                    name,
+                    "Click to load; drag into the Playlist or Pattern editor.",
+                );
+
+                if response.inner.clicked() {
+                    *audio_file_to_load = Some(path);
+                }
+            }
+        }
+        Err(_) => {
+            ui.label(
+                egui::RichText::new("  (cannot read folder)")
+                    .small()
+                    .italics()
+                    .color(egui::Color32::from_rgb(150, 80, 80)),
+            );
+        }
+    }
+}
+
 fn pattern_volume_knob(ui: &mut egui::Ui, value: &mut f32) -> bool {
     let original_value = *value;
     let (rect, response) =
@@ -2725,71 +2874,52 @@ impl eframe::App for DawApp {
                                             .and_then(|n| n.to_str())
                                             .unwrap_or("Unknown Folder");
                                         
+                                        let root_id = ui.make_persistent_id((
+                                            "sidebar_drumkit_root",
+                                            folder_idx,
+                                            folder_path,
+                                        ));
+                                        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                                            ui.ctx(),
+                                            root_id,
+                                            true,
+                                        );
+
                                         ui.group(|ui| {
-                                            ui.horizontal(|ui| {
+                                            let header_response = ui.horizontal(|ui| {
+                                                state.show_toggle_button(
+                                                    ui,
+                                                    egui::collapsing_header::paint_default_icon,
+                                                );
                                                 self.icons.show(ui, crate::ui::icons::IconName::Folder);
-                                                ui.label(egui::RichText::new(folder_name).small().strong().color(egui::Color32::from_rgb(180, 210, 230)));
+                                                let label_response = ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(folder_name)
+                                                            .small()
+                                                            .strong()
+                                                            .color(egui::Color32::from_rgb(180, 210, 230)),
+                                                    )
+                                                    .sense(egui::Sense::click()),
+                                                );
+                                                if label_response.clicked() {
+                                                    state.toggle(ui);
+                                                }
                                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                     if ui.small_button("✕").on_hover_text("Remove folder").clicked() {
                                                         folder_to_remove = Some(folder_idx);
                                                     }
                                                 });
                                             });
-                                            ui.add_space(2.0);
-                                            
-                                            // Scan folder for audio files
-                                            if let Ok(entries) = std::fs::read_dir(folder_path) {
-                                                let mut audio_files: Vec<_> = entries
-                                                    .filter_map(|e| e.ok())
-                                                    .filter(|e| {
-                                                        let path = e.path();
-                                                        path.is_file() && matches!(
-                                                            path.extension().and_then(|s| s.to_str()),
-                                                            Some("wav" | "wave" | "mp3")
-                                                        )
-                                                    })
-                                                    .collect();
-                                                
-audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-                                                 
-                                                if audio_files.is_empty() {
-                                                    ui.label(egui::RichText::new("  (no audio files)").small().italics().color(egui::Color32::from_rgb(80, 90, 100)));
-                                                } else {
-                                                    for entry in audio_files {
-                                                        let path = entry.path();
-                                                        let name = path
-                                                            .file_stem()
-                                                            .and_then(|s| s.to_str())
-                                                            .unwrap_or("Unknown");
-                                                        
-                                                        // Draggable audio sample button using dnd_drag_source
-                                                        let payload = SidebarDragPayload::AudioSample {
-                                                            path: path.clone(),
-                                                            name: name.to_string(),
-                                                        };
-                                                        let drag_id = ui.make_persistent_id((
-                                                            "sidebar_audio",
-                                                            path.clone(),
-                                                        ));
-                                                        let response = sidebar_drag_row(
-                                                            ui,
-                                                            &self.icons,
-                                                            drag_id,
-                                                            payload,
-                                                            IconName::Audio,
-                                                            name,
-                                                            "Click to load; drag into the Playlist or Pattern editor.",
-                                                        );
-                                                        
-                                                        // Click to load as active clip
-                                                        if response.inner.clicked() {
-                                                            audio_file_to_load = Some(path);
-                                                        }
-                                                    }
-                                                }
-                                            } else {
-                                                ui.label(egui::RichText::new("  (cannot read folder)").small().italics().color(egui::Color32::from_rgb(150, 80, 80)));
-                                            }
+                                            state.show_body_indented(&header_response.response, ui, |ui| {
+                                                ui.add_space(2.0);
+                                                render_drumkit_folder_contents(
+                                                    ui,
+                                                    &self.icons,
+                                                    folder_path,
+                                                    0,
+                                                    &mut audio_file_to_load,
+                                                );
+                                            });
                                         });
                                         ui.add_space(4.0);
                                     }
@@ -6899,5 +7029,70 @@ audio_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
                 self.update_notification = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_supported_audio_file, read_drumkit_dir};
+    use std::fs;
+    use std::path::PathBuf;
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn read_drumkit_dir_lists_subfolders_and_supported_audio_sorted() {
+        let base = std::env::temp_dir().join(format!(
+            "efame_drumkit_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(base.join("Snares")).unwrap();
+        fs::create_dir_all(base.join("kicks")).unwrap();
+        fs::create_dir_all(base.join(".hidden_dir")).unwrap();
+        let _guard = TempDirGuard(base.clone());
+
+        fs::write(base.join("root_clap.WAV"), b"").unwrap();
+        fs::write(base.join("root_hat.mp3"), b"").unwrap();
+        fs::write(base.join("notes.txt"), b"").unwrap();
+        fs::write(base.join(".hidden.wav"), b"").unwrap();
+        fs::write(base.join("Snares").join("snare_01.wav"), b"").unwrap();
+
+        assert!(is_supported_audio_file(&base.join("root_clap.WAV")));
+        assert!(is_supported_audio_file(&base.join("root_hat.mp3")));
+        assert!(!is_supported_audio_file(&base.join("notes.txt")));
+        assert!(!is_supported_audio_file(&base.join("Snares")));
+
+        let (subfolders, audio_files) = read_drumkit_dir(&base).unwrap();
+        let subfolder_names: Vec<_> = subfolders
+            .iter()
+            .filter_map(|p| p.file_name()?.to_str())
+            .collect();
+        let audio_names: Vec<_> = audio_files
+            .iter()
+            .filter_map(|p| p.file_name()?.to_str())
+            .collect();
+
+        assert_eq!(subfolder_names, vec!["kicks", "Snares"]);
+        assert_eq!(audio_names, vec!["root_clap.WAV", "root_hat.mp3"]);
+
+        let (snare_subfolders, snare_files) = read_drumkit_dir(&base.join("Snares")).unwrap();
+        assert!(snare_subfolders.is_empty());
+        assert_eq!(
+            snare_files
+                .iter()
+                .filter_map(|p| p.file_name()?.to_str())
+                .collect::<Vec<_>>(),
+            vec!["snare_01.wav"]
+        );
     }
 }
