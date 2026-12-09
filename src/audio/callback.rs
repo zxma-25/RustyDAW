@@ -580,9 +580,14 @@ impl AudioProcessor {
                         PlaybackSource::Pattern => self.pattern_midi_events = events,
                     }
                     if source == self.playback_source {
-                        self.reset_midi_playback(
-                            self.playhead_frame as f64 / self.clock.frames_per_beat(),
-                        );
+                        let beat = self.playhead_frame as f64 / self.clock.frames_per_beat();
+                        let active_events = match source {
+                            PlaybackSource::Playlist => &self.playlist_midi_events,
+                            PlaybackSource::Pattern => &self.pattern_midi_events,
+                        };
+                        self.midi_event_cursor =
+                            active_events.partition_point(|event| event.start_beat < beat);
+                        self.last_midi_beat = beat;
                     }
                 }
                 AudioCommand::UpdateInstrumentSamples(samples) => {
@@ -818,15 +823,17 @@ impl AudioProcessor {
                 self.playhead_frame += 1;
 
                 let (loop_start_frame, loop_end_frame) = if let Some(arr) = &arrangement {
-                    if arr.loop_enabled {
+                    if self.is_looping && arr.loop_enabled {
                         let start_f = ((arr.loop_start_bar.saturating_sub(1)) as f64
                             * frames_per_bar)
                             .round() as usize;
-                        let end_f = (arr.loop_end_bar as f64 * frames_per_bar).round() as usize;
-                        (start_f, end_f.max(start_f + 100))
+                        let end_f = (arr.loop_end_bar.saturating_sub(1) as f64
+                            * frames_per_bar)
+                            .round() as usize;
+                        (start_f, end_f.max(start_f.saturating_add(1)))
                     } else {
                         let total_f = (arr.total_bars as f64 * frames_per_bar).round() as usize;
-                        (0, total_f.max(100))
+                        (0, total_f.max(1))
                     }
                 } else if self.playback_source == PlaybackSource::Playlist && self.clip_frames > 0 {
                     (0, self.clip_frames)
@@ -1322,5 +1329,118 @@ mod tests {
         processor.process_buffer(&mut output);
         assert_eq!(output, [0.4, -0.2]);
         assert!(!telemetry_consumer.pop().unwrap().sample_preview_playing);
+    }
+
+    #[test]
+    fn updating_midi_events_does_not_cut_a_sounding_synth_voice() {
+        let (mut commands, command_consumer) = RingBuffer::<AudioCommand>::new(16);
+        let (telemetry_producer, _telemetry_consumer) = RingBuffer::<AudioTelemetry>::new(8);
+        let (disposal_producer, _disposal_consumer) = RingBuffer::<Arc<[f32]>>::new(8);
+        let mut processor = AudioProcessor::new(
+            44_100.0,
+            2,
+            command_consumer,
+            telemetry_producer,
+            disposal_producer,
+        );
+        let event = MidiEvent {
+            start_beat: 0.0,
+            end_beat: 4.0,
+            pitch: 60,
+            velocity: 100,
+            track_idx: 0,
+            gain: 1.0,
+            instrument: InstrumentConfig::default(),
+        };
+        commands
+            .push(AudioCommand::UpdateMidiEvents {
+                source: PlaybackSource::Playlist,
+                events: Arc::from(vec![event]),
+            })
+            .unwrap();
+        commands.push(AudioCommand::Play).unwrap();
+
+        let mut output = [0.0; 256];
+        processor.process_buffer(&mut output);
+        assert!(processor.synth_voices.iter().any(|voice| voice.active));
+
+        commands
+            .push(AudioCommand::UpdateMidiEvents {
+                source: PlaybackSource::Playlist,
+                events: Arc::from(vec![event]),
+            })
+            .unwrap();
+        processor.process_buffer(&mut output);
+        assert!(processor.synth_voices.iter().any(|voice| voice.active));
+    }
+
+    #[test]
+    fn selected_loop_wraps_at_the_same_frame_without_drift() {
+        let (mut commands, command_consumer) = RingBuffer::<AudioCommand>::new(16);
+        let (telemetry_producer, mut telemetry_consumer) = RingBuffer::<AudioTelemetry>::new(8);
+        let (disposal_producer, _disposal_consumer) = RingBuffer::<Arc<[f32]>>::new(8);
+        let mut processor = AudioProcessor::new(
+            8_000.0,
+            2,
+            command_consumer,
+            telemetry_producer,
+            disposal_producer,
+        );
+        processor.clock.bpm = 400.0;
+
+        let mut arrangement = Arrangement::new(4);
+        arrangement.loop_start_bar = 2;
+        arrangement.loop_end_bar = 3;
+        commands
+            .push(AudioCommand::UpdateArrangement(Arc::new(arrangement)))
+            .unwrap();
+        commands.push(AudioCommand::SetLooping(true)).unwrap();
+        commands.push(AudioCommand::Play).unwrap();
+
+        let mut output = vec![0.0; 9_600 * 2];
+        processor.process_buffer(&mut output);
+        assert_eq!(telemetry_consumer.pop().unwrap().playhead_frame, 4_800);
+
+        output.resize(4_800 * 2, 0.0);
+        for _ in 0..4 {
+            processor.process_buffer(&mut output);
+            assert_eq!(telemetry_consumer.pop().unwrap().playhead_frame, 4_800);
+        }
+    }
+
+    #[test]
+    fn disabling_loop_plays_through_to_arrangement_end() {
+        let (mut commands, command_consumer) = RingBuffer::<AudioCommand>::new(16);
+        let (telemetry_producer, mut telemetry_consumer) = RingBuffer::<AudioTelemetry>::new(8);
+        let (disposal_producer, _disposal_consumer) = RingBuffer::<Arc<[f32]>>::new(8);
+        let mut processor = AudioProcessor::new(
+            8_000.0,
+            2,
+            command_consumer,
+            telemetry_producer,
+            disposal_producer,
+        );
+        processor.clock.bpm = 400.0;
+
+        let mut arrangement = Arrangement::new(4);
+        arrangement.loop_start_bar = 2;
+        arrangement.loop_end_bar = 3;
+        commands
+            .push(AudioCommand::UpdateArrangement(Arc::new(arrangement)))
+            .unwrap();
+        commands.push(AudioCommand::SetLooping(false)).unwrap();
+        commands.push(AudioCommand::Play).unwrap();
+
+        let mut output = vec![0.0; 9_600 * 2];
+        processor.process_buffer(&mut output);
+        let telemetry = telemetry_consumer.pop().unwrap();
+        assert!(telemetry.is_playing);
+        assert_eq!(telemetry.playhead_frame, 9_600);
+
+        output.resize(9_600 * 2, 0.0);
+        processor.process_buffer(&mut output);
+        let telemetry = telemetry_consumer.pop().unwrap();
+        assert!(!telemetry.is_playing);
+        assert_eq!(telemetry.playhead_frame, 0);
     }
 }

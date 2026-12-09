@@ -3795,7 +3795,7 @@ impl eframe::App for DawApp {
                                     egui::RichText::new(format!(
                                         "Bars {}-{}",
                                         self.arrangement.loop_start_bar,
-                                        self.arrangement.loop_end_bar
+                                        self.arrangement.loop_end_bar.saturating_sub(1)
                                     ))
                                     .size(11.0)
                                     .color(text_secondary),

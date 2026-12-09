@@ -217,7 +217,8 @@ impl<'a> ArrangementWidget<'a> {
                             as f32
                             * self.state.beat_width;
                     let loop_end_x = grid_min_x
-                        + (self.arrangement.loop_end_bar as f64 * beats_per_bar) as f32
+                        + (self.arrangement.loop_end_bar.saturating_sub(1) as f64 * beats_per_bar)
+                            as f32
                             * self.state.beat_width;
 
                     if (press_pos.x - loop_start_x).abs() <= 10.0 {
@@ -693,7 +694,7 @@ impl<'a> ArrangementWidget<'a> {
                 + (self.arrangement.loop_start_bar.saturating_sub(1) as f64 * beats_per_bar) as f32
                     * self.state.beat_width;
             let loop_end_x = grid_min_x
-                + (self.arrangement.loop_end_bar as f64 * beats_per_bar) as f32
+                + (self.arrangement.loop_end_bar.saturating_sub(1) as f64 * beats_per_bar) as f32
                     * self.state.beat_width;
 
             let loop_ruler_rect = Rect::from_min_max(
