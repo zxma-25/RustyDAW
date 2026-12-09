@@ -80,6 +80,32 @@ impl Default for PianoRollState {
     }
 }
 
+impl PianoRollState {
+    pub fn select_all_notes(&mut self, clip: &MidiClip) {
+        self.selected_note_ids = clip.notes.iter().map(|note| note.id).collect();
+        self.ruler_selection = None;
+    }
+
+    pub fn delete_selected_notes(&mut self, clip: &mut MidiClip) -> bool {
+        let selected = clip
+            .notes
+            .iter()
+            .filter(|note| self.selected_note_ids.contains(&note.id))
+            .map(|note| note.id)
+            .collect::<Vec<_>>();
+        for note_id in &selected {
+            clip.remove_note(*note_id);
+        }
+        self.clear_selection();
+        !selected.is_empty()
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected_note_ids.clear();
+        self.ruler_selection = None;
+    }
+}
+
 pub struct PianoRollOutput {
     pub clip_modified: bool,
 }
@@ -805,14 +831,21 @@ impl<'a> PianoRollWidget<'a> {
         if ruler_response.clicked_by(egui::PointerButton::Primary) {
             if let Some(pos) = ruler_pointer {
                 let beat = beat_at_ruler_x(pos.x);
-                self.state.ruler_selection = Some(snapped_range_for_beats(beat, beat, snap));
+                let range = snapped_range_for_beats(beat, beat, snap);
+                self.state.ruler_selection = Some(range);
+                self.state.selected_note_ids = note_ids_in_time_range(&self.clip.notes, range);
             }
         }
         if ruler_response.drag_started_by(egui::PointerButton::Primary) {
             if let Some(pos) = ruler_pointer {
+                let beat = beat_at_ruler_x(pos.x);
+                let range = snapped_range_for_beats(beat, beat, snap);
+                self.state.ruler_selection = Some(range);
+                self.state.selected_note_ids = note_ids_in_time_range(&self.clip.notes, range);
+                self.state.move_origins.clear();
                 self.state.drag = Some(DragMode::SelectingTime {
-                    start_beat: beat_at_ruler_x(pos.x),
-                    current_beat: beat_at_ruler_x(pos.x),
+                    start_beat: beat,
+                    current_beat: beat,
                 });
             }
         }
@@ -820,10 +853,15 @@ impl<'a> PianoRollWidget<'a> {
             if let (Some(pos), Some(DragMode::SelectingTime { start_beat, .. })) =
                 (ruler_pointer, self.state.drag)
             {
+                let current_beat = beat_at_ruler_x(pos.x);
+                let range = snapped_range_for_beats(start_beat, current_beat, snap);
+                self.state.ruler_selection = Some(range);
+                self.state.selected_note_ids = note_ids_in_time_range(&self.clip.notes, range);
                 self.state.drag = Some(DragMode::SelectingTime {
                     start_beat,
-                    current_beat: beat_at_ruler_x(pos.x),
+                    current_beat,
                 });
+                ui.ctx().request_repaint();
             }
         }
         if ruler_response.drag_stopped_by(egui::PointerButton::Primary) {
@@ -832,8 +870,9 @@ impl<'a> PianoRollWidget<'a> {
                 current_beat,
             }) = self.state.drag.take()
             {
-                self.state.ruler_selection =
-                    Some(snapped_range_for_beats(start_beat, current_beat, snap));
+                let range = snapped_range_for_beats(start_beat, current_beat, snap);
+                self.state.ruler_selection = Some(range);
+                self.state.selected_note_ids = note_ids_in_time_range(&self.clip.notes, range);
                 self.state.move_origins.clear();
             }
         }
@@ -911,8 +950,8 @@ impl<'a> PianoRollWidget<'a> {
             Stroke::new(1.0, Color32::from_rgb(50, 55, 65)),
         );
 
-        let shortcuts_active =
-            canvas_hovered || ruler_response.hovered() || ruler_response.has_focus();
+        let shortcuts_active = !ui.ctx().egui_wants_keyboard_input()
+            && (canvas_hovered || ruler_response.hovered() || ruler_response.has_focus());
         if shortcuts_active {
             let (copy, paste, duplicate) = ui.ctx().input(|input| {
                 let control = input.modifiers.ctrl || input.modifiers.command;
@@ -1035,6 +1074,14 @@ fn make_clipboard(notes: &[MidiNote], selected_ids: &HashSet<u64>) -> Option<Not
         .filter(|note| selected_ids.contains(&note.id))
         .collect();
     make_clipboard_from_notes(selected, None)
+}
+
+fn note_ids_in_time_range(notes: &[MidiNote], (start_beat, end_beat): (f64, f64)) -> HashSet<u64> {
+    notes
+        .iter()
+        .filter(|note| note.start_beat < end_beat && note.end_beat() > start_beat)
+        .map(|note| note.id)
+        .collect()
 }
 
 fn make_range_clipboard(
@@ -1243,6 +1290,24 @@ mod tests {
     }
 
     #[test]
+    fn select_all_and_delete_only_selected_notes() {
+        let mut clip = MidiClip::new("Notes", 4.0);
+        let first = clip.add_note(60, 0.0, 0.5, 90);
+        let selected = clip.add_note(64, 1.0, 0.5, 100);
+        let mut state = PianoRollState::default();
+
+        state.select_all_notes(&clip);
+        assert_eq!(state.selected_note_ids.len(), 2);
+        state.selected_note_ids = HashSet::from([selected]);
+
+        assert!(state.delete_selected_notes(&mut clip));
+        assert_eq!(clip.notes.len(), 1);
+        assert_eq!(clip.notes[0].id, first);
+        assert!(state.selected_note_ids.is_empty());
+        assert!(!state.delete_selected_notes(&mut clip));
+    }
+
+    #[test]
     fn moving_selected_notes_preserves_their_relative_positions() {
         let mut clip = MidiClip::new("Move group", 4.0);
         let first = clip.add_note(60, 0.5, 0.25, 100);
@@ -1273,6 +1338,27 @@ mod tests {
         assert_eq!(snapped_range_for_beats(1.5, 1.75, 0.25), (1.5, 1.75));
         assert_eq!(snapped_range_for_beats(1.75, 1.5, 0.125), (1.5, 1.75));
         assert_eq!(snapped_range_for_beats(0.0, 0.0, 0.5), (0.0, 0.5));
+    }
+
+    #[test]
+    fn ruler_note_selection_updates_incrementally_and_includes_intersections() {
+        let mut clip = MidiClip::new("Ruler selection", 8.0);
+        let crossing = clip.add_note(60, 0.25, 1.5, 90);
+        let next = clip.add_note(64, 2.0, 0.5, 100);
+        let later = clip.add_note(67, 4.0, 0.5, 110);
+
+        assert_eq!(
+            note_ids_in_time_range(&clip.notes, (1.0, 1.5)),
+            HashSet::from([crossing])
+        );
+        assert_eq!(
+            note_ids_in_time_range(&clip.notes, (1.0, 2.5)),
+            HashSet::from([crossing, next])
+        );
+        assert_eq!(
+            note_ids_in_time_range(&clip.notes, (1.0, 4.5)),
+            HashSet::from([crossing, next, later])
+        );
     }
 
     #[test]

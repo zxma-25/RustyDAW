@@ -2453,7 +2453,9 @@ impl eframe::App for DawApp {
             return;
         }
         let shortcuts = if ui.ctx().egui_wants_keyboard_input() {
-            (false, false, false, false, false, false, false, false)
+            (
+                false, false, false, false, false, false, false, false, false, false, false,
+            )
         } else {
             ui.ctx().input(|input| {
                 (
@@ -2469,9 +2471,52 @@ impl eframe::App for DawApp {
                     input.key_pressed(egui::Key::F7),
                     input.key_pressed(egui::Key::F9),
                     input.key_pressed(egui::Key::F6),
+                    input.modifiers.command && input.key_pressed(egui::Key::A),
+                    input.key_pressed(egui::Key::Delete)
+                        || input.key_pressed(egui::Key::Backspace),
+                    input.key_pressed(egui::Key::Escape),
                 )
             })
         };
+        if shortcuts.8 {
+            match self.active_view {
+                ActiveView::Arrangement => {
+                    self.arrangement_state
+                        .select_all_clips(&self.arrangement);
+                }
+                ActiveView::PianoRoll => {
+                    self.piano_roll_state
+                        .select_all_notes(&self.active_midi_clip);
+                }
+                _ => {}
+            }
+        }
+        if shortcuts.9 {
+            match self.active_view {
+                ActiveView::Arrangement
+                    if self
+                        .arrangement_state
+                        .delete_selected_clips(&mut self.arrangement) =>
+                {
+                    self.sync_arrangement_with_engine();
+                }
+                ActiveView::PianoRoll
+                    if self
+                        .piano_roll_state
+                        .delete_selected_notes(&mut self.active_midi_clip) =>
+                {
+                    self.commit_active_midi_clip();
+                }
+                _ => {}
+            }
+        }
+        if shortcuts.10 {
+            match self.active_view {
+                ActiveView::Arrangement => self.arrangement_state.clear_selection(),
+                ActiveView::PianoRoll => self.piano_roll_state.clear_selection(),
+                _ => {}
+            }
+        }
         if shortcuts.0 {
             self.open_project_dialog(frame);
         }
@@ -3504,6 +3549,9 @@ impl eframe::App for DawApp {
                                 egui::RichText::new("🎼 Playlist")
                                     .size(18.0)
                                     .color(text_primary),
+                            )
+                            .on_hover_text(
+                                "Ctrl/Cmd+A select all clips · Del/Backspace delete · Esc clear selection",
                             );
                             ui.separator();
 
@@ -3642,9 +3690,9 @@ impl eframe::App for DawApp {
                                     let selected_count =
                                         self.arrangement_state.selected_clip_ids.len();
                                     let delete_label = if selected_count > 1 {
-                                        format!("🗑 Delete Clips ({selected_count})")
+                                        format!("🗑 Delete Clips ({selected_count}) [Del]")
                                     } else {
-                                        "🗑 Delete Clip".to_string()
+                                        "🗑 Delete Clip [Del]".to_string()
                                     };
                                     let duplicate_label = if selected_count > 1 {
                                         format!("⎘ Duplicate Clips ({selected_count})")
@@ -6142,7 +6190,7 @@ impl eframe::App for DawApp {
                         ui.separator();
                         ui.label(
                             egui::RichText::new(
-                                "Double-click to add · drag to select · Ctrl+Scroll zoom · Ctrl+C/V copy/paste · Ctrl+B duplicate bar",
+                                "Double-click to add · drag to select · Ctrl/Cmd+A select all · Del delete · Esc clear · Ctrl+Scroll zoom · Ctrl+C/V copy/paste · Ctrl+B duplicate bar",
                             )
                             .small()
                             .color(egui::Color32::from_rgb(130, 155, 175)),

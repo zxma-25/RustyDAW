@@ -90,6 +90,24 @@ impl ArrangementState {
         }
     }
 
+    pub fn select_all_clips(&mut self, arrangement: &Arrangement) {
+        self.set_selected_clips(arrangement.clips.iter().map(|clip| clip.id));
+    }
+
+    pub fn delete_selected_clips(&mut self, arrangement: &mut Arrangement) -> bool {
+        let selected = arrangement
+            .clips
+            .iter()
+            .filter(|clip| self.selected_clip_ids.contains(&clip.id))
+            .map(|clip| clip.id)
+            .collect::<Vec<_>>();
+        for clip_id in &selected {
+            arrangement.remove_clip(*clip_id);
+        }
+        self.clear_selection();
+        !selected.is_empty()
+    }
+
     pub fn clear_selection(&mut self) {
         self.selected_clip_id = None;
         self.selected_clip_ids.clear();
@@ -213,11 +231,13 @@ impl<'a> ArrangementWidget<'a> {
                             click_beat: press_beat,
                         });
                     } else {
-                        self.state.ruler_selection = Some(snapped_range_for_beats(
+                        let range = snapped_range_for_beats(
                             press_beat,
                             press_beat,
                             self.state.snap_grid,
-                        ));
+                        );
+                        self.state.ruler_selection = Some(range);
+                        self.select_clips_in_time_range(range);
                         self.state.drag = Some(ArrangementDragMode::SelectingTime {
                             start_beat: press_beat,
                             current_beat: press_beat,
@@ -448,6 +468,17 @@ impl<'a> ArrangementWidget<'a> {
             }
         }
 
+        if response.drag_stopped()
+            && let Some(ArrangementDragMode::SelectingTime {
+                start_beat,
+                current_beat,
+            }) = self.state.drag
+        {
+            let end_beat = current_mouse_beat.unwrap_or(current_beat);
+            let range = snapped_range_for_beats(start_beat, end_beat, self.state.snap_grid);
+            self.state.ruler_selection = Some(range);
+            self.select_clips_in_time_range(range);
+        }
         if response.drag_stopped() {
             self.state.drag = None;
             self.state.move_origins.clear();
@@ -1175,6 +1206,38 @@ mod tests {
     }
 
     #[test]
+    fn select_all_and_delete_only_selected_clips() {
+        let mut arrangement = Arrangement::new(4);
+        arrangement.add_clip(ArrangementClip::new_midi(
+            1,
+            "First",
+            0,
+            0.0,
+            MidiClip::new("First", 1.0),
+            (0, 0, 0),
+        ));
+        let selected_id = arrangement.add_clip(ArrangementClip::new_midi(
+            2,
+            "Selected",
+            0,
+            2.0,
+            MidiClip::new("Selected", 1.0),
+            (0, 0, 0),
+        ));
+
+        let mut state = ArrangementState::default();
+        state.select_all_clips(&arrangement);
+        assert_eq!(state.selected_clip_ids.len(), 2);
+        state.set_selected_clips([selected_id]);
+
+        assert!(state.delete_selected_clips(&mut arrangement));
+        assert_eq!(arrangement.clips.len(), 1);
+        assert_eq!(arrangement.clips[0].name, "First");
+        assert!(state.selected_clip_ids.is_empty());
+        assert_eq!(state.selected_clip_id, None);
+    }
+
+    #[test]
     fn time_range_selects_clips_that_overlap_across_lanes() {
         let clips = vec![
             ArrangementClip::new_pattern_clip(1, 1, "Pattern", 0, 0.0, 4.0, (0, 0, 0)),
@@ -1184,5 +1247,24 @@ mod tests {
 
         assert_eq!(clip_ids_in_time_range(&clips, (3.5, 4.5)), vec![1, 2]);
         assert!(clip_ids_in_time_range(&clips, (12.0, 16.0)).is_empty());
+    }
+
+    #[test]
+    fn ruler_range_selection_updates_as_the_drag_expands() {
+        let clips = vec![
+            ArrangementClip::new_midi(1, "First", 0, 0.0, MidiClip::new("First", 1.0), (0, 0, 0)),
+            ArrangementClip::new_midi(2, "Second", 1, 2.0, MidiClip::new("Second", 1.0), (0, 0, 0)),
+            ArrangementClip::new_midi(3, "Third", 2, 4.0, MidiClip::new("Third", 1.0), (0, 0, 0)),
+        ];
+
+        let mut state = ArrangementState::default();
+        for (range, expected) in [
+            ((0.0, 1.5), HashSet::from([1])),
+            ((0.0, 3.0), HashSet::from([1, 2])),
+            ((0.0, 5.0), HashSet::from([1, 2, 3])),
+        ] {
+            state.set_selected_clips(clip_ids_in_time_range(&clips, range));
+            assert_eq!(state.selected_clip_ids, expected);
+        }
     }
 }
