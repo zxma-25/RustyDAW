@@ -264,9 +264,9 @@ fn render_drumkit_folder_contents(
                     "Click to preview · double-click to load · drag into the Playlist or Pattern editor.",
                 );
 
-                if response.inner.double_clicked() {
+                if response.response.double_clicked() {
                     *audio_file_to_load = Some(path.clone());
-                } else if response.inner.clicked() {
+                } else if response.response.clicked() {
                     *audio_file_to_preview = Some(path.clone());
                 }
             }
