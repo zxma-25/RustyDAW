@@ -20,7 +20,7 @@ fn main() -> eframe::Result<()> {
             .with_resizable(true)
             .with_title(app_title)
             .with_decorations(false)
-            .with_transparent(true)
+            .with_transparent(!cfg!(target_os = "windows"))
             .with_icon(generate_oxide_icon_data()),
         ..Default::default()
     };
