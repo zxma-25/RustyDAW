@@ -12,10 +12,13 @@ const RELEASE_DOWNLOADS: &str =
     "https://github.com/zxma-25/RustyDAW/releases/download/";
 const RELEASE_PAGE: &str =
     "https://github.com/zxma-25/RustyDAW/releases/";
+const RELEASE_EXPANDED_ASSETS: &str =
+    "https://github.com/zxma-25/RustyDAW/releases/expanded_assets/";
 const RELEASE_LATEST_PAGE: &str =
     "https://github.com/zxma-25/RustyDAW/releases/latest";
 const RELEASE_TAG_PREFIX: &str =
     "https://github.com/zxma-25/RustyDAW/releases/tag/";
+const MAX_RELEASE_ASSET_PAGE_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ReleaseAsset {
@@ -84,7 +87,75 @@ fn check_for_update_via_redirect() -> Result<Option<UpdateRelease>, String> {
     let location = response
         .header("Location")
         .ok_or_else(|| "GitHub API rate limit reached and no release redirect was found.".to_string())?;
-    parse_release_redirect_url(location)
+    let Some(mut release) = parse_release_redirect_url(location)? else {
+        return Ok(None);
+    };
+    let tag = release
+        .page_url
+        .strip_prefix(RELEASE_TAG_PREFIX)
+        .ok_or_else(|| "GitHub release redirect URL was invalid.".to_string())?;
+    release.asset = fetch_release_asset(tag).map_err(|error| {
+        format!("GitHub API rate limit reached and release assets could not be loaded: {error}")
+    })?;
+    Ok(Some(release))
+}
+
+fn fetch_release_asset(tag: &str) -> Result<Option<ReleaseAsset>, String> {
+    let Some(asset_name) = update_asset_name() else {
+        return Ok(None);
+    };
+    let response = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(8))
+        .build()
+        .get(&format!("{RELEASE_EXPANDED_ASSETS}{tag}"))
+        .set("User-Agent", "Oxide-DAW")
+        .call()
+        .map_err(|error| format!("Could not retrieve the release asset list: {error}"))?;
+
+    let mut html = String::new();
+    response
+        .into_reader()
+        .take(MAX_RELEASE_ASSET_PAGE_BYTES + 1)
+        .read_to_string(&mut html)
+        .map_err(|error| format!("Could not read the release asset list: {error}"))?;
+    if html.len() as u64 > MAX_RELEASE_ASSET_PAGE_BYTES {
+        return Err("The release asset list was unexpectedly large.".to_string());
+    }
+
+    Ok(parse_release_asset_html(&html, tag, asset_name))
+}
+
+fn parse_release_asset_html(
+    html: &str,
+    tag: &str,
+    asset_name: &str,
+) -> Option<ReleaseAsset> {
+    let expected_path =
+        format!("/zxma-25/RustyDAW/releases/download/{tag}/{asset_name}");
+    for row in html.split("<li").skip(1) {
+        let row = row.split("</li>").next()?;
+        if !row.contains(&format!("href=\"{expected_path}\""))
+            && !row.contains(&format!("href=\"https://github.com{expected_path}\""))
+        {
+            continue;
+        }
+
+        let digest = row
+            .split_once("sha256:")?
+            .1
+            .split(['<', '"', ' '])
+            .next()?;
+        if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        return Some(ReleaseAsset {
+            name: asset_name.to_string(),
+            url: format!("{RELEASE_DOWNLOADS}{tag}/{asset_name}"),
+            sha256: digest.to_ascii_lowercase(),
+        });
+    }
+    None
 }
 
 pub(crate) fn parse_release_redirect_url(location: &str) -> Result<Option<UpdateRelease>, String> {
@@ -366,6 +437,48 @@ mod tests {
             }]
         });
         assert!(select_update_asset(&missing_digest).is_none());
+    }
+
+    #[test]
+    fn expanded_release_assets_restore_verified_update_downloads() {
+        let digest = "a".repeat(64);
+        let html = format!(
+            r#"<ul><li><a href="/zxma-25/RustyDAW/releases/download/v1.2.3/oxide-linux-x86_64">asset</a><span>sha256:{digest}</span></li></ul>"#
+        );
+        let asset = super::parse_release_asset_html(
+            &html,
+            "v1.2.3",
+            "oxide-linux-x86_64",
+        )
+        .expect("matching release asset should be parsed");
+        assert_eq!(asset.name, "oxide-linux-x86_64");
+        assert_eq!(asset.sha256, digest);
+        assert_eq!(
+            asset.url,
+            "https://github.com/zxma-25/RustyDAW/releases/download/v1.2.3/oxide-linux-x86_64"
+        );
+    }
+
+    #[test]
+    fn expanded_release_assets_reject_untrusted_links_and_bad_digests() {
+        let digest = "b".repeat(64);
+        let wrong_asset = format!(
+            r#"<li><a href="/attacker/RustyDAW/releases/download/v1.2.3/oxide-linux-x86_64">asset</a><span>sha256:{digest}</span></li>"#
+        );
+        assert!(super::parse_release_asset_html(
+            &wrong_asset,
+            "v1.2.3",
+            "oxide-linux-x86_64"
+        )
+        .is_none());
+
+        let invalid_digest = r#"<li><a href="/zxma-25/RustyDAW/releases/download/v1.2.3/oxide-linux-x86_64">asset</a><span>sha256:not-a-digest</span></li>"#;
+        assert!(super::parse_release_asset_html(
+            invalid_digest,
+            "v1.2.3",
+            "oxide-linux-x86_64"
+        )
+        .is_none());
     }
 
     #[test]
