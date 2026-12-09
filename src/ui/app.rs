@@ -183,6 +183,7 @@ fn render_drumkit_folder_contents(
     icons: &IconSet,
     folder_path: &std::path::Path,
     depth: usize,
+    audio_file_to_preview: &mut Option<PathBuf>,
     audio_file_to_load: &mut Option<PathBuf>,
 ) {
     const MAX_DRUMKIT_DEPTH: usize = 16;
@@ -237,6 +238,7 @@ fn render_drumkit_folder_contents(
                         icons,
                         &subfolder,
                         depth + 1,
+                        audio_file_to_preview,
                         audio_file_to_load,
                     );
                 });
@@ -259,11 +261,13 @@ fn render_drumkit_folder_contents(
                     payload,
                     IconName::Audio,
                     name,
-                    "Click to load; drag into the Playlist or Pattern editor.",
+                    "Click to preview · double-click to load · drag into the Playlist or Pattern editor.",
                 );
 
-                if response.inner.clicked() {
-                    *audio_file_to_load = Some(path);
+                if response.inner.double_clicked() {
+                    *audio_file_to_load = Some(path.clone());
+                } else if response.inner.clicked() {
+                    *audio_file_to_preview = Some(path.clone());
                 }
             }
         }
@@ -354,8 +358,9 @@ fn sampler_wave_screen(
     ui: &mut egui::Ui,
     sample: Option<&InstrumentSample>,
     accent: egui::Color32,
+    height: f32,
 ) {
-    let size = egui::vec2(ui.available_width().clamp(220.0, 620.0), 132.0);
+    let size = egui::vec2(ui.available_width().clamp(220.0, 620.0), height);
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let painter = ui.painter_at(rect);
     let screen = egui::Color32::from_rgb(12, 17, 24);
@@ -526,6 +531,10 @@ pub struct DawApp {
     instrument_samples: Vec<InstrumentSample>,
     next_instrument_sample_id: u64,
     instrument_sample_path_input: String,
+    sample_preview_path: Option<PathBuf>,
+    sample_preview_clip: Option<AudioClip>,
+    sample_preview_load_rx: Option<Receiver<Result<AudioClip, String>>>,
+    sample_preview_error: Option<String>,
     effect_picker_target: Option<usize>,
     effect_picker_selection: EffectPluginKind,
     effect_editor_target: Option<(usize, EffectPluginKind)>,
@@ -665,6 +674,10 @@ impl DawApp {
             instrument_samples: Vec::new(),
             next_instrument_sample_id: 1,
             instrument_sample_path_input: String::new(),
+            sample_preview_path: None,
+            sample_preview_clip: None,
+            sample_preview_load_rx: None,
+            sample_preview_error: None,
             effect_picker_target: None,
             effect_picker_selection: EffectPluginKind::OxideLimiter,
             effect_editor_target: None,
@@ -1454,6 +1467,7 @@ impl DawApp {
     }
 
     fn load_audio_from_path(&mut self, path: PathBuf) {
+        self.send_command(AudioCommand::StopSamplePreview);
         match AudioClip::from_audio_file(&path) {
             Ok(clip) => {
                 self.mark_project_modified();
@@ -1473,6 +1487,34 @@ impl DawApp {
         }
     }
 
+    fn preview_sample_from_path(&mut self, path: PathBuf, ctx: egui::Context) {
+        self.send_command(AudioCommand::StopSamplePreview);
+        self.sample_preview_path = Some(path.clone());
+        self.sample_preview_clip = None;
+        self.sample_preview_error = None;
+        let (tx, rx) = channel();
+        self.sample_preview_load_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = load_instrument_audio(&path);
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn play_sample_preview(&mut self) {
+        if let Some(clip) = &self.sample_preview_clip {
+            self.send_command(AudioCommand::PreviewSample {
+                samples: Arc::clone(&clip.samples),
+                sample_rate: clip.sample_rate,
+                frames: clip.frames,
+            });
+        }
+    }
+
+    fn stop_sample_preview(&mut self) {
+        self.send_command(AudioCommand::StopSamplePreview);
+    }
+
     fn attach_instrument_sample(
         &mut self,
         pattern_id: u64,
@@ -1480,6 +1522,7 @@ impl DawApp {
         path: PathBuf,
         clip: AudioClip,
     ) {
+        self.stop_sample_preview();
         let Some(part) = self
             .patterns
             .iter_mut()
@@ -1580,6 +1623,7 @@ impl DawApp {
             || self.midi_import_rx.is_some()
             || self.midi_export_rx.is_some()
             || self.instrument_sample_load_rx.is_some()
+            || self.sample_preview_load_rx.is_some()
             || self.project_open_rx.is_some()
             || self.project_save_rx.is_some()
             || self.export_wav_rx.is_some()
@@ -2122,6 +2166,26 @@ impl DawApp {
             }
         }
 
+        if let Some(rx) = &self.sample_preview_load_rx {
+            match rx.try_recv() {
+                Ok(Ok(clip)) => {
+                    self.sample_preview_load_rx = None;
+                    self.sample_preview_clip = Some(clip);
+                    self.play_sample_preview();
+                }
+                Ok(Err(error)) => {
+                    self.sample_preview_load_rx = None;
+                    self.sample_preview_error = Some(format!("Could not preview sample: {error}"));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.sample_preview_load_rx = None;
+                    self.sample_preview_error =
+                        Some("Sample preview loading stopped unexpectedly.".to_string());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
         if let Some(rx) = &self.midi_import_rx {
             match rx.try_recv() {
                 Ok(result) => {
@@ -2605,7 +2669,12 @@ impl eframe::App for DawApp {
             }
         }
 
-        if self.playing || self.meter_l > 0.001 || self.meter_r > 0.001 {
+        if self.playing
+            || self.telemetry.sample_preview_playing
+            || self.sample_preview_load_rx.is_some()
+            || self.meter_l > 0.001
+            || self.meter_r > 0.001
+        {
             ui.ctx().request_repaint();
         }
 
@@ -2910,7 +2979,7 @@ impl eframe::App for DawApp {
                                 .show(ui, |ui| {
                                     // Collect folders to remove to avoid borrow issues
                                     let mut folder_to_remove: Option<usize> = None;
-                                    // Collect audio file to load on click
+                                    let mut audio_file_to_preview: Option<PathBuf> = None;
                                     let mut audio_file_to_load: Option<PathBuf> = None;
                                     
                                     for (folder_idx, folder_path) in self.settings.drumkit_custom_paths.iter().enumerate() {
@@ -2962,6 +3031,7 @@ impl eframe::App for DawApp {
                                                     &self.icons,
                                                     folder_path,
                                                     0,
+                                                    &mut audio_file_to_preview,
                                                     &mut audio_file_to_load,
                                                 );
                                             });
@@ -2975,7 +3045,10 @@ impl eframe::App for DawApp {
                                         self.persist_settings();
                                     }
                                     
-                                    // Load audio file if clicked (after loop to avoid borrow issues)
+                                    if let Some(path) = audio_file_to_preview {
+                                        self.preview_sample_from_path(path, ui.ctx().clone());
+                                    }
+
                                     if let Some(path) = audio_file_to_load {
                                         self.load_audio_from_path(path);
                                     }
@@ -3104,6 +3177,80 @@ impl eframe::App for DawApp {
                     {
                         self.sidebar_open = true;
                     }
+                });
+        }
+
+        if self.sample_preview_path.is_some() {
+            let preview_sample = self.sample_preview_clip.as_ref().map(|clip| InstrumentSample {
+                id: 0,
+                name: clip.name.clone(),
+                sample_rate: clip.sample_rate,
+                samples: Arc::clone(&clip.samples),
+            });
+            let preview_name = self
+                .sample_preview_path
+                .as_ref()
+                .and_then(|path| path.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Audio sample".to_string());
+
+            egui::Panel::bottom("sample_preview_panel")
+                .frame(
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgb(24, 28, 34))
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgb(45, 58, 68),
+                        ))
+                        .inner_margin(egui::Margin::symmetric(10, 6)),
+                )
+                .exact_size(132.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("SAMPLE PREVIEW")
+                                .small()
+                                .strong()
+                                .color(egui::Color32::from_rgb(125, 160, 180)),
+                        );
+                        ui.label(
+                            egui::RichText::new(preview_name)
+                                .small()
+                                .color(egui::Color32::from_rgb(215, 225, 235)),
+                        );
+                        if self.sample_preview_load_rx.is_some() {
+                            ui.spinner();
+                        }
+                        if self.telemetry.sample_preview_playing {
+                            if ui.button("■ Stop").clicked() {
+                                self.stop_sample_preview();
+                            }
+                        } else if ui
+                            .add_enabled(
+                                self.sample_preview_clip.is_some(),
+                                egui::Button::new("▶ Preview"),
+                            )
+                            .clicked()
+                        {
+                            self.play_sample_preview();
+                        }
+                        if ui.small_button("×").on_hover_text("Close sample preview").clicked() {
+                            self.stop_sample_preview();
+                            self.sample_preview_path = None;
+                            self.sample_preview_clip = None;
+                            self.sample_preview_load_rx = None;
+                            self.sample_preview_error = None;
+                        }
+                    });
+                    if let Some(error) = &self.sample_preview_error {
+                        ui.colored_label(egui::Color32::LIGHT_RED, error);
+                    }
+                    sampler_wave_screen(
+                        ui,
+                        preview_sample.as_ref(),
+                        egui::Color32::from_rgb(0, 215, 230),
+                        72.0,
+                    );
                 });
         }
 
@@ -5544,73 +5691,100 @@ impl eframe::App for DawApp {
                                         self.instrument_samples
                                             .iter()
                                             .find(|sample| sample.id == sample_id)
+                                            .cloned()
                                     });
                                 let accent = egui::Color32::from_rgb(0, 215, 230);
-                                egui::Frame::group(ui.style())
-                                    .fill(egui::Color32::from_rgb(20, 25, 32))
-                                    .stroke(egui::Stroke::new(
-                                        1.0,
-                                        egui::Color32::from_rgb(38, 67, 78),
-                                    ))
-                                    .inner_margin(egui::Margin::same(12))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.heading(
-                                                egui::RichText::new("AUDIO SAMPLER")
-                                                    .strong()
-                                                    .color(accent),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new("PITCH-TRACKING VOICE")
-                                                    .small()
-                                                    .color(egui::Color32::from_rgb(130, 155, 170)),
-                                            );
-                                        });
-                                        ui.label(
-                                            egui::RichText::new(
-                                                "Load a sound, then play it across your MIDI keyboard.",
-                                            )
-                                            .small()
-                                            .color(egui::Color32::from_rgb(170, 185, 200)),
-                                        );
-                                        ui.add_space(10.0);
-                                        sampler_wave_screen(ui, sample, accent);
-                                        ui.add_space(10.0);
-                                        ui.horizontal_wrapped(|ui| {
-                                            if ui
-                                                .add_enabled(
-                                                    self.instrument_sample_load_rx.is_none(),
-                                                    egui::Button::new("＋  Choose Audio")
-                                                        .fill(egui::Color32::from_rgb(0, 105, 120)),
-                                                )
-                                                .clicked()
-                                            {
-                                                choose_sample = true;
-                                            }
-                                            if ui.button("Load Path").clicked() {
-                                                load_sample = true;
-                                            }
-                                            if let Some(sample) = sample {
+                                let drop_frame = egui::Frame::new()
+                                    .fill(egui::Color32::TRANSPARENT)
+                                    .stroke(egui::Stroke::NONE);
+                                let (_, dropped_payload) =
+                                    ui.dnd_drop_zone::<SidebarDragPayload, _>(drop_frame, |ui| {
+                                        egui::Frame::group(ui.style())
+                                            .fill(egui::Color32::from_rgb(20, 25, 32))
+                                            .stroke(egui::Stroke::new(
+                                                1.0,
+                                                egui::Color32::from_rgb(38, 67, 78),
+                                            ))
+                                            .inner_margin(egui::Margin::same(12))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.heading(
+                                                        egui::RichText::new("AUDIO SAMPLER")
+                                                            .strong()
+                                                            .color(accent),
+                                                    );
+                                                    ui.label(
+                                                        egui::RichText::new(
+                                                            "PITCH-TRACKING VOICE",
+                                                        )
+                                                        .small()
+                                                        .color(egui::Color32::from_rgb(
+                                                            130, 155, 170,
+                                                        )),
+                                                    );
+                                                });
                                                 ui.label(
-                                                    egui::RichText::new(&sample.name)
-                                                        .strong()
-                                                        .color(egui::Color32::from_rgb(220, 230, 240)),
+                                                    egui::RichText::new(
+                                                        "Drop a sample here or load one, then play it across your MIDI keyboard.",
+                                                    )
+                                                    .small()
+                                                    .color(egui::Color32::from_rgb(170, 185, 200)),
                                                 );
-                                            } else {
-                                                ui.colored_label(
-                                                    egui::Color32::from_rgb(255, 185, 45),
-                                                    "No sample loaded",
+                                                ui.add_space(10.0);
+                                                sampler_wave_screen(
+                                                    ui,
+                                                    sample.as_ref(),
+                                                    accent,
+                                                    132.0,
                                                 );
-                                            }
-                                        });
-                                        ui.add(
-                                            egui::TextEdit::singleline(
-                                                &mut self.instrument_sample_path_input,
-                                            )
-                                            .desired_width(ui.available_width())
-                                            .hint_text("Sample path · WAV or MP3"),
-                                        );
+                                                ui.add_space(10.0);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    if ui
+                                                        .add_enabled(
+                                                            self.instrument_sample_load_rx.is_none(),
+                                                            egui::Button::new("＋  Choose Audio")
+                                                                .fill(egui::Color32::from_rgb(
+                                                                    0, 105, 120,
+                                                                )),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        choose_sample = true;
+                                                    }
+                                                    if ui.button("Load Path").clicked() {
+                                                        load_sample = true;
+                                                    }
+                                                    if let Some(sample) = sample.as_ref() {
+                                                        ui.label(
+                                                            egui::RichText::new(&sample.name)
+                                                                .strong()
+                                                                .color(egui::Color32::from_rgb(
+                                                                    220, 230, 240,
+                                                                )),
+                                                        );
+                                                    } else {
+                                                        ui.colored_label(
+                                                            egui::Color32::from_rgb(255, 185, 45),
+                                                            "No sample loaded",
+                                                        );
+                                                    }
+                                                });
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.instrument_sample_path_input,
+                                                    )
+                                                    .desired_width(ui.available_width())
+                                                    .hint_text("Sample path · WAV or MP3"),
+                                                );
+                                            });
                                     });
+                                if let Some(SidebarDragPayload::AudioSample { path, .. }) =
+                                    dropped_payload.as_deref()
+                                {
+                                    self.instrument_sample_path_input =
+                                        path.to_string_lossy().to_string();
+                                    self.load_instrument_sample_from_path(pattern_id, part_idx);
+                                }
 
                                 ui.add_space(8.0);
                                 ui.columns(2, |columns| {

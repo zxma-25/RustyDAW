@@ -17,6 +17,13 @@ struct PendingExternalNoteOff {
     end_beat: f64,
 }
 
+struct SamplePreview {
+    samples: Arc<[f32]>,
+    sample_rate: u32,
+    frames: usize,
+    position: f64,
+}
+
 /// Internal state running on the hard real-time audio thread.
 /// Guaranteed NO heap allocations, NO locks, and NO syscalls.
 pub struct AudioProcessor {
@@ -36,6 +43,7 @@ pub struct AudioProcessor {
     clip_frames: usize,
     playhead_frame: usize,
     is_looping: bool,
+    sample_preview: Option<SamplePreview>,
 
     // Musical Transport & Clock
     clock: TransportClock,
@@ -108,6 +116,7 @@ impl AudioProcessor {
             clip_frames: 0,
             playhead_frame: 0,
             is_looping: true,
+            sample_preview: None,
 
             clock,
             prev_beat_index: usize::MAX,
@@ -165,6 +174,54 @@ impl AudioProcessor {
 
     pub fn set_plugin_manager(&mut self, manager: ExternalPluginManager) {
         self.plugin_manager = Some(manager);
+    }
+
+    fn stop_sample_preview(&mut self) {
+        if let Some(preview) = self.sample_preview.take() {
+            let _ = self.disposal_producer.push(preview.samples);
+        }
+    }
+
+    fn mix_sample_preview(&mut self, output: &mut [f32]) -> (f32, f32) {
+        let Some(preview) = &mut self.sample_preview else {
+            return (0.0, 0.0);
+        };
+        let mut peak_l = 0.0f32;
+        let mut peak_r = 0.0f32;
+        let step = preview.sample_rate as f64 / f64::from(self.sample_rate.max(1.0));
+
+        for frame in output.chunks_exact_mut(self.channels) {
+            if preview.position >= preview.frames as f64 {
+                break;
+            }
+            let source_frame = preview.position.floor() as usize;
+            let next_frame = (source_frame + 1).min(preview.frames - 1);
+            let fraction = (preview.position - source_frame as f64) as f32;
+            let left_offset = source_frame * 2;
+            let next_offset = next_frame * 2;
+            let left = preview.samples[left_offset]
+                + (preview.samples[next_offset] - preview.samples[left_offset]) * fraction;
+            let right = preview.samples[left_offset + 1]
+                + (preview.samples[next_offset + 1] - preview.samples[left_offset + 1]) * fraction;
+
+            if frame.len() == 1 {
+                let mono = (left + right) * 0.5;
+                frame[0] = (frame[0] + mono).clamp(-1.0, 1.0);
+                peak_l = peak_l.max(frame[0].abs());
+                peak_r = peak_r.max(frame[0].abs());
+            } else {
+                frame[0] = (frame[0] + left).clamp(-1.0, 1.0);
+                frame[1] = (frame[1] + right).clamp(-1.0, 1.0);
+                peak_l = peak_l.max(frame[0].abs());
+                peak_r = peak_r.max(frame[1].abs());
+            }
+            preview.position += step;
+        }
+
+        if preview.position >= preview.frames as f64 {
+            self.stop_sample_preview();
+        }
+        (peak_l, peak_r)
     }
 
     #[inline]
@@ -462,6 +519,23 @@ impl AudioProcessor {
                     self.clip_frames = 0;
                     self.playhead_frame = 0;
                 }
+                AudioCommand::PreviewSample {
+                    samples,
+                    sample_rate,
+                    frames,
+                } => {
+                    self.stop_sample_preview();
+                    let frames = frames.min(samples.len() / 2);
+                    if sample_rate > 0 && frames > 0 {
+                        self.sample_preview = Some(SamplePreview {
+                            samples,
+                            sample_rate,
+                            frames,
+                            position: 0.0,
+                        });
+                    }
+                }
+                AudioCommand::StopSamplePreview => self.stop_sample_preview(),
                 // Track Mixer Controls
                 AudioCommand::SetTrackVolume { track_idx, volume } => {
                     if track_idx < MAX_TRACKS {
@@ -829,6 +903,10 @@ impl AudioProcessor {
             }
         }
 
+        let (preview_peak_l, preview_peak_r) = self.mix_sample_preview(output);
+        peak_l = peak_l.max(preview_peak_l);
+        peak_r = peak_r.max(preview_peak_r);
+
         // Compute sample-accurate musical time
         let musical_time = self.clock.frame_to_musical_time(self.playhead_frame);
 
@@ -841,6 +919,7 @@ impl AudioProcessor {
             playhead_frame: self.playhead_frame,
             clip_frames: self.clip_frames,
             is_looping: self.is_looping,
+            sample_preview_playing: self.sample_preview.is_some(),
             bpm: self.clock.bpm,
             bar: musical_time.bar,
             beat: musical_time.beat,
@@ -1185,5 +1264,63 @@ mod tests {
         for &sample in output.iter() {
             assert!(sample.is_finite(), "Audio buffer contained non-finite sample");
         }
+    }
+
+    #[test]
+    fn sample_preview_plays_while_transport_is_stopped_and_can_be_stopped() {
+        let (mut commands, command_consumer) = RingBuffer::<AudioCommand>::new(16);
+        let (telemetry_producer, mut telemetry_consumer) = RingBuffer::<AudioTelemetry>::new(8);
+        let (disposal_producer, _disposal_consumer) = RingBuffer::<Arc<[f32]>>::new(8);
+        let mut processor = AudioProcessor::new(
+            44_100.0,
+            2,
+            command_consumer,
+            telemetry_producer,
+            disposal_producer,
+        );
+        commands
+            .push(AudioCommand::PreviewSample {
+                samples: Arc::from(vec![0.4, -0.2].repeat(4)),
+                sample_rate: 44_100,
+                frames: 4,
+            })
+            .unwrap();
+
+        let mut output = [0.0; 4];
+        processor.process_buffer(&mut output);
+        assert_eq!(output, [0.4, -0.2, 0.4, -0.2]);
+        assert!(telemetry_consumer.pop().unwrap().sample_preview_playing);
+
+        commands.push(AudioCommand::StopSamplePreview).unwrap();
+        output.fill(0.0);
+        processor.process_buffer(&mut output);
+        assert_eq!(output, [0.0; 4]);
+        assert!(!telemetry_consumer.pop().unwrap().sample_preview_playing);
+    }
+
+    #[test]
+    fn sample_preview_stops_after_reaching_the_end() {
+        let (mut commands, command_consumer) = RingBuffer::<AudioCommand>::new(16);
+        let (telemetry_producer, mut telemetry_consumer) = RingBuffer::<AudioTelemetry>::new(8);
+        let (disposal_producer, _disposal_consumer) = RingBuffer::<Arc<[f32]>>::new(8);
+        let mut processor = AudioProcessor::new(
+            44_100.0,
+            2,
+            command_consumer,
+            telemetry_producer,
+            disposal_producer,
+        );
+        commands
+            .push(AudioCommand::PreviewSample {
+                samples: Arc::from(vec![0.4, -0.2]),
+                sample_rate: 44_100,
+                frames: 1,
+            })
+            .unwrap();
+
+        let mut output = [0.0; 2];
+        processor.process_buffer(&mut output);
+        assert_eq!(output, [0.4, -0.2]);
+        assert!(!telemetry_consumer.pop().unwrap().sample_preview_playing);
     }
 }

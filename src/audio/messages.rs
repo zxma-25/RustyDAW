@@ -40,6 +40,12 @@ pub enum AudioCommand {
         frames: usize,
     },
     UnloadClip,
+    PreviewSample {
+        samples: Arc<[f32]>,
+        sample_rate: u32,
+        frames: usize,
+    },
+    StopSamplePreview,
 
     // Multi-Track Mixer
     SetTrackVolume {
@@ -85,6 +91,7 @@ pub struct AudioTelemetry {
     pub playhead_frame: usize,
     pub clip_frames: usize,
     pub is_looping: bool,
+    pub sample_preview_playing: bool,
 
     // Musical Transport Telemetry
     pub bpm: f64,
