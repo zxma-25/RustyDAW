@@ -4451,9 +4451,18 @@ impl eframe::App for DawApp {
                                                     ui.close();
                                                 }
                                             });
-                                        let (preview_rect, _) = ui.allocate_exact_size(
+                                        let (preview_rect, preview_response) = ui.allocate_exact_size(
                                             egui::vec2(180.0, 42.0),
-                                            egui::Sense::hover(),
+                                            egui::Sense::click(),
+                                        );
+                                        if preview_response.double_clicked() {
+                                            self.open_pattern_part_in_piano_roll(
+                                                pattern.id,
+                                                index,
+                                            );
+                                        }
+                                        preview_response.on_hover_text(
+                                            "Double-click to open this MIDI preview in the Piano Roll.",
                                         );
                                         let preview_painter = ui.painter_at(preview_rect);
                                         preview_painter.rect_filled(
