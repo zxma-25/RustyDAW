@@ -10,7 +10,7 @@ pub const MAX_ARRANGEMENT_LANES: usize = 64;
 pub enum ArrangementClipKind {
     Audio,
     Midi,
-    Pattern,
+    PatternClip,
 }
 
 #[allow(dead_code)]
@@ -19,7 +19,7 @@ impl ArrangementClipKind {
         match self {
             ArrangementClipKind::Audio => "AUDIO",
             ArrangementClipKind::Midi => "MIDI",
-            ArrangementClipKind::Pattern => "PATTERN",
+            ArrangementClipKind::PatternClip => "PATTERN CLIP",
         }
     }
 }
@@ -81,7 +81,7 @@ impl SnapGrid {
     }
 }
 
-/// An individual Audio or MIDI clip placed horizontally on an arrangement track lane
+/// An audio, MIDI, or pattern clip placed horizontally on an arrangement lane.
 #[derive(Debug, Clone)]
 pub struct ArrangementClip {
     pub id: u64,
@@ -125,7 +125,7 @@ impl ArrangementClip {
         }
     }
 
-    pub fn new_pattern(
+    pub fn new_pattern_clip(
         id: u64,
         pattern_id: u64,
         name: impl Into<String>,
@@ -141,7 +141,7 @@ impl ArrangementClip {
             mixer_track_idx: 0,
             start_beat: start_beat.max(0.0),
             length_beats: length_beats.max(1.0),
-            kind: ArrangementClipKind::Pattern,
+            kind: ArrangementClipKind::PatternClip,
             midi_clip: None,
             midi_gain: 1.0,
             pattern_id: Some(pattern_id),
@@ -419,7 +419,7 @@ mod tests {
             (240, 140, 40),
         ));
         arrangement.find_clip_mut(audio_id).unwrap().mixer_track_idx = 3;
-        let pattern_id = arrangement.add_clip(ArrangementClip::new_pattern(
+        let pattern_clip_id = arrangement.add_clip(ArrangementClip::new_pattern_clip(
             0,
             1,
             "Pattern",
@@ -431,7 +431,7 @@ mod tests {
 
         assert_eq!(arrangement.find_clip(audio_id).unwrap().lane_idx, 2);
         assert_eq!(arrangement.find_clip(audio_id).unwrap().mixer_track_idx, 3);
-        assert_eq!(arrangement.find_clip(pattern_id).unwrap().lane_idx, 2);
+        assert_eq!(arrangement.find_clip(pattern_clip_id).unwrap().lane_idx, 2);
         assert_eq!(arrangement.lane_count, 5);
     }
 
@@ -453,6 +453,29 @@ mod tests {
         let c2 = arr.find_clip(id2).unwrap();
         assert_eq!(c2.start_beat, 4.0);
         assert_eq!(c2.length_beats, 4.0);
+    }
+
+    #[test]
+    fn duplicating_pattern_clip_preserves_its_source_pattern_reference() {
+        let mut arrangement = Arrangement::new(8);
+        let source_clip_id = arrangement.add_clip(ArrangementClip::new_pattern_clip(
+            0,
+            42,
+            "Verse",
+            1,
+            4.0,
+            8.0,
+            (35, 185, 210),
+        ));
+
+        let duplicate_id = arrangement.duplicate_clip(source_clip_id).unwrap();
+        let original = arrangement.find_clip(source_clip_id).unwrap();
+        let duplicate = arrangement.find_clip(duplicate_id).unwrap();
+
+        assert_ne!(original.id, duplicate.id);
+        assert_eq!(duplicate.kind, ArrangementClipKind::PatternClip);
+        assert_eq!(duplicate.pattern_id, Some(42));
+        assert_eq!(duplicate.start_beat, 12.0);
     }
 
     #[test]

@@ -68,7 +68,7 @@ impl MidiPattern {
         arrangement.total_bars = bars;
         arrangement.loop_enabled = false;
         arrangement.loop_end_bar = bars.saturating_add(1);
-        arrangement.add_clip(ArrangementClip::new_pattern(
+        arrangement.add_clip(ArrangementClip::new_pattern_clip(
             0,
             self.id,
             &self.name,
@@ -80,26 +80,26 @@ impl MidiPattern {
         arrangement
     }
 
-    pub fn add_to_playlist(
+    pub fn place_as_clip(
         &self,
         arrangement: &mut Arrangement,
         start_beat: f64,
         beats_per_bar: u32,
     ) -> Result<u64, String> {
         if !start_beat.is_finite() || start_beat < 0.0 {
-            return Err("Pattern placement must be at a non-negative beat.".into());
+            return Err("Pattern clip must start at a non-negative beat.".into());
         }
-        let pattern_start = start_beat;
-        let clip_id = arrangement.add_clip(ArrangementClip::new_pattern(
+        let clip_start_beat = start_beat;
+        let clip_id = arrangement.add_clip(ArrangementClip::new_pattern_clip(
             0,
             self.id,
             self.name.clone(),
             if arrangement.lane_count > 1 { 1 } else { 0 },
-            pattern_start,
+            clip_start_beat,
             self.length_beats,
             (35, 185, 210),
         ));
-        let end_beat = pattern_start + self.length_beats;
+        let end_beat = clip_start_beat + self.length_beats;
         let bars_needed = (end_beat / beats_per_bar.max(1) as f64).ceil() as usize;
         if bars_needed > arrangement.total_bars {
             arrangement.total_bars = bars_needed;
@@ -138,26 +138,26 @@ mod tests {
         assert_eq!(pattern.parts[2].midi_clip.notes[0].pitch, 42);
 
         let mut playlist = Arrangement::new(4);
-        let clip_id = pattern.add_to_playlist(&mut playlist, 8.0, 4).unwrap();
+        let clip_id = pattern.place_as_clip(&mut playlist, 8.0, 4).unwrap();
         assert_eq!(clip_id, playlist.clips[0].id);
         assert_eq!(playlist.clips.len(), 1);
         assert_eq!(playlist.clips[0].start_beat, 8.0);
         assert_eq!(playlist.clips[0].lane_idx, 1);
         assert_eq!(
             playlist.clips[0].kind,
-            super::super::arrangement::ArrangementClipKind::Pattern
+            super::super::arrangement::ArrangementClipKind::PatternClip
         );
         assert_eq!(playlist.clips[0].pattern_id, Some(pattern.id));
         assert_eq!(playlist.total_bars, 4);
     }
 
     #[test]
-    fn empty_pattern_can_be_placed_in_playlist() {
+    fn empty_pattern_can_be_placed_as_clip() {
         let pattern = MidiPattern::new(1, "Blank");
         let mut arrangement = Arrangement::new(4);
 
         let clip_id = pattern
-            .add_to_playlist(&mut arrangement, 0.0, 4)
+            .place_as_clip(&mut arrangement, 0.0, 4)
             .expect("blank patterns can be placed in the playlist");
 
         let clip = arrangement.find_clip(clip_id).expect("clip was created");

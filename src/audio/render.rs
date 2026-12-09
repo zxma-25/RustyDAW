@@ -374,7 +374,7 @@ mod tests {
         pattern.parts[0].instrument.plugin = PluginKind::AudioSampler;
         pattern.parts[0].instrument.sample_id = Some(42);
         pattern
-            .add_to_playlist(&mut config.arrangement, 0.0, 4)
+            .place_as_clip(&mut config.arrangement, 0.0, 4)
             .unwrap();
         config.patterns.push(pattern);
         config.instrument_samples.push(InstrumentSample {
@@ -413,7 +413,7 @@ mod tests {
         midi.add_note(69, 0.0, 0.75, 110);
         pattern.add_part(1, midi).unwrap();
         pattern
-            .add_to_playlist(&mut config.arrangement, 0.0, 4)
+            .place_as_clip(&mut config.arrangement, 0.0, 4)
             .unwrap();
         config.patterns.push(pattern);
 

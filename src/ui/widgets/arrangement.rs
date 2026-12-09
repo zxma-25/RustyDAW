@@ -110,7 +110,7 @@ pub struct ArrangementOutput {
     pub selected_clip_id: Option<u64>,
     pub open_editor_clip_id: Option<u64>,
     pub open_editor_pattern_part_idx: Option<usize>,
-    pub pattern_options: Option<(u64, egui::Pos2)>,
+    pub pattern_clip_options: Option<(u64, egui::Pos2)>,
     pub delete_clip_id: Option<u64>,
     pub modified: bool,
 }
@@ -494,7 +494,7 @@ impl<'a> ArrangementWidget<'a> {
             }
         }
 
-        // Right-click patterns for their Playlist options; other clips retain the delete action.
+        // Right-click pattern clips for source-pattern options; other clips retain the delete action.
         if response.secondary_clicked() {
             if let Some(mouse_pos) = pointer_pos {
                 for clip in self.arrangement.clips.iter().rev() {
@@ -513,7 +513,7 @@ impl<'a> ArrangementWidget<'a> {
 
                     if clip_rect.contains(mouse_pos) {
                         if let Some(pattern_id) = clip.pattern_id {
-                            output.pattern_options = Some((pattern_id, mouse_pos));
+                            output.pattern_clip_options = Some((pattern_id, mouse_pos));
                         } else {
                             output.delete_clip_id = Some(clip.id);
                             output.modified = true;
@@ -869,7 +869,7 @@ impl<'a> ArrangementWidget<'a> {
                         }
                     }
                 }
-                ArrangementClipKind::Pattern => {
+                ArrangementClipKind::PatternClip => {
                     if let Some(pattern) = clip
                         .pattern_id
                         .and_then(|id| self.patterns.iter().find(|pattern| pattern.id == id))
@@ -1163,11 +1163,23 @@ mod tests {
     }
 
     #[test]
+    fn arrangement_selection_tracks_clip_ids() {
+        let mut state = ArrangementState::default();
+        state.select_clip(7);
+        assert_eq!(state.selected_clip_id, Some(7));
+        assert_eq!(state.selected_clip_ids, HashSet::from([7]));
+
+        state.set_selected_clips([7, 9]);
+        assert_eq!(state.selected_clip_id, Some(7));
+        assert_eq!(state.selected_clip_ids, HashSet::from([7, 9]));
+    }
+
+    #[test]
     fn time_range_selects_clips_that_overlap_across_lanes() {
         let clips = vec![
-            ArrangementClip::new_pattern(1, 1, "Pattern", 0, 0.0, 4.0, (0, 0, 0)),
+            ArrangementClip::new_pattern_clip(1, 1, "Pattern", 0, 0.0, 4.0, (0, 0, 0)),
             ArrangementClip::new_midi(2, "MIDI", 1, 4.0, MidiClip::new("MIDI", 4.0), (0, 0, 0)),
-            ArrangementClip::new_pattern(3, 2, "Later", 2, 8.0, 4.0, (0, 0, 0)),
+            ArrangementClip::new_pattern_clip(3, 2, "Later", 2, 8.0, 4.0, (0, 0, 0)),
         ];
 
         assert_eq!(clip_ids_in_time_range(&clips, (3.5, 4.5)), vec![1, 2]);

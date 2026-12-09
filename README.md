@@ -6,17 +6,17 @@
 
 - **Playlist and MIDI Patterns**:
   - Start with 4 structural Playlist lanes and add lanes independently of mixer tracks.
-  - Compose songs from audio clips and reusable patterns; both types can share any lane.
+  - Compose songs from audio clips and reusable MIDI patterns; pattern clips and audio clips can share any lane.
   - Each pattern is a named container of independent MIDI parts. Each part is named after its selected plugin, such as **OxyGen Synth**, and has its own notes and mixer-track route.
-  - A Playlist pattern stays a single movable/duplicable clip and keeps its MIDI parts linked. Double-click the clip or choose **Edit Pattern** to open its Pattern view, which shows aligned rows with each part's plugin-derived name, note preview, volume control, and mixer-track assignment.
+  - A pattern clip is a movable/duplicable Playlist item linked to its reusable source pattern. Double-click the clip or choose **Edit Source Pattern** to open the pattern view, which shows aligned rows with each part's plugin-derived name, note preview, volume control, and mixer-track assignment.
   - MIDI pattern volume, mixer routing, and instrument settings are saved with the project. Standalone Playlist MIDI clips use the default OxyGen Synth.
   - Place WAV or MP3 audio in the Playlist, then route each audio clip to a mixer track independently of its lane; audio clip duration is mapped to the current tempo.
   - Arrangement clip management:
-    - Position and drag Audio Clips, MIDI Clips, and Patterns across musical time.
+    - Position and drag Audio Clips, MIDI Clips, and Pattern Clips across musical time.
     - Drag right-edge handle to resize/trim clip lengths.
     - Move clips between tracks vertically with snap alignment.
-    - One-click clip duplication (`⎘ Duplicate`) and deletion (`🗑 Delete` / right-click).
-    - Bi-directional integration with Piano Roll: edits to a Playlist pattern's MIDI parts are immediately reflected in every placement of that pattern.
+    - One-click clip duplication (`⎘ Duplicate Clip`) and deletion (`🗑 Delete Clip` / right-click).
+    - Bi-directional integration with Piano Roll: edits to a source pattern's MIDI parts are immediately reflected in every pattern clip that references it.
   - Multi-lane interactive time ruler:
     - Musical bar lines, beat subdivisions, and time ruler seeking on click or drag.
     - Draggable loop region bracket (yellow bracket) with customizable loop start and loop end bars.

@@ -149,9 +149,16 @@ pub struct AudioAssetProject {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClipContentProject {
-    Midi { clip: MidiClipProject },
-    Pattern { pattern_id: u64 },
-    Audio { asset_index: usize },
+    Midi {
+        clip: MidiClipProject,
+    },
+    #[serde(rename = "pattern")]
+    PatternClip {
+        pattern_id: u64,
+    },
+    Audio {
+        asset_index: usize,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -363,7 +370,7 @@ impl ProjectSnapshot {
                         format!("Arrangement clip '{}' has no MIDI content.", clip.name)
                     })?),
                 },
-                ArrangementClipKind::Pattern => ClipContentProject::Pattern {
+                ArrangementClipKind::PatternClip => ClipContentProject::PatternClip {
                     pattern_id: clip.pattern_id.ok_or_else(|| {
                         format!("Arrangement clip '{}' has no pattern reference.", clip.name)
                     })?,
@@ -595,15 +602,17 @@ impl ProjectSnapshot {
                     restored.midi_gain = clip.midi_gain;
                     restored
                 }
-                ClipContentProject::Pattern { pattern_id } => ArrangementClip::new_pattern(
-                    clip.id,
-                    *pattern_id,
-                    &clip.name,
-                    clip.lane_idx,
-                    clip.start_beat,
-                    clip.length_beats,
-                    clip.color_rgb,
-                ),
+                ClipContentProject::PatternClip { pattern_id } => {
+                    ArrangementClip::new_pattern_clip(
+                        clip.id,
+                        *pattern_id,
+                        &clip.name,
+                        clip.lane_idx,
+                        clip.start_beat,
+                        clip.length_beats,
+                        clip.color_rgb,
+                    )
+                }
                 ClipContentProject::Audio { asset_index } => {
                     let mut restored = ArrangementClip::new_audio(
                         clip.id,
@@ -857,10 +866,10 @@ fn validate_document(document: &ProjectDocument) -> Result<(), String> {
                 return Err("Project references a missing audio asset.".into());
             }
             ClipContentProject::Audio { .. } => {}
-            ClipContentProject::Pattern { pattern_id } if !pattern_ids.contains(pattern_id) => {
+            ClipContentProject::PatternClip { pattern_id } if !pattern_ids.contains(pattern_id) => {
                 return Err("Project Playlist clip references a missing MIDI pattern.".into());
             }
-            ClipContentProject::Pattern { .. } => {}
+            ClipContentProject::PatternClip { .. } => {}
         }
         if matches!(&clip.content, ClipContentProject::Audio { .. }) {
             let mixer_track_idx = clip
@@ -943,6 +952,22 @@ mod tests {
         assert_eq!(part.volume, 1.0);
     }
 
+    #[test]
+    fn pattern_clip_project_content_preserves_legacy_serialization_tag() {
+        let encoded =
+            serde_json::to_value(ClipContentProject::PatternClip { pattern_id: 42 }).unwrap();
+        assert_eq!(encoded["type"], "pattern");
+        assert_eq!(encoded["pattern_id"], 42);
+
+        let decoded: ClipContentProject =
+            serde_json::from_value(serde_json::json!({"type": "pattern", "pattern_id": 42}))
+                .unwrap();
+        assert!(matches!(
+            decoded,
+            ClipContentProject::PatternClip { pattern_id: 42 }
+        ));
+    }
+
     fn demo_snapshot() -> ProjectSnapshot {
         let mut arrangement = Arrangement::create_demo_project(8_000);
         let active_midi_clip = MidiClip::generate_demo_arpeggio();
@@ -977,7 +1002,7 @@ mod tests {
         pattern.parts[1].volume = 1.25;
         pattern.add_part(3, MidiClip::new("Hats", 4.0)).unwrap();
         pattern.parts[2].volume = 0.5;
-        pattern.add_to_playlist(&mut arrangement, 32.0, 4).unwrap();
+        pattern.place_as_clip(&mut arrangement, 32.0, 4).unwrap();
         let patterns = vec![pattern];
         arrangement.add_lane().unwrap();
         arrangement.add_lane().unwrap();
@@ -1080,7 +1105,7 @@ mod tests {
             vec![EffectPluginKind::OxideLimiter, EffectPluginKind::Reverb]
         );
         assert!(loaded.arrangement.clips.iter().any(|clip| {
-            clip.kind == ArrangementClipKind::Pattern && clip.pattern_id == Some(1)
+            clip.kind == ArrangementClipKind::PatternClip && clip.pattern_id == Some(1)
         }));
         assert!(
             loaded

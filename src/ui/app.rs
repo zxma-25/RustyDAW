@@ -517,7 +517,7 @@ pub struct DawApp {
     pattern_name_input: String,
     rename_pattern_target: Option<u64>,
     rename_pattern_input: String,
-    playlist_pattern_options: Option<(u64, egui::Pos2)>,
+    playlist_pattern_clip_options: Option<(u64, egui::Pos2)>,
     pattern_track_idx: usize,
     pattern_status_message: Option<String>,
     plugin_picker_target: Option<PluginPickerTarget>,
@@ -656,7 +656,7 @@ impl DawApp {
             pattern_name_input: "Pattern 1".to_string(),
             rename_pattern_target: None,
             rename_pattern_input: String::new(),
-            playlist_pattern_options: None,
+            playlist_pattern_clip_options: None,
             pattern_track_idx: 1,
             pattern_status_message: None,
             plugin_picker_target: None,
@@ -1253,7 +1253,7 @@ impl DawApp {
         });
     }
 
-    fn place_selected_pattern_in_playlist(&mut self) {
+    fn place_selected_pattern_clip_in_playlist(&mut self) {
         let Some(pattern) = self
             .selected_pattern_id
             .and_then(|id| self.patterns.iter().find(|pattern| pattern.id == id))
@@ -1265,38 +1265,38 @@ impl DawApp {
             .arrangement_state
             .snap_grid
             .snap(self.telemetry.total_beats);
-        match pattern.add_to_playlist(&mut self.arrangement, start_beat, self.time_sig_num) {
+        match pattern.place_as_clip(&mut self.arrangement, start_beat, self.time_sig_num) {
             Ok(clip_id) => {
                 self.arrangement_state.select_clip(clip_id);
                 self.playback_source = PlaybackSource::Playlist;
                 self.send_command(AudioCommand::SetPlaybackSource(self.playback_source));
                 self.sync_arrangement_with_engine();
                 self.active_view = ActiveView::Arrangement;
-                self.pattern_status_message = Some("Placed pattern in the Playlist.".into());
+                self.pattern_status_message = Some("Placed a pattern clip in the Playlist.".into());
             }
             Err(error) => self.pattern_status_message = Some(error),
         }
     }
 
-    fn create_pattern_in_playlist(&mut self) {
+    fn create_pattern_clip_in_playlist(&mut self) {
         let start_beat = self
             .arrangement_state
             .snap_grid
             .snap(self.telemetry.total_beats);
         let pattern_id = self.create_blank_pattern();
-        let Some(pattern) = self.patterns.iter().find(|pattern| pattern.id == pattern_id) else {
+        let Some(pattern) = self
+            .patterns
+            .iter()
+            .find(|pattern| pattern.id == pattern_id)
+        else {
             return;
         };
-        match pattern.add_to_playlist(
-            &mut self.arrangement,
-            start_beat,
-            self.time_sig_num,
-        ) {
+        match pattern.place_as_clip(&mut self.arrangement, start_beat, self.time_sig_num) {
             Ok(clip_id) => {
                 self.arrangement_state.select_clip(clip_id);
                 self.sync_arrangement_with_engine();
                 self.pattern_status_message = Some(
-                    "Created a blank Playlist pattern. Drag an instrument into it to add a part."
+                    "Created a blank pattern clip. Add an instrument to its pattern to create a part."
                         .into(),
                 );
             }
@@ -1935,7 +1935,7 @@ impl DawApp {
             .max(1);
         self.plugin_picker_target = None;
         self.plugin_editor_part = None;
-        self.playlist_pattern_options = None;
+        self.playlist_pattern_clip_options = None;
         self.rename_pattern_target = None;
         self.effect_picker_target = None;
         self.effect_picker_selection = EffectPluginKind::OxideLimiter;
@@ -3642,14 +3642,14 @@ impl eframe::App for DawApp {
                                     let selected_count =
                                         self.arrangement_state.selected_clip_ids.len();
                                     let delete_label = if selected_count > 1 {
-                                        format!("🗑 Delete ({selected_count})")
+                                        format!("🗑 Delete Clips ({selected_count})")
                                     } else {
-                                        "🗑 Delete".to_string()
+                                        "🗑 Delete Clip".to_string()
                                     };
                                     let duplicate_label = if selected_count > 1 {
-                                        format!("⎘ Duplicate ({selected_count})")
+                                        format!("⎘ Duplicate Clips ({selected_count})")
                                     } else {
-                                        "⎘ Duplicate".to_string()
+                                        "⎘ Duplicate Clip".to_string()
                                     };
                                     if secondary_btn(ui, &delete_label).clicked() {
                                         let selected_ids = self
@@ -3741,8 +3741,8 @@ impl eframe::App for DawApp {
                                                     self.active_view = ActiveView::PianoRoll;
                                                 }
                                             }
-                                        } else if kind == ArrangementClipKind::Pattern
-                                            && secondary_btn(ui, "✏ Edit Pattern").clicked()
+                                        } else if kind == ArrangementClipKind::PatternClip
+                                            && secondary_btn(ui, "✏ Edit Source Pattern").clicked()
                                         {
                                             if let Some(pattern_id) = pattern_id {
                                                 self.open_pattern_view(pattern_id);
@@ -3751,8 +3751,8 @@ impl eframe::App for DawApp {
                                     }
                                 }
 
-                                if action_btn(ui, "➕ Add Pattern", accent_cyan).clicked() {
-                                    self.create_pattern_in_playlist();
+                                if action_btn(ui, "➕ Add Pattern Clip", accent_cyan).clicked() {
+                                    self.create_pattern_clip_in_playlist();
                                 }
 
                                 let add_lane_enabled = self.arrangement.lane_count
@@ -3955,7 +3955,7 @@ impl eframe::App for DawApp {
                                     .find(|pattern| pattern.id == *pattern_id)
                                     .cloned()
                                 {
-                                    match pattern.add_to_playlist(
+                                    match pattern.place_as_clip(
                                         &mut self.arrangement,
                                         start_beat,
                                         self.time_sig_num,
@@ -3969,7 +3969,7 @@ impl eframe::App for DawApp {
                                             self.arrangement_state.select_clip(clip_id);
                                             self.sync_arrangement_with_engine();
                                             self.arrangement_status_message = Some(format!(
-                                                "Placed pattern '{}' at {:.1} beats.",
+                                                "Placed pattern clip '{}' at {:.1} beats.",
                                                 pattern.name, start_beat
                                             ));
                                         }
@@ -3979,11 +3979,11 @@ impl eframe::App for DawApp {
                                     }
                                 } else {
                                     self.arrangement_status_message =
-                                        Some("The dragged pattern is no longer available.".into());
+                                        Some("The dragged source pattern is no longer available.".into());
                                 }
                             } else if dropped_payload.is_some() {
                                 self.arrangement_status_message =
-                                    Some("Only audio files and patterns can be dropped into the Playlist.".into());
+                                    Some("Only audio files and reusable patterns can be placed as clips in the Playlist.".into());
                             }
 
                             if let Some(seek_frame) = out.seek_target_frame {
@@ -4025,7 +4025,7 @@ impl eframe::App for DawApp {
                                                 ));
                                             }
                                         }
-                                        ArrangementClipKind::Pattern => {
+                                        ArrangementClipKind::PatternClip => {
                                             if let Some(pattern_id) = pattern_id {
                                                 self.select_pattern_part(
                                                     pattern_id,
@@ -4033,7 +4033,7 @@ impl eframe::App for DawApp {
                                                 );
                                                 self.active_view = ActiveView::Pattern;
                                                 self.arrangement_status_message = Some(format!(
-                                                    "Opened '{name}' pattern view."
+                                                    "Opened the source pattern for clip '{name}'."
                                                 ));
                                             }
                                         }
@@ -4052,8 +4052,8 @@ impl eframe::App for DawApp {
                                     }
                                 }
                             }
-                            if let Some(pattern_options) = out.pattern_options {
-                                self.playlist_pattern_options = Some(pattern_options);
+                            if let Some(pattern_clip_options) = out.pattern_clip_options {
+                                self.playlist_pattern_clip_options = Some(pattern_clip_options);
                             }
                             if let Some(clip_id) = out.delete_clip_id {
                                 self.arrangement.remove_clip(clip_id);
@@ -4379,7 +4379,7 @@ impl eframe::App for DawApp {
                                 self.create_pattern_from_midi_clip();
                             }
                             if ui.button("Place in Playlist").clicked() {
-                                self.place_selected_pattern_in_playlist();
+                                self.place_selected_pattern_clip_in_playlist();
                             }
                         });
                         if let Some(message) = &self.pattern_status_message {
@@ -4387,7 +4387,7 @@ impl eframe::App for DawApp {
                         }
                     } else {
                         ui.heading("Pattern");
-                        ui.label("Select a pattern in the Playlist to view its MIDI patterns.");
+                        ui.label("Select a pattern clip in the Playlist to view its source pattern.");
                         if ui.button("Playlist").clicked() {
                             self.active_view = ActiveView::Arrangement;
                         }
@@ -4507,9 +4507,9 @@ impl eframe::App for DawApp {
                 ui.add_space(4.0);
             }
 
-            if let Some((pattern_id, position)) = self.playlist_pattern_options {
+            if let Some((pattern_id, position)) = self.playlist_pattern_clip_options {
                 let mut rename = false;
-                let popup = egui::Area::new(egui::Id::unique("playlist_pattern_options_popup"))
+                let popup = egui::Area::new(egui::Id::unique("playlist_pattern_clip_options_popup"))
                     .order(egui::Order::Foreground)
                     .fixed_pos(position)
                     .constrain_to(ui.ctx().content_rect())
@@ -4523,7 +4523,7 @@ impl eframe::App for DawApp {
                                 egui::Color32::TRANSPARENT;
                             ui.style_mut().visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
                             if ui
-                                .add_sized([130.0, 24.0], egui::Button::new("Rename"))
+                                .add_sized([160.0, 24.0], egui::Button::new("Rename Source Pattern"))
                                 .clicked()
                             {
                                 rename = true;
@@ -4540,18 +4540,18 @@ impl eframe::App for DawApp {
                         self.pattern_status_message =
                             Some("The selected pattern no longer exists.".into());
                     }
-                    self.playlist_pattern_options = None;
+                    self.playlist_pattern_clip_options = None;
                 } else if ui.input(|input| input.key_pressed(egui::Key::Escape))
                     || popup.response.clicked_elsewhere()
                 {
-                    self.playlist_pattern_options = None;
+                    self.playlist_pattern_clip_options = None;
                 }
             }
 
             if let Some(pattern_id) = self.rename_pattern_target {
                 let mut dialog_open = true;
                 let mut apply_rename = false;
-                egui::Window::new("Rename Pattern")
+                egui::Window::new("Rename Source Pattern")
                     .collapsible(false)
                     .resizable(false)
                     .open(&mut dialog_open)

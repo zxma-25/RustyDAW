@@ -571,7 +571,7 @@ pub fn compile_midi_events(arrangement: &Arrangement, patterns: &[MidiPattern]) 
                     );
                 }
             }
-            ArrangementClipKind::Pattern => {
+            ArrangementClipKind::PatternClip => {
                 let Some(pattern) = clip
                     .pattern_id
                     .and_then(|id| patterns.iter().find(|pattern| pattern.id == id))
@@ -1001,7 +1001,7 @@ mod tests {
         bass.add_note(36, 0.0, 0.5, 110);
         pattern.add_part(2, bass).unwrap();
         pattern.parts[0].instrument.synth.oscillators[0].level = 0.3;
-        arrangement.add_clip(ArrangementClip::new_pattern(
+        arrangement.add_clip(ArrangementClip::new_pattern_clip(
             0,
             pattern.id,
             "Bassline",
