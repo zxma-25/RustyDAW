@@ -3119,7 +3119,11 @@ impl eframe::App for DawApp {
                 .max_size(400.0)
                 .exact_size(sidebar_width)
                 .show(ui, |ui| {
-                    ui.vertical(|ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("sidebar_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
                         // Sidebar header with toggle
                         ui.horizontal(|ui| {
                             self.icons.show(ui, crate::ui::icons::IconName::Browser);
@@ -3394,6 +3398,7 @@ impl eframe::App for DawApp {
                         }
                     });
                 });
+            });
         } else {
             // Sidebar collapsed - show expand button on left edge
             egui::Area::new(egui::Id::unique("sidebar_toggle"))
