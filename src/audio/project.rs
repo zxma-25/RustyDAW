@@ -181,6 +181,8 @@ pub struct ArrangementClipProject {
 pub struct ArrangementProject {
     #[serde(default = "default_arrangement_lane_count")]
     pub lane_count: usize,
+    #[serde(default)]
+    pub lane_enabled: Vec<bool>,
     pub total_bars: usize,
     pub loop_enabled: bool,
     pub loop_start_bar: usize,
@@ -210,6 +212,8 @@ pub struct PatternPartProject {
     pub track_idx: usize,
     #[serde(default = "default_pattern_part_volume")]
     pub volume: f32,
+    #[serde(default = "default_pattern_part_enabled")]
+    pub enabled: bool,
     #[serde(default)]
     pub instrument: InstrumentConfig,
     pub midi_clip: MidiClipProject,
@@ -217,6 +221,10 @@ pub struct PatternPartProject {
 
 fn default_pattern_part_volume() -> f32 {
     1.0
+}
+
+fn default_pattern_part_enabled() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,6 +247,7 @@ impl From<&MidiPattern> for MidiPatternProject {
                 .map(|part| PatternPartProject {
                     track_idx: part.track_idx,
                     volume: part.volume,
+                    enabled: part.enabled,
                     instrument: part.instrument,
                     midi_clip: MidiClipProject::from(&part.midi_clip),
                 })
@@ -264,6 +273,7 @@ impl MidiPatternProject {
             pattern.add_part(part.track_idx, part.midi_clip.restore()?)?;
             if let Some(restored) = pattern.parts.last_mut() {
                 restored.volume = part.volume;
+                restored.enabled = part.enabled;
                 restored.instrument = part.instrument;
                 restored.midi_clip.name = part.instrument.plugin.label().to_string();
             }
@@ -432,6 +442,9 @@ impl ProjectSnapshot {
                 track_count: capture.track_count,
                 arrangement: ArrangementProject {
                     lane_count: capture.arrangement.lane_count,
+                    lane_enabled: (0..capture.arrangement.lane_count)
+                        .map(|lane_idx| capture.arrangement.is_lane_enabled(lane_idx))
+                        .collect(),
                     total_bars: capture.arrangement.total_bars,
                     loop_enabled: capture.arrangement.loop_enabled,
                     loop_start_bar: capture.arrangement.loop_start_bar,
@@ -585,6 +598,16 @@ impl ProjectSnapshot {
             DEFAULT_ARRANGEMENT_LANES
         };
         arrangement.lane_count = document.arrangement.resolved_lane_count(legacy_lane_count);
+        arrangement.lane_enabled = (0..arrangement.lane_count)
+            .map(|lane_idx| {
+                document
+                    .arrangement
+                    .lane_enabled
+                    .get(lane_idx)
+                    .copied()
+                    .unwrap_or(true)
+            })
+            .collect();
         arrangement.loop_enabled = document.arrangement.loop_enabled;
         arrangement.loop_start_bar = document.arrangement.loop_start_bar;
         arrangement.loop_end_bar = document.arrangement.loop_end_bar;
@@ -950,6 +973,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(part.volume, 1.0);
+        assert!(part.enabled);
     }
 
     #[test]
@@ -970,6 +994,7 @@ mod tests {
 
     fn demo_snapshot() -> ProjectSnapshot {
         let mut arrangement = Arrangement::create_demo_project(8_000);
+        arrangement.set_lane_enabled(2, false);
         let active_midi_clip = MidiClip::generate_demo_arpeggio();
         let active_audio_clip =
             AudioClip::from_stereo_samples("Test audio", 8_000, vec![0.25, -0.25].repeat(128))
@@ -1000,6 +1025,7 @@ mod tests {
         pattern.parts[0].midi_clip.name = PluginKind::AudioSampler.label().to_string();
         pattern.add_part(2, MidiClip::new("Snare", 4.0)).unwrap();
         pattern.parts[1].volume = 1.25;
+        pattern.parts[1].enabled = false;
         pattern.add_part(3, MidiClip::new("Hats", 4.0)).unwrap();
         pattern.parts[2].volume = 0.5;
         pattern.place_as_clip(&mut arrangement, 32.0, 4).unwrap();
@@ -1070,6 +1096,8 @@ mod tests {
         assert_eq!(loaded.tracks[2].effects.eq.gain_db, 6.0);
         assert_eq!(loaded.track_count, 6);
         assert_eq!(loaded.arrangement.lane_count, 6);
+        assert!(!loaded.arrangement.is_lane_enabled(2));
+        assert!(loaded.arrangement.is_lane_enabled(0));
         assert_eq!(loaded.arrangement.clips.len(), 6);
         assert_eq!(loaded.active_midi_clip.notes.len(), 36);
         assert_eq!(loaded.patterns.len(), 1);
@@ -1089,6 +1117,8 @@ mod tests {
         );
         assert_eq!(loaded.patterns[0].parts[0].instrument.synth.bass.level, 0.3);
         assert_eq!(loaded.patterns[0].parts[1].volume, 1.25);
+        assert!(!loaded.patterns[0].parts[1].enabled);
+        assert!(loaded.patterns[0].parts[0].enabled);
         assert_eq!(loaded.patterns[0].parts[2].volume, 0.5);
         assert_eq!(loaded.selected_pattern_id, Some(1));
         assert!(loaded.master_effects.limiter.enabled);

@@ -7,6 +7,7 @@ use super::track::MAX_TRACKS;
 pub struct MidiPatternPart {
     pub track_idx: usize,
     pub volume: f32,
+    pub enabled: bool,
     pub instrument: InstrumentConfig,
     pub midi_clip: MidiClip,
 }
@@ -55,6 +56,7 @@ impl MidiPattern {
         self.parts.push(MidiPatternPart {
             track_idx,
             volume: 1.0,
+            enabled: true,
             instrument,
             midi_clip,
         });

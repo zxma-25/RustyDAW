@@ -190,6 +190,7 @@ impl ArrangementClip {
 #[derive(Debug, Clone)]
 pub struct Arrangement {
     pub lane_count: usize,
+    pub lane_enabled: Vec<bool>,
     pub total_bars: usize,
     pub loop_enabled: bool,
     pub loop_start_bar: usize, // 1-indexed
@@ -202,6 +203,7 @@ impl Arrangement {
     pub fn new(total_bars: usize) -> Self {
         Self {
             lane_count: DEFAULT_ARRANGEMENT_LANES,
+            lane_enabled: vec![true; DEFAULT_ARRANGEMENT_LANES],
             total_bars: total_bars.max(4),
             loop_enabled: true,
             loop_start_bar: 1,
@@ -219,7 +221,22 @@ impl Arrangement {
         }
         let lane_idx = self.lane_count;
         self.lane_count += 1;
+        self.lane_enabled.push(true);
         Ok(lane_idx)
+    }
+
+    pub fn is_lane_enabled(&self, lane_idx: usize) -> bool {
+        self.lane_enabled.get(lane_idx).copied().unwrap_or(true)
+    }
+
+    pub fn set_lane_enabled(&mut self, lane_idx: usize, enabled: bool) {
+        if lane_idx < MAX_ARRANGEMENT_LANES {
+            self.lane_enabled.resize(self.lane_count, true);
+            if lane_idx >= self.lane_enabled.len() {
+                self.lane_enabled.resize(lane_idx + 1, true);
+            }
+            self.lane_enabled[lane_idx] = enabled;
+        }
     }
 
     pub fn next_id(&mut self) -> u64 {
@@ -232,6 +249,7 @@ impl Arrangement {
         self.lane_count = self
             .lane_count
             .max(clip.lane_idx.saturating_add(1).min(MAX_ARRANGEMENT_LANES));
+        self.lane_enabled.resize(self.lane_count, true);
         clip.lane_idx = clip.lane_idx.min(self.lane_count.saturating_sub(1));
         if clip.id == 0 {
             clip.id = self.next_id();

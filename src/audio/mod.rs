@@ -22,7 +22,7 @@ pub use clock::{MusicalTime, TransportClock};
 #[allow(unused_imports)]
 pub use effects::{EffectPluginKind, OxideLimiterConfig, TrackEffectsConfig};
 pub use engine::{AudioEngine, AudioEngineHandle};
-pub use messages::{AudioCommand, AudioTelemetry, PlaybackSource};
+pub use messages::{AudioCommand, AudioTelemetry, MidiBypassTarget, PlaybackSource};
 pub use midi::{MidiClip, MidiNote};
 pub use settings::DawSettings;
 #[allow(unused_imports)]

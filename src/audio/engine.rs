@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 pub struct AudioEngineHandle {
     pub _stream: Stream,
+    pub _input_stream: Option<Stream>,
     pub cmd_producer: Producer<AudioCommand>,
     pub telemetry_consumer: Consumer<AudioTelemetry>,
     pub disposal_consumer: Consumer<Arc<[f32]>>,
@@ -20,10 +21,55 @@ pub struct AudioEngine;
 
 impl AudioEngine {
     pub fn init() -> Result<AudioEngineHandle, Box<dyn std::error::Error>> {
+        Self::init_with_devices(None, None, None)
+    }
+
+    pub fn available_input_devices() -> Result<Vec<String>, Box<dyn std::error::Error>> {
         let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or("No default audio output device found")?;
+        Ok(host
+            .input_devices()?
+            .filter_map(|device| device.name().ok())
+            .collect())
+    }
+
+    pub fn available_output_devices() -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let host = cpal::default_host();
+        Ok(host
+            .output_devices()?
+            .filter_map(|device| device.name().ok())
+            .collect())
+    }
+
+    pub fn init_with_output_device(
+        output_name: Option<&str>,
+        plugin_manager: Option<super::vst_host::ExternalPluginManager>,
+    ) -> Result<AudioEngineHandle, Box<dyn std::error::Error>> {
+        Self::init_with_devices(None, output_name, plugin_manager)
+    }
+
+    pub fn init_with_devices(
+        input_name: Option<&str>,
+        output_name: Option<&str>,
+        plugin_manager: Option<super::vst_host::ExternalPluginManager>,
+    ) -> Result<AudioEngineHandle, Box<dyn std::error::Error>> {
+        let host = cpal::default_host();
+        let input_device = if let Some(input_name) = input_name {
+            Some(
+                host.input_devices()?
+                    .find(|device| device.name().is_ok_and(|name| name == input_name))
+                    .ok_or("Selected audio input device is unavailable")?,
+            )
+        } else {
+            None
+        };
+        let device = if let Some(output_name) = output_name {
+            host.output_devices()?
+                .find(|device| device.name().is_ok_and(|name| name == output_name))
+                .ok_or("Selected audio output device is unavailable")?
+        } else {
+            host.default_output_device()
+                .ok_or("No default audio output device found")?
+        };
 
         let device_name = device
             .name()
@@ -60,7 +106,7 @@ impl AudioEngine {
 
         let err_fn = |err| eprintln!("Audio stream error: {err}");
 
-        let plugin_manager = super::vst_host::ExternalPluginManager::new();
+        let plugin_manager = plugin_manager.unwrap_or_default();
         processor.set_plugin_manager(plugin_manager.clone());
 
         let stream = match sample_format {
@@ -113,9 +159,39 @@ impl AudioEngine {
         };
 
         stream.play()?;
+        let input_stream = if let Some(input_device) = input_device {
+            let input_config = input_device.default_input_config()?;
+            let input_stream_config: StreamConfig = input_config.clone().into();
+            let input_stream = match input_config.sample_format() {
+                SampleFormat::F32 => input_device.build_input_stream(
+                    &input_stream_config,
+                    |_: &[f32], _: &cpal::InputCallbackInfo| {},
+                    err_fn,
+                    None,
+                )?,
+                SampleFormat::I16 => input_device.build_input_stream(
+                    &input_stream_config,
+                    |_: &[i16], _: &cpal::InputCallbackInfo| {},
+                    err_fn,
+                    None,
+                )?,
+                SampleFormat::U16 => input_device.build_input_stream(
+                    &input_stream_config,
+                    |_: &[u16], _: &cpal::InputCallbackInfo| {},
+                    err_fn,
+                    None,
+                )?,
+                _ => return Err("Unsupported audio input sample format".into()),
+            };
+            input_stream.play()?;
+            Some(input_stream)
+        } else {
+            None
+        };
 
         Ok(AudioEngineHandle {
             _stream: stream,
+            _input_stream: input_stream,
             cmd_producer,
             telemetry_consumer,
             disposal_consumer,

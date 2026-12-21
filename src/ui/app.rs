@@ -448,6 +448,9 @@ pub struct DawApp {
     oxide_icon: egui::TextureHandle,
     engine: Option<AudioEngineHandle>,
     engine_error: Option<String>,
+    audio_input_devices: Vec<String>,
+    audio_output_devices: Vec<String>,
+    audio_device_status: Option<String>,
 
     // Transport & Playback
     playing: bool,
@@ -571,13 +574,79 @@ pub struct DawApp {
 impl DawApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let oxide_icon = crate::ui::logo::load_oxide_icon(&cc.egui_ctx);
-        let (engine, engine_error) = match AudioEngine::init() {
+        let mut settings = DawSettings::load_from_file(DawSettings::DEFAULT_FILENAME);
+        let (audio_input_devices, input_device_error) =
+            match AudioEngine::available_input_devices() {
+                Ok(devices) => (devices, None),
+                Err(error) => (
+                    Vec::new(),
+                    Some(format!("Could not enumerate audio inputs: {error}")),
+                ),
+            };
+        let (audio_output_devices, output_device_error) =
+            match AudioEngine::available_output_devices() {
+                Ok(devices) => (devices, None),
+                Err(error) => (
+                    Vec::new(),
+                    Some(format!("Could not enumerate audio outputs: {error}")),
+                ),
+            };
+        let mut audio_device_status = input_device_error.or(output_device_error);
+        let selected_input = settings
+            .audio_input_device
+            .as_ref()
+            .filter(|name| audio_input_devices.contains(name))
+            .cloned();
+        if settings.audio_input_device.is_some() && selected_input.is_none() {
+            audio_device_status =
+                Some("Saved audio input is unavailable; using the default input.".into());
+        }
+        let selected_output = settings
+            .audio_output_device
+            .as_ref()
+            .filter(|name| audio_output_devices.contains(name))
+            .cloned();
+        if settings.audio_output_device.is_some() && selected_output.is_none() {
+            audio_device_status =
+                Some("Saved audio output is unavailable; using the default output.".into());
+        }
+        let mut active_input = selected_input;
+        let mut active_output = selected_output;
+        let mut engine_result = AudioEngine::init_with_devices(
+            active_input.as_deref(),
+            active_output.as_deref(),
+            None,
+        );
+        if let Err(error) = &engine_result
+            && active_input.is_some()
+        {
+            audio_device_status = Some(format!(
+                "Could not open the saved audio input ({error}); using no input."
+            ));
+            active_input = None;
+            engine_result = AudioEngine::init_with_devices(
+                active_input.as_deref(),
+                active_output.as_deref(),
+                None,
+            );
+        }
+        if let Err(error) = &engine_result
+            && active_output.is_some()
+        {
+            audio_device_status = Some(format!(
+                "Could not open the saved audio output ({error}); using the default output."
+            ));
+            active_output = None;
+            active_input = None;
+            engine_result = AudioEngine::init();
+        }
+        settings.audio_input_device = active_input;
+        settings.audio_output_device = active_output;
+        let (engine, engine_error) = match engine_result {
             Ok(handle) => (Some(handle), None),
-            Err(e) => (None, Some(e.to_string())),
+            Err(error) => (None, Some(error.to_string())),
         };
-
         let sample_rate = engine.as_ref().map(|e| e.sample_rate).unwrap_or(44100);
-        let settings = DawSettings::load_from_file(DawSettings::DEFAULT_FILENAME);
         let clock = TransportClock::new(sample_rate as f64, settings.bpm, 4, 4);
         let initial_midi = MidiClip::new("MIDI Pattern 1", 4.0);
         let arrangement = Arrangement::new(16);
@@ -596,6 +665,9 @@ impl DawApp {
             oxide_icon,
             engine,
             engine_error,
+            audio_input_devices,
+            audio_output_devices,
+            audio_device_status,
             playing: false,
             volume: settings.volume,
             muted: false,
@@ -817,6 +889,156 @@ impl DawApp {
     fn send_command(&mut self, cmd: AudioCommand) {
         if let Some(engine) = &mut self.engine {
             let _ = engine.cmd_producer.push(cmd);
+        }
+    }
+
+    fn select_audio_devices(
+        &mut self,
+        input_name: Option<String>,
+        output_name: Option<String>,
+    ) {
+        let previous_input = self.settings.audio_input_device.clone();
+        let previous_output = self.settings.audio_output_device.clone();
+        let previous_playhead_beat =
+            self.telemetry.playhead_frame as f64 / self.clock.frames_per_beat();
+        drop(self.engine.take());
+        let engine_result = if let Some(input_name) = input_name.as_deref() {
+            AudioEngine::init_with_devices(
+                Some(input_name),
+                output_name.as_deref(),
+                Some(self.plugin_manager.clone()),
+            )
+        } else {
+            AudioEngine::init_with_output_device(
+                output_name.as_deref(),
+                Some(self.plugin_manager.clone()),
+            )
+        };
+        match engine_result {
+            Ok(engine) => {
+                let sample_rate = engine.sample_rate as f64;
+                self.engine = Some(engine);
+                self.clock = TransportClock::new(
+                    sample_rate,
+                    self.bpm,
+                    self.time_sig_num,
+                    self.time_sig_den,
+                );
+                self.telemetry.playhead_frame =
+                    (previous_playhead_beat * self.clock.frames_per_beat()).round() as usize;
+                self.settings.audio_input_device = input_name;
+                self.settings.audio_output_device = output_name;
+                self.engine_error = None;
+                let active_output = self
+                    .engine
+                    .as_ref()
+                    .map_or("Unknown Device", |engine| engine.device_name.as_str());
+                self.audio_device_status =
+                    Some(format!("Using audio output: {active_output}."));
+                self.restore_engine_state();
+                self.save_settings();
+            }
+            Err(error) => {
+                self.settings.audio_input_device = previous_input;
+                self.settings.audio_output_device = previous_output;
+                let recovery_result = if let Some(input_name) =
+                    self.settings.audio_input_device.as_deref()
+                {
+                    AudioEngine::init_with_devices(
+                        Some(input_name),
+                        self.settings.audio_output_device.as_deref(),
+                        Some(self.plugin_manager.clone()),
+                    )
+                } else {
+                    AudioEngine::init_with_output_device(
+                        self.settings.audio_output_device.as_deref(),
+                        Some(self.plugin_manager.clone()),
+                    )
+                };
+                match recovery_result {
+                    Ok(engine) => {
+                        self.engine = Some(engine);
+                        self.engine_error = None;
+                        self.restore_engine_state();
+                        self.audio_device_status =
+                            Some(format!("Could not switch audio devices: {error}"));
+                    }
+                    Err(recovery_error) => {
+                        self.engine_error = Some(format!(
+                            "Could not switch audio devices ({error}) or restore the previous devices ({recovery_error})."
+                        ));
+                        self.audio_device_status = self.engine_error.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    fn restore_engine_state(&mut self) {
+        self.load_current_clip_into_engine();
+        let arrangement = Arc::new(self.arrangement.clone());
+        let midi_events = compile_midi_events(&self.arrangement, &self.patterns);
+        self.send_command(AudioCommand::UpdateArrangement(arrangement));
+        self.send_command(AudioCommand::UpdateMidiEvents {
+            source: PlaybackSource::Playlist,
+            events: Arc::from(midi_events),
+        });
+        let pattern_arrangement = self
+            .selected_pattern_id
+            .or(self.editing_pattern_id)
+            .and_then(|id| self.patterns.iter().find(|pattern| pattern.id == id))
+            .map(|pattern| pattern.to_arrangement(self.time_sig_num))
+            .unwrap_or_else(|| Arrangement::new(4));
+        let pattern_events = compile_midi_events(&pattern_arrangement, &self.patterns);
+        self.send_command(AudioCommand::UpdatePatternArrangement(Arc::new(
+            pattern_arrangement,
+        )));
+        self.send_command(AudioCommand::UpdateMidiEvents {
+            source: PlaybackSource::Pattern,
+            events: Arc::from(pattern_events),
+        });
+        self.send_command(AudioCommand::UpdateInstrumentSamples(Arc::from(
+            self.instrument_samples.clone(),
+        )));
+        for command in [
+            AudioCommand::SetVolume(self.volume),
+            AudioCommand::Mute(self.muted),
+            AudioCommand::SetLooping(self.looping),
+            AudioCommand::SetPlaybackSource(self.playback_source),
+            AudioCommand::SetBpm(self.bpm),
+            AudioCommand::SetTimeSignature {
+                num: self.time_sig_num,
+                den: self.time_sig_den,
+            },
+            AudioCommand::SetMetronome(self.metronome_enabled),
+            AudioCommand::SetMetronomeVolume(self.metronome_volume),
+            AudioCommand::SetMasterEffects(self.master_effects),
+        ] {
+            self.send_command(command);
+        }
+        for track_idx in 0..MAX_TRACKS {
+            let track = &self.track_strips[track_idx];
+            let volume = track.volume;
+            let pan = track.pan;
+            let muted = track.muted;
+            let soloed = track.soloed;
+            let effects = self.track_effects[track_idx];
+            for command in [
+                AudioCommand::SetTrackVolume { track_idx, volume },
+                AudioCommand::SetTrackPan { track_idx, pan },
+                AudioCommand::SetTrackMute { track_idx, muted },
+                AudioCommand::SetTrackSolo { track_idx, soloed },
+                AudioCommand::SetTrackEffects {
+                    track_idx,
+                    config: effects,
+                },
+            ] {
+                self.send_command(command);
+            }
+        }
+        self.send_command(AudioCommand::Seek(self.telemetry.playhead_frame));
+        if self.playing {
+            self.send_command(AudioCommand::Play);
         }
     }
 
@@ -1457,7 +1679,9 @@ impl DawApp {
             self.track_strips[2].pan,
             self.track_strips[3].pan,
         ];
-        let _ = self.settings.save_to_file(DawSettings::DEFAULT_FILENAME);
+        if let Err(error) = self.settings.save_to_file(DawSettings::DEFAULT_FILENAME) {
+            self.audio_device_status = Some(error);
+        }
     }
 
     fn mark_project_modified(&mut self) {
@@ -2766,6 +2990,10 @@ impl eframe::App for DawApp {
 
                     // Settings menu
                     ui.menu_button("Settings", |ui| {
+                        if ui.button("Audio").clicked() {
+                            self.active_view = ActiveView::Settings;
+                            ui.close();
+                        }
                         if ui.button("Folders").clicked() {
                             self.active_view = ActiveView::Settings;
                             ui.close();
@@ -4256,6 +4484,11 @@ impl eframe::App for DawApp {
                                 self.sync_arrangement_with_engine();
                                 self.arrangement_status_message = Some("Clip deleted.".to_string());
                             }
+                            if let Some(lane_idx) = out.bypassed_lane {
+                                self.send_command(AudioCommand::BypassMidiSource(
+                                    crate::audio::MidiBypassTarget::PlaylistLane(lane_idx),
+                                ));
+                            }
                             if out.modified {
                                 self.sync_arrangement_with_engine();
                             }
@@ -4342,11 +4575,16 @@ impl eframe::App for DawApp {
                             ui.label("This pattern is empty. Drag an instrument from the sidebar to add a part.");
                         } else {
                             let mut part_updates = Vec::new();
+                            let mut part_enabled_updates = Vec::new();
                             egui::Grid::new(("pattern_parts_grid", pattern.id))
-                                .num_columns(4)
+                                .num_columns(5)
                                 .spacing(egui::vec2(10.0, 4.0))
                                 .striped(true)
                                 .show(ui, |ui| {
+                                    ui.add_sized(
+                                        [32.0, 42.0],
+                                        egui::Label::new(egui::RichText::new("On").strong()),
+                                    );
                                     ui.add_sized(
                                         [180.0, 42.0],
                                         egui::Label::new(
@@ -4377,6 +4615,45 @@ impl eframe::App for DawApp {
                                                 && self.editing_pattern_part_idx == index;
                                         let mut part_volume = part.volume;
                                         let mut part_track = part.track_idx;
+                                        let (enabled_rect, enabled_response) = ui
+                                            .allocate_exact_size(
+                                                egui::vec2(32.0, 42.0),
+                                                egui::Sense::click(),
+                                            );
+                                        let part_enabled = if enabled_response.clicked() {
+                                            part_enabled_updates.push((index, !part.enabled));
+                                            !part.enabled
+                                        } else {
+                                            part.enabled
+                                        };
+                                        let enabled_painter = ui.painter_at(enabled_rect);
+                                        let enabled_center = enabled_rect.center();
+                                        enabled_painter.circle_filled(
+                                            enabled_center,
+                                            5.5,
+                                            if part_enabled {
+                                                egui::Color32::from_rgb(0, 210, 220)
+                                            } else {
+                                                egui::Color32::from_rgb(100, 105, 115)
+                                            },
+                                        );
+                                        enabled_painter.circle_stroke(
+                                            enabled_center,
+                                            7.0,
+                                            egui::Stroke::new(
+                                                1.0,
+                                                if enabled_response.hovered() {
+                                                    egui::Color32::WHITE
+                                                } else {
+                                                    egui::Color32::from_rgb(65, 72, 82)
+                                                },
+                                            ),
+                                        );
+                                        enabled_response.on_hover_text(if part_enabled {
+                                            "Pattern part enabled - click to bypass"
+                                        } else {
+                                            "Pattern part bypassed - click to enable"
+                                        });
                                         let display_name = if part.instrument.plugin == PluginKind::AudioSampler && part.instrument.sample_id.is_none() {
                                             format!("{} (No sample)", part.midi_clip.name)
                                         } else {
@@ -4385,7 +4662,13 @@ impl eframe::App for DawApp {
                                         let name_response = ui.add_sized(
                                             [180.0, 42.0],
                                             egui::Button::new(
-                                                egui::RichText::new(&display_name).strong(),
+                                                egui::RichText::new(&display_name)
+                                                    .strong()
+                                                    .color(if part_enabled {
+                                                        ui.visuals().text_color()
+                                                    } else {
+                                                        egui::Color32::from_rgb(125, 130, 140)
+                                                    }),
                                             )
                                             .fill(if is_selected {
                                                 egui::Color32::from_rgb(35, 115, 135)
@@ -4502,7 +4785,11 @@ impl eframe::App for DawApp {
                                                     egui::vec2(width, 4.0),
                                                 ),
                                                 1.0,
-                                                egui::Color32::from_rgb(69, 205, 190),
+                                                if part_enabled {
+                                                    egui::Color32::from_rgb(69, 205, 190)
+                                                } else {
+                                                    egui::Color32::from_rgb(75, 85, 90)
+                                                },
                                             );
                                         }
                                         pattern_volume_knob(ui, &mut part_volume);
@@ -4536,6 +4823,7 @@ impl eframe::App for DawApp {
                                     }
                                 });
                             let has_part_updates = !part_updates.is_empty();
+                            let has_enabled_updates = !part_enabled_updates.is_empty();
                             for (index, volume, track_idx) in part_updates {
                                 if let Some(part) = self
                                     .patterns
@@ -4548,7 +4836,26 @@ impl eframe::App for DawApp {
                                 }
                                 self.mark_project_modified();
                             }
-                            if has_part_updates {
+                            for (index, enabled) in part_enabled_updates {
+                                if !enabled {
+                                    self.send_command(AudioCommand::BypassMidiSource(
+                                        crate::audio::MidiBypassTarget::PatternPart {
+                                            pattern_id: pattern.id,
+                                            part_idx: index,
+                                        },
+                                    ));
+                                }
+                                if let Some(part) = self
+                                    .patterns
+                                    .iter_mut()
+                                    .find(|item| item.id == pattern.id)
+                                    .and_then(|pattern| pattern.parts.get_mut(index))
+                                {
+                                    part.enabled = enabled;
+                                }
+                                self.mark_project_modified();
+                            }
+                            if has_part_updates || has_enabled_updates {
                                 self.sync_pattern_arrangement_with_engine();
                             }
                         }
@@ -6854,6 +7161,93 @@ impl eframe::App for DawApp {
                 ui.group(|ui| {
                     ui.heading("⚙ Settings");
                     ui.add_space(8.0);
+
+                    ui.group(|ui| {
+                        ui.label(egui::RichText::new("🔊 Audio").strong().size(16.0));
+                        ui.add_space(4.0);
+                        let previous_input = self.settings.audio_input_device.clone();
+                        let previous_output = self.settings.audio_output_device.clone();
+                        let mut input_choice = previous_input.clone();
+                        let mut output_choice = previous_output.clone();
+                        ui.horizontal(|ui| {
+                            ui.label("Audio Input");
+                            egui::ComboBox::from_id_salt("settings_audio_input")
+                                .selected_text(
+                                    input_choice
+                                        .as_deref()
+                                        .unwrap_or("Default / None"),
+                                )
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut input_choice,
+                                        None,
+                                        "Default / None",
+                                    );
+                                    for device in &self.audio_input_devices {
+                                        ui.selectable_value(
+                                            &mut input_choice,
+                                            Some(device.clone()),
+                                            device,
+                                        );
+                                    }
+                                });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Audio Output");
+                            egui::ComboBox::from_id_salt("settings_audio_output")
+                                .selected_text(
+                                    output_choice
+                                        .as_deref()
+                                        .unwrap_or("System Default"),
+                                )
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut output_choice,
+                                        None,
+                                        "System Default",
+                                    );
+                                    for device in &self.audio_output_devices {
+                                        ui.selectable_value(
+                                            &mut output_choice,
+                                            Some(device.clone()),
+                                            device,
+                                        );
+                                    }
+                                });
+                        });
+                        if self.audio_input_devices.is_empty() {
+                            ui.label(
+                                egui::RichText::new("No audio input devices are available.")
+                                    .small()
+                                    .color(egui::Color32::GRAY),
+                            );
+                        }
+                        if self.audio_output_devices.is_empty() {
+                            ui.label(
+                                egui::RichText::new("No audio output devices are available.")
+                                    .small()
+                                    .color(egui::Color32::GRAY),
+                            );
+                        }
+                        ui.label(
+                            egui::RichText::new(
+                                "The selected input is opened for capture; recording is not currently implemented.",
+                            )
+                            .small()
+                            .color(egui::Color32::GRAY),
+                        );
+                        if input_choice != previous_input || output_choice != previous_output {
+                            self.select_audio_devices(input_choice, output_choice);
+                        }
+                        if let Some(status) = &self.audio_device_status {
+                            ui.colored_label(egui::Color32::from_rgb(145, 205, 215), status);
+                        }
+                        if let Some(error) = &self.engine_error {
+                            ui.colored_label(egui::Color32::LIGHT_RED, error);
+                        }
+                    });
+
+                    ui.add_space(12.0);
 
                     // VST Plugin Custom Paths
                     ui.group(|ui| {

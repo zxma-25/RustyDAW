@@ -130,6 +130,7 @@ pub struct ArrangementOutput {
     pub open_editor_pattern_part_idx: Option<usize>,
     pub pattern_clip_options: Option<(u64, egui::Pos2)>,
     pub delete_clip_id: Option<u64>,
+    pub bypassed_lane: Option<usize>,
     pub modified: bool,
 }
 
@@ -797,18 +798,27 @@ impl<'a> ArrangementWidget<'a> {
 
             let is_selected = self.state.selected_clip_ids.contains(&clip.id)
                 || self.state.selected_clip_id == Some(clip.id);
+            let lane_enabled = self.arrangement.is_lane_enabled(clip.lane_idx);
             let clip_color =
                 Color32::from_rgb(clip.color_rgb.0, clip.color_rgb.1, clip.color_rgb.2);
             let fill_color = Color32::from_rgba_unmultiplied(
                 clip.color_rgb.0,
                 clip.color_rgb.1,
                 clip.color_rgb.2,
-                if is_selected { 75 } else { 50 },
+                if lane_enabled {
+                    if is_selected { 75 } else { 50 }
+                } else if is_selected {
+                    35
+                } else {
+                    18
+                },
             );
 
             // Clip Body Box
             painter.rect_filled(clip_rect, 4.0, fill_color);
-            let border_stroke = if is_selected {
+            let border_stroke = if !lane_enabled {
+                Stroke::new(1.0, Color32::from_rgb(90, 95, 105))
+            } else if is_selected {
                 Stroke::new(2.0, Color32::WHITE)
             } else {
                 Stroke::new(1.2, clip_color)
@@ -832,7 +842,11 @@ impl<'a> ArrangementWidget<'a> {
                 egui::Align2::LEFT_TOP,
                 title_text,
                 egui::FontId::monospace(10.0),
-                Color32::from_rgb(235, 240, 250),
+                if lane_enabled {
+                    Color32::from_rgb(235, 240, 250)
+                } else {
+                    Color32::from_rgb(125, 130, 140)
+                },
             );
 
             // Mini Visualization Inside Clip Body
@@ -863,7 +877,7 @@ impl<'a> ArrangementWidget<'a> {
                                                 clip.color_rgb.0,
                                                 clip.color_rgb.1,
                                                 clip.color_rgb.2,
-                                                180,
+                                                if lane_enabled { 180 } else { 45 },
                                             ),
                                         ),
                                     );
@@ -894,7 +908,12 @@ impl<'a> ArrangementWidget<'a> {
                                     painter.rect_filled(
                                         note_rect,
                                         1.0,
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 210),
+                                        Color32::from_rgba_unmultiplied(
+                                            255,
+                                            255,
+                                            255,
+                                            if lane_enabled { 210 } else { 55 },
+                                        ),
                                     );
                                 }
                             }
@@ -937,7 +956,11 @@ impl<'a> ArrangementWidget<'a> {
                                         egui::Align2::LEFT_CENTER,
                                         format!("{} · {}", part.midi_clip.name, mixer_name),
                                         egui::FontId::proportional(8.0),
-                                        Color32::from_rgb(225, 232, 240),
+                                        if lane_enabled && part.enabled {
+                                            Color32::from_rgb(225, 232, 240)
+                                        } else {
+                                            Color32::from_rgb(125, 130, 140)
+                                        },
                                     );
                                 }
                                 let notes_rect = Rect::from_min_max(
@@ -970,7 +993,12 @@ impl<'a> ArrangementWidget<'a> {
                                         painter.rect_filled(
                                             note_rect,
                                             1.0,
-                                            Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+                                            Color32::from_rgba_unmultiplied(
+                                                255,
+                                                255,
+                                                255,
+                                                if lane_enabled && part.enabled { 220 } else { 55 },
+                                            ),
                                         );
                                     }
                                 }
@@ -1087,12 +1115,54 @@ impl<'a> ArrangementWidget<'a> {
             );
             let (r, g, b) = LANE_COLORS[i % LANE_COLORS.len()];
             painter.rect_filled(accent_rect, 0.0, Color32::from_rgb(r, g, b));
+            let dot_center = pos2(grid_min_x - 17.0, lane_y + self.state.lane_height / 2.0);
+            let dot_rect = Rect::from_center_size(dot_center, vec2(24.0, 24.0));
+            let dot_response = ui.interact(
+                dot_rect,
+                ui.make_persistent_id(("playlist_lane_enabled", i)),
+                Sense::click(),
+            );
+            let lane_enabled = self.arrangement.is_lane_enabled(i);
+            if dot_response.clicked() {
+                self.arrangement.set_lane_enabled(i, !lane_enabled);
+                if lane_enabled {
+                    output.bypassed_lane = Some(i);
+                }
+                output.modified = true;
+            }
+            let dot_color = if lane_enabled {
+                Color32::from_rgb(0, 210, 220)
+            } else {
+                Color32::from_rgb(100, 105, 115)
+            };
+            painter.circle_filled(dot_center, 5.5, dot_color);
+            painter.circle_stroke(
+                dot_center,
+                7.0,
+                Stroke::new(
+                    1.0,
+                    if dot_response.hovered() {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgb(65, 72, 82)
+                    },
+                ),
+            );
+            dot_response.on_hover_text(if lane_enabled {
+                "Lane enabled - click to bypass"
+            } else {
+                "Lane bypassed - click to enable"
+            });
             painter.text(
                 pos2(rect.min.x + 12.0, lane_y + 8.0),
                 egui::Align2::LEFT_TOP,
                 format!("Lane {}", i + 1),
                 egui::FontId::proportional(12.5),
-                Color32::from_rgb(230, 235, 245),
+                if lane_enabled {
+                    Color32::from_rgb(230, 235, 245)
+                } else {
+                    Color32::from_rgb(125, 130, 140)
+                },
             );
             painter.text(
                 pos2(rect.min.x + 12.0, lane_y + 26.0),

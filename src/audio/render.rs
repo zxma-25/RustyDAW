@@ -401,6 +401,50 @@ mod tests {
     }
 
     #[test]
+    fn offline_render_bypasses_disabled_lanes_and_pattern_parts() {
+        let lane_path = std::env::temp_dir().join(format!(
+            "oxide-offline-muted-lane-{}.wav",
+            std::process::id()
+        ));
+        let mut lane_config = test_config();
+        lane_config.arrangement.set_lane_enabled(0, false);
+        render_to_wav(lane_config, &lane_path).unwrap();
+        let mut lane_reader = hound::WavReader::open(&lane_path).unwrap();
+        assert!(
+            lane_reader
+                .samples::<i16>()
+                .all(|sample| sample.unwrap() == 0)
+        );
+        drop(lane_reader);
+        std::fs::remove_file(lane_path).unwrap();
+
+        let pattern_path = std::env::temp_dir().join(format!(
+            "oxide-offline-muted-pattern-part-{}.wav",
+            std::process::id()
+        ));
+        let mut pattern_config = test_config();
+        pattern_config.arrangement.clips.clear();
+        let mut pattern = MidiPattern::new(1, "Muted part");
+        let mut midi = MidiClip::new("Silent", 4.0);
+        midi.add_note(69, 0.0, 1.0, 110);
+        pattern.add_part(0, midi).unwrap();
+        pattern.parts[0].enabled = false;
+        pattern
+            .place_as_clip(&mut pattern_config.arrangement, 0.0, 4)
+            .unwrap();
+        pattern_config.patterns.push(pattern);
+        render_to_wav(pattern_config, &pattern_path).unwrap();
+        let mut pattern_reader = hound::WavReader::open(&pattern_path).unwrap();
+        assert!(
+            pattern_reader
+                .samples::<i16>()
+                .all(|sample| sample.unwrap() == 0)
+        );
+        drop(pattern_reader);
+        std::fs::remove_file(pattern_path).unwrap();
+    }
+
+    #[test]
     fn offline_render_encodes_pattern_audio_as_mp3() {
         let path = std::env::temp_dir().join(format!(
             "oxide-offline-mp3-render-{}.mp3",

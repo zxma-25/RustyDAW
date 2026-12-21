@@ -9,6 +9,8 @@ pub struct DawSettings {
     pub track_pans: [f32; 4],
     pub vst_custom_paths: Vec<PathBuf>,
     pub drumkit_custom_paths: Vec<PathBuf>,
+    pub audio_input_device: Option<String>,
+    pub audio_output_device: Option<String>,
 }
 
 impl Default for DawSettings {
@@ -20,6 +22,8 @@ impl Default for DawSettings {
             track_pans: [0.0, -0.15, 0.15, 0.0],
             vst_custom_paths: Vec::new(),
             drumkit_custom_paths: Vec::new(),
+            audio_input_device: None,
+            audio_output_device: None,
         }
     }
 }
@@ -53,6 +57,12 @@ impl DawSettings {
                             if let Ok(num) = val.parse::<f64>() {
                                 settings.bpm = num.clamp(30.0, 300.0);
                             }
+                        }
+                        "audio_input_device" => {
+                            settings.audio_input_device = parse_setting_string(v);
+                        }
+                        "audio_output_device" => {
+                            settings.audio_output_device = parse_setting_string(v);
                         }
                         "track_vol_0" => {
                             if let Ok(num) = val.parse::<f32>() {
@@ -132,7 +142,9 @@ impl DawSettings {
              track_pan_0 = {:.3}\n\
              track_pan_1 = {:.3}\n\
              track_pan_2 = {:.3}\n\
-             track_pan_3 = {:.3}\n",
+             track_pan_3 = {:.3}\n\
+             audio_input_device = {}\n\
+             audio_output_device = {}\n",
             self.volume,
             self.bpm,
             self.track_volumes[0],
@@ -143,6 +155,8 @@ impl DawSettings {
             self.track_pans[1],
             self.track_pans[2],
             self.track_pans[3],
+            encode_setting_string(self.audio_input_device.as_deref()),
+            encode_setting_string(self.audio_output_device.as_deref()),
         );
 
         for (idx, p) in self.vst_custom_paths.iter().enumerate() {
@@ -154,6 +168,20 @@ impl DawSettings {
 
         fs::write(path, content).map_err(|e| format!("Failed to write settings: {e}"))
     }
+}
+
+fn parse_setting_string(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() || value == "\"\"" {
+        return None;
+    }
+    serde_json::from_str::<String>(value)
+        .ok()
+        .or_else(|| Some(value.trim_matches('"').to_string()))
+}
+
+fn encode_setting_string(value: Option<&str>) -> String {
+    serde_json::to_string(value.unwrap_or_default()).unwrap_or_else(|_| "\"\"".to_string())
 }
 
 #[cfg(test)]
@@ -169,6 +197,8 @@ mod tests {
             track_pans: [-0.25, 0.5, 0.0, -0.75],
             vst_custom_paths: vec![PathBuf::from("/custom/vst1"), PathBuf::from("/custom/vst2")],
             drumkit_custom_paths: vec![PathBuf::from("/custom/drumkit1")],
+            audio_input_device: Some("Input \"A\"".to_string()),
+            audio_output_device: Some("Output B".to_string()),
         };
 
         let temp_dir = std::env::temp_dir();
@@ -190,6 +220,8 @@ mod tests {
         assert_eq!(loaded.vst_custom_paths[1], PathBuf::from("/custom/vst2"));
         assert_eq!(loaded.drumkit_custom_paths.len(), 1);
         assert_eq!(loaded.drumkit_custom_paths[0], PathBuf::from("/custom/drumkit1"));
+        assert_eq!(loaded.audio_input_device.as_deref(), Some("Input \"A\""));
+        assert_eq!(loaded.audio_output_device.as_deref(), Some("Output B"));
 
         let _ = fs::remove_file(path);
     }
@@ -207,5 +239,7 @@ mod tests {
         fs::remove_file(path).unwrap();
         assert_eq!(loaded.volume, 0.8);
         assert_eq!(loaded.bpm, DawSettings::default().bpm);
+        assert_eq!(loaded.audio_input_device, None);
+        assert_eq!(loaded.audio_output_device, None);
     }
 }

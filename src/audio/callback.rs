@@ -1,7 +1,7 @@
 use super::arrangement::{Arrangement, ArrangementClipKind};
 use super::clock::TransportClock;
 use super::effects::TrackEffects;
-use super::messages::{AudioCommand, AudioTelemetry, PlaybackSource};
+use super::messages::{AudioCommand, AudioTelemetry, MidiBypassTarget, PlaybackSource};
 use super::synth::{InstrumentSample, MidiEvent, PluginKind, SynthVoice};
 use super::track::{MAX_TRACKS, TrackChannelStrip, is_track_active};
 use super::vst_host::{EXTERNAL_PLUGIN_BLOCK_SIZE, ExternalPluginManager, HostedMidiEvent};
@@ -15,6 +15,9 @@ struct PendingExternalNoteOff {
     track_idx: usize,
     pitch: u8,
     end_beat: f64,
+    lane_idx: usize,
+    pattern_id: Option<u64>,
+    pattern_part_idx: Option<usize>,
 }
 
 struct SamplePreview {
@@ -269,6 +272,52 @@ impl AudioProcessor {
         }
     }
 
+    fn bypass_midi_source(&mut self, target: MidiBypassTarget) {
+        let playback_source = self.playback_source;
+        let matches = |lane_idx, pattern_id, pattern_part_idx| match target {
+            MidiBypassTarget::PlaylistLane(target_lane) => {
+                playback_source == PlaybackSource::Playlist && lane_idx == target_lane
+            }
+            MidiBypassTarget::PatternPart {
+                pattern_id: target_pattern,
+                part_idx: target_part,
+            } => {
+                pattern_id == Some(target_pattern) && pattern_part_idx == Some(target_part)
+            }
+        };
+        for voice in &mut self.synth_voices {
+            if voice.active
+                && matches(
+                    voice.event.lane_idx,
+                    voice.event.pattern_id,
+                    voice.event.pattern_part_idx,
+                )
+            {
+                voice.active = false;
+            }
+        }
+        let manager = self.plugin_manager.clone();
+        for pending in &mut self.pending_external_note_offs {
+            let Some(note) = *pending else {
+                continue;
+            };
+            if !matches(note.lane_idx, note.pattern_id, note.pattern_part_idx) {
+                continue;
+            }
+            if let Some(manager) = &manager {
+                let mut left = [0.0];
+                let mut right = [0.0];
+                let mut outputs: [&mut [f32]; 2] = [&mut left, &mut right];
+                let _ = manager.process_instrument(
+                    note.slot_id,
+                    &mut outputs,
+                    &[HostedMidiEvent::note_off(0, note.pitch)],
+                );
+            }
+            *pending = None;
+        }
+    }
+
     fn schedule_external_note_off(&mut self, note: PendingExternalNoteOff) -> bool {
         if let Some(slot) = self
             .pending_external_note_offs
@@ -405,6 +454,9 @@ impl AudioProcessor {
                         track_idx: event.track_idx,
                         pitch: event.pitch,
                         end_beat: event.end_beat,
+                        lane_idx: event.lane_idx,
+                        pattern_id: event.pattern_id,
+                        pattern_part_idx: event.pattern_part_idx,
                     });
                 }
             }
@@ -590,6 +642,7 @@ impl AudioProcessor {
                         self.last_midi_beat = beat;
                     }
                 }
+                AudioCommand::BypassMidiSource(target) => self.bypass_midi_source(target),
                 AudioCommand::UpdateInstrumentSamples(samples) => {
                     self.instrument_samples = samples;
                 }
@@ -675,6 +728,7 @@ impl AudioProcessor {
                             let beat_in_clip = total_beats - clip.start_beat;
                             if clip.kind == ArrangementClipKind::Audio
                                 && play_clip
+                                && arr.is_lane_enabled(clip.lane_idx)
                                 && clip.mixer_track_idx < MAX_TRACKS
                             {
                                 if let Some(audio) = &clip.audio_clip {
@@ -999,7 +1053,7 @@ mod tests {
         }
         assert!(
             commands
-                .push(AudioCommand::UpdateArrangement(Arc::new(arrangement)))
+                .push(AudioCommand::UpdateArrangement(Arc::new(arrangement.clone())))
                 .is_ok()
         );
         assert!(
@@ -1020,6 +1074,15 @@ mod tests {
         );
         processor.process_buffer(&mut output);
         assert!(output.iter().any(|sample| sample.abs() > 0.0));
+
+        arrangement.set_lane_enabled(3, false);
+        assert!(
+            commands
+                .push(AudioCommand::UpdateArrangement(Arc::new(arrangement)))
+                .is_ok()
+        );
+        processor.process_buffer(&mut output);
+        assert!(output.iter().all(|sample| *sample == 0.0));
     }
 
     #[test]
@@ -1042,6 +1105,9 @@ mod tests {
             track_idx: 0,
             gain: 1.0,
             instrument: InstrumentConfig::default(),
+            lane_idx: 0,
+            pattern_id: None,
+            pattern_part_idx: None,
         }]);
         commands
             .push(AudioCommand::UpdateMidiEvents {
@@ -1088,6 +1154,9 @@ mod tests {
             track_idx: 2,
             pitch: 60,
             end_beat: 1.0,
+            lane_idx: 0,
+            pattern_id: None,
+            pattern_part_idx: None,
         });
 
         assert!(processor.take_due_external_note_off(0.999).is_none());
@@ -1138,6 +1207,9 @@ mod tests {
                 sample_playback_mode: SamplePlaybackMode::OneShot,
                 synth: SynthConfig::default(),
             },
+            lane_idx: 0,
+            pattern_id: None,
+            pattern_part_idx: None,
         }]);
         commands
             .push(AudioCommand::UpdateMidiEvents {
@@ -1242,6 +1314,9 @@ mod tests {
                 track_idx: 0,
                 gain: 1.0,
                 instrument: InstrumentConfig::default(),
+                lane_idx: 0,
+                pattern_id: None,
+                pattern_part_idx: None,
             });
         }
         let events: Arc<[MidiEvent]> = Arc::from(events_vec);
@@ -1351,6 +1426,9 @@ mod tests {
             track_idx: 0,
             gain: 1.0,
             instrument: InstrumentConfig::default(),
+            lane_idx: 0,
+            pattern_id: None,
+            pattern_part_idx: None,
         };
         commands
             .push(AudioCommand::UpdateMidiEvents {

@@ -14,6 +14,12 @@ pub enum PlaybackSource {
     Pattern,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MidiBypassTarget {
+    PlaylistLane(usize),
+    PatternPart { pattern_id: u64, part_idx: usize },
+}
+
 /// Commands sent from UI (Producer) to the real-time Audio Thread (Consumer).
 #[allow(dead_code)]
 #[derive(Clone)]
@@ -76,6 +82,7 @@ pub enum AudioCommand {
         source: PlaybackSource,
         events: Arc<[MidiEvent]>,
     },
+    BypassMidiSource(MidiBypassTarget),
     UpdateInstrumentSamples(Arc<[InstrumentSample]>),
 }
 

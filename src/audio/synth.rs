@@ -553,11 +553,17 @@ pub struct MidiEvent {
     pub track_idx: usize,
     pub gain: f32,
     pub instrument: InstrumentConfig,
+    pub lane_idx: usize,
+    pub pattern_id: Option<u64>,
+    pub pattern_part_idx: Option<usize>,
 }
 
 pub fn compile_midi_events(arrangement: &Arrangement, patterns: &[MidiPattern]) -> Vec<MidiEvent> {
     let mut events = Vec::new();
     for clip in &arrangement.clips {
+        if !arrangement.is_lane_enabled(clip.lane_idx) {
+            continue;
+        }
         match clip.kind {
             ArrangementClipKind::Midi => {
                 if let Some(midi_clip) = &clip.midi_clip {
@@ -568,6 +574,9 @@ pub fn compile_midi_events(arrangement: &Arrangement, patterns: &[MidiPattern]) 
                         clip.mixer_track_idx,
                         clip.midi_gain,
                         InstrumentConfig::default(),
+                        clip.lane_idx,
+                        None,
+                        None,
                     );
                 }
             }
@@ -578,7 +587,10 @@ pub fn compile_midi_events(arrangement: &Arrangement, patterns: &[MidiPattern]) 
                 else {
                     continue;
                 };
-                for part in &pattern.parts {
+                for (part_idx, part) in pattern.parts.iter().enumerate() {
+                    if !part.enabled {
+                        continue;
+                    }
                     append_notes(
                         &mut events,
                         part.midi_clip.notes.iter(),
@@ -586,6 +598,9 @@ pub fn compile_midi_events(arrangement: &Arrangement, patterns: &[MidiPattern]) 
                         part.track_idx,
                         part.volume,
                         part.instrument,
+                        clip.lane_idx,
+                        Some(pattern.id),
+                        Some(part_idx),
                     );
                 }
             }
@@ -603,6 +618,9 @@ fn append_notes<'a>(
     track_idx: usize,
     gain: f32,
     instrument: InstrumentConfig,
+    lane_idx: usize,
+    pattern_id: Option<u64>,
+    pattern_part_idx: Option<usize>,
 ) {
     if track_idx >= MAX_TRACKS || !gain.is_finite() || gain <= 0.0 {
         return;
@@ -619,6 +637,9 @@ fn append_notes<'a>(
                 track_idx,
                 gain: gain.clamp(0.0, 2.0),
                 instrument,
+                lane_idx,
+                pattern_id,
+                pattern_part_idx,
             },
         )
     }));
@@ -707,6 +728,9 @@ impl Default for SynthVoice {
                 track_idx: 0,
                 gain: 1.0,
                 instrument: InstrumentConfig::default(),
+                lane_idx: 0,
+                pattern_id: None,
+                pattern_part_idx: None,
             },
             phases: [[0.0; 4]; 4],
             phase_increments: [[0.0; 4]; 4],
@@ -1021,6 +1045,36 @@ mod tests {
     }
 
     #[test]
+    fn disabled_playlist_lanes_and_pattern_parts_are_omitted_from_midi_events() {
+        let mut midi = MidiClip::new("Lead", 4.0);
+        midi.add_note(60, 0.0, 1.0, 100);
+        let mut arrangement = Arrangement::new(4);
+        arrangement.set_lane_enabled(0, false);
+        arrangement.add_clip(ArrangementClip::new_midi(
+            0,
+            "Lead",
+            0,
+            0.0,
+            midi.clone(),
+            (0, 0, 0),
+        ));
+        let mut pattern = MidiPattern::new(1, "Muted part");
+        pattern.add_part(0, midi).unwrap();
+        pattern.parts[0].enabled = false;
+        arrangement.add_clip(ArrangementClip::new_pattern_clip(
+            0,
+            pattern.id,
+            "Muted part",
+            1,
+            0.0,
+            4.0,
+            (0, 0, 0),
+        ));
+
+        assert!(compile_midi_events(&arrangement, &[pattern]).is_empty());
+    }
+
+    #[test]
     fn oscillator_synth_generates_nonzero_samples() {
         let mut voice = SynthVoice::default();
         voice.start(
@@ -1032,6 +1086,9 @@ mod tests {
                 track_idx: 0,
                 gain: 1.0,
                 instrument: InstrumentConfig::default(),
+                lane_idx: 0,
+                pattern_id: None,
+                pattern_part_idx: None,
             },
             44_100.0,
             &[],
@@ -1063,13 +1120,16 @@ mod tests {
             velocity: 127,
             track_idx: 0,
             gain: 1.0,
-            instrument: InstrumentConfig {
-                plugin: PluginKind::AudioSampler,
-                sample_id: Some(7),
-                sample_playback_mode: mode,
-                ..InstrumentConfig::default()
-            },
-        };
+                instrument: InstrumentConfig {
+                    plugin: PluginKind::AudioSampler,
+                    sample_id: Some(7),
+                    sample_playback_mode: mode,
+                    ..InstrumentConfig::default()
+                },
+                lane_idx: 0,
+                pattern_id: None,
+                pattern_part_idx: None,
+            };
 
         let mut one_shot = SynthVoice::default();
         one_shot.start(make_event(SamplePlaybackMode::OneShot), 1_000.0, &samples);
@@ -1096,6 +1156,9 @@ mod tests {
                 track_idx: 0,
                 gain: 1.0,
                 instrument,
+                lane_idx: 0,
+                pattern_id: None,
+                pattern_part_idx: None,
             },
             44_100.0,
             &[],
@@ -1169,6 +1232,9 @@ mod tests {
                 track_idx: 0,
                 gain: 1.0,
                 instrument,
+                lane_idx: 0,
+                pattern_id: None,
+                pattern_part_idx: None,
             },
             sample_rate,
             &[],
@@ -1247,6 +1313,9 @@ mod tests {
                 track_idx: 0,
                 gain: 1.0,
                 instrument,
+                lane_idx: 0,
+                pattern_id: None,
+                pattern_part_idx: None,
             },
             sample_rate,
             &[],
@@ -1280,6 +1349,9 @@ mod tests {
                 track_idx: 0,
                 gain: 1.0,
                 instrument,
+                lane_idx: 0,
+                pattern_id: None,
+                pattern_part_idx: None,
             },
             sample_rate,
             &[],
@@ -1340,6 +1412,9 @@ mod tests {
                 track_idx: 0,
                 gain: 1.0,
                 instrument: mono_instrument,
+                lane_idx: 0,
+                pattern_id: None,
+                pattern_part_idx: None,
             },
             sample_rate,
             &[],
@@ -1377,6 +1452,9 @@ mod tests {
                 track_idx: 0,
                 gain: 1.0,
                 instrument: unison_instrument,
+                lane_idx: 0,
+                pattern_id: None,
+                pattern_part_idx: None,
             },
             sample_rate,
             &[],
