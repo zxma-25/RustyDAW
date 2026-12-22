@@ -459,7 +459,7 @@ impl PluginKind {
         match self {
             Self::OxideSynth => "OxyGen Synth",
             Self::AudioSampler => "Audio Sampler",
-            Self::FluxSampler => "Flux (Sampler)",
+            Self::FluxSampler => "Flux",
             Self::ExternalVst2(_) => "External VST2",
             Self::ExternalVst3(_) => "External VST3",
             Self::ExternalClap(_) => "External CLAP",

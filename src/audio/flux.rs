@@ -293,7 +293,53 @@ pub fn midi_note_name(note: u8) -> String {
     format!("{name}{octave}")
 }
 
-/// Lock-free, `Copy` per-voice playback state for Flux (Sampler), shared between
+/// Detect transient peaks in stereo interleaved `samples` within `start_frame..end_frame`
+/// and create contiguous slices covering that region.
+pub fn slice_by_transients_in_region(
+    samples: &[f32],
+    sample_rate: u32,
+    start_frame: usize,
+    end_frame: usize,
+    sensitivity: f32,
+    max_slices: usize,
+) -> Vec<FluxSlice> {
+    let total_frames = samples.len() / 2;
+    if total_frames == 0 {
+        return Vec::new();
+    }
+    let start_frame = start_frame.min(total_frames.saturating_sub(1));
+    let end_frame = end_frame.clamp(start_frame + 1, total_frames);
+    let region_samples = &samples[start_frame * 2..end_frame * 2];
+    let mut slices = slice_by_transients(region_samples, sample_rate, sensitivity, max_slices);
+    for slice in &mut slices {
+        slice.start_frame += start_frame;
+        slice.end_frame += start_frame;
+    }
+    slices
+}
+
+/// Shift slice at `index` by `delta_frames`, preserving its duration and clamping to `0..total_frames`.
+pub fn move_slice(
+    slices: &[FluxSlice],
+    index: usize,
+    delta_frames: isize,
+    total_frames: usize,
+) -> Vec<FluxSlice> {
+    if total_frames == 0 || index >= slices.len() {
+        return slices.to_vec();
+    }
+    let mut out = slices.to_vec();
+    let slice = &mut out[index];
+    let len = slice.len_frames().min(total_frames);
+    let max_start = total_frames.saturating_sub(len);
+    let new_start = (slice.start_frame as isize + delta_frames)
+        .clamp(0, max_start as isize) as usize;
+    slice.start_frame = new_start;
+    slice.end_frame = new_start + len;
+    out
+}
+
+/// Lock-free, `Copy` per-voice playback state for Flux, shared between
 /// real-time MIDI playback (`SynthVoice`) and direct pad auditioning (`AudioProcessor`).
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FluxVoiceState {

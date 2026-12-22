@@ -1915,7 +1915,7 @@ impl DawApp {
         self.sync_arrangement_with_engine();
         self.mark_project_modified();
         self.pattern_status_message =
-            Some(format!("Loaded '{clip_name}' into Flux (Sampler)."));
+            Some(format!("Loaded '{clip_name}' into Flux."));
     }
 
     fn load_instrument_sample_from_path(&mut self, pattern_id: u64, part_idx: usize) {

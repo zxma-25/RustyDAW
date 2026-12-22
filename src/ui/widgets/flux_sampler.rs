@@ -1,6 +1,6 @@
 use crate::audio::flux::{
     FluxSamplerState, MAX_FLUX_SLICES, add_slice_at_frame, clear_slices, midi_note_name,
-    remove_slice, slice_by_grid, slice_by_transients,
+    move_slice, remove_slice, slice_by_grid, slice_by_transients, slice_by_transients_in_region,
 };
 use crate::audio::{FilterType, SamplePlaybackMode};
 use eframe::egui::{self, Color32, Rect, Stroke, pos2, vec2};
@@ -14,6 +14,11 @@ pub struct FluxSamplerUiState {
     pub transient_sensitivity: f32,
     pub slice_add_mode: bool,
     pub dragging_boundary: Option<usize>,
+    pub dragging_slice: Option<(usize, usize)>,
+    pub drag_start_frame: usize,
+    pub chop_region_mode: bool,
+    pub chop_region_start: f32,
+    pub chop_region_end: f32,
 }
 
 impl Default for FluxSamplerUiState {
@@ -25,6 +30,11 @@ impl Default for FluxSamplerUiState {
             transient_sensitivity: 0.55,
             slice_add_mode: false,
             dragging_boundary: None,
+            dragging_slice: None,
+            drag_start_frame: 0,
+            chop_region_mode: false,
+            chop_region_start: 0.0,
+            chop_region_end: 1.0,
         }
     }
 }
@@ -55,7 +65,7 @@ pub fn show_flux_sampler_editor(
         .show(ui, |ui| {
             // Header
             ui.horizontal(|ui| {
-                ui.heading(egui::RichText::new("FLUX (SAMPLER)").strong().color(accent));
+                ui.heading(egui::RichText::new("FLUX").strong().color(accent));
                 ui.label(
                     egui::RichText::new("SAMPLE CHOPPER & SLICER")
                         .small()
@@ -168,14 +178,58 @@ pub fn show_flux_sampler_editor(
                     .clicked()
                 {
                     if let Some(sample) = &flux.sample {
-                        flux.slices = Arc::from(slice_by_transients(
-                            &sample.samples,
-                            sample.sample_rate,
-                            ui_state.transient_sensitivity,
-                            MAX_FLUX_SLICES,
-                        ));
+                        let new_slices = if ui_state.chop_region_mode {
+                            let r_start = (ui_state.chop_region_start.clamp(0.0, 0.99)
+                                * total_frames as f32) as usize;
+                            let r_end = (ui_state.chop_region_end.clamp(0.01, 1.0)
+                                * total_frames as f32) as usize;
+                            slice_by_transients_in_region(
+                                &sample.samples,
+                                sample.sample_rate,
+                                r_start,
+                                r_end.max(r_start + 1),
+                                ui_state.transient_sensitivity,
+                                MAX_FLUX_SLICES,
+                            )
+                        } else {
+                            slice_by_transients(
+                                &sample.samples,
+                                sample.sample_rate,
+                                ui_state.transient_sensitivity,
+                                MAX_FLUX_SLICES,
+                            )
+                        };
+                        flux.slices = Arc::from(new_slices);
                         ui_state.selected_slice_idx = 0;
                         output.modified = true;
+                    }
+                }
+                ui.toggle_value(&mut ui_state.chop_region_mode, "Region")
+                    .on_hover_text("When enabled, Auto Chop only targets the selected start/end region");
+                if ui_state.chop_region_mode {
+                    ui.label(egui::RichText::new("Start:").small());
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut ui_state.chop_region_start, 0.0..=0.99)
+                                .show_value(false),
+                        )
+                        .changed()
+                    {
+                        ui_state.chop_region_end = ui_state
+                            .chop_region_end
+                            .max((ui_state.chop_region_start + 0.01).min(1.0));
+                    }
+                    ui.label(egui::RichText::new("End:").small());
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut ui_state.chop_region_end, 0.01..=1.0)
+                                .show_value(false),
+                        )
+                        .changed()
+                    {
+                        ui_state.chop_region_start = ui_state
+                            .chop_region_start
+                            .min((ui_state.chop_region_end - 0.01).max(0.0));
                     }
                 }
                 ui.label(egui::RichText::new("Sens:").small());
@@ -313,6 +367,25 @@ pub fn show_flux_sampler_editor(
                             {
                                 slices_vec[sel_idx] = slice;
                                 flux.slices = Arc::from(slices_vec.clone());
+                                output.modified = true;
+                            }
+                            let nudge_frames = (sample_rate / 100).max(64) as isize;
+                            if ui
+                                .button("◀ Move")
+                                .on_hover_text("Shift slice earlier by 10ms")
+                                .clicked()
+                            {
+                                flux.slices =
+                                    Arc::from(move_slice(&flux.slices, sel_idx, -nudge_frames, total_frames));
+                                output.modified = true;
+                            }
+                            if ui
+                                .button("Move ▶")
+                                .on_hover_text("Shift slice later by 10ms")
+                                .clicked()
+                            {
+                                flux.slices =
+                                    Arc::from(move_slice(&flux.slices, sel_idx, nudge_frames, total_frames));
                                 output.modified = true;
                             }
                             if ui
@@ -671,7 +744,31 @@ fn draw_flux_waveform(
         }
     }
 
-    // Boundary drag interaction
+    // Highlight selected Auto Chop region if enabled
+    if ui_state.chop_region_mode {
+        let r_start = (ui_state.chop_region_start.clamp(0.0, 1.0) * total_frames as f32) as usize;
+        let r_end = (ui_state.chop_region_end.clamp(0.0, 1.0) * total_frames as f32) as usize;
+        let rx0 = frame_to_x(r_start).max(rect.min.x);
+        let rx1 = frame_to_x(r_end).min(rect.max.x);
+        if rx1 > rx0 {
+            let region_rect = Rect::from_min_max(pos2(rx0, rect.min.y), pos2(rx1, rect.max.y));
+            painter.rect_filled(
+                region_rect,
+                0.0,
+                Color32::from_rgba_unmultiplied(0, 215, 230, 22),
+            );
+            painter.line_segment(
+                [pos2(rx0, rect.min.y), pos2(rx0, rect.max.y)],
+                Stroke::new(1.5, accent_cyan),
+            );
+            painter.line_segment(
+                [pos2(rx1, rect.min.y), pos2(rx1, rect.max.y)],
+                Stroke::new(1.5, accent_cyan),
+            );
+        }
+    }
+
+    // Boundary drag or slice-body move interaction
     if response.drag_started() {
         if let Some(pos) = response.interact_pointer_pos() {
             let mut closest: Option<(usize, f32)> = None;
@@ -682,7 +779,22 @@ fn draw_flux_waveform(
                     closest = Some((idx, dist));
                 }
             }
-            ui_state.dragging_boundary = closest.map(|(idx, _)| idx);
+            if let Some((idx, _)) = closest {
+                ui_state.dragging_boundary = Some(idx);
+                ui_state.dragging_slice = None;
+            } else {
+                let frame = x_to_frame(pos.x);
+                if let Some(idx) = flux
+                    .slices
+                    .iter()
+                    .position(|s| frame >= s.start_frame && frame < s.end_frame)
+                {
+                    ui_state.selected_slice_idx = idx;
+                    ui_state.dragging_slice = Some((idx, flux.slices[idx].start_frame));
+                    ui_state.drag_start_frame = frame;
+                    ui_state.dragging_boundary = None;
+                }
+            }
         }
     }
     if response.dragged() {
@@ -701,10 +813,25 @@ fn draw_flux_waveform(
                     output.modified = true;
                 }
             }
+        } else if let (Some((slice_idx, orig_start)), Some(pos)) =
+            (ui_state.dragging_slice, response.interact_pointer_pos())
+        {
+            if let Some(current) = flux.slices.get(slice_idx) {
+                let curr_frame = x_to_frame(pos.x);
+                let target_start = (orig_start as isize
+                    + (curr_frame as isize - ui_state.drag_start_frame as isize))
+                    .max(0);
+                let delta = target_start - current.start_frame as isize;
+                if delta != 0 {
+                    flux.slices = Arc::from(move_slice(&flux.slices, slice_idx, delta, total_frames));
+                    output.modified = true;
+                }
+            }
         }
     }
     if response.drag_stopped() {
         ui_state.dragging_boundary = None;
+        ui_state.dragging_slice = None;
     }
 
     // Click interaction: split in split-mode / Shift+click, otherwise select & audition slice
