@@ -78,7 +78,159 @@ impl<'a> MixerConsole<'a> {
         let master_height = 360.0;
 
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+            ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+
+            // MASTER CHANNEL STRIP (on the left)
+            let (m_rect, m_resp) =
+                ui.allocate_exact_size(vec2(master_width, master_height), egui::Sense::click());
+            if m_resp.clicked() {
+                *self.selected_track_idx = MAX_TRACKS;
+                action.selected_track_changed = Some(MAX_TRACKS);
+            }
+
+            let m_painter = ui.painter_at(m_rect);
+            m_painter.rect_filled(m_rect, 4.0, Color32::from_rgb(32, 34, 44));
+            m_painter.rect_stroke(
+                m_rect,
+                4.0,
+                Stroke::new(1.0, Color32::from_rgb(60, 68, 85)),
+                egui::StrokeKind::Inside,
+            );
+
+            // Top Red/White Master Accent
+            let m_accent = Rect::from_min_size(m_rect.min, vec2(master_width, 3.0));
+            m_painter.rect_filled(m_accent, 4.0, Color32::from_rgb(255, 60, 80));
+
+            let mut m_child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(m_rect.shrink(4.0))
+                    .layout(egui::Layout::top_down(egui::Align::Center)),
+            );
+
+            m_child.add_space(3.0);
+            m_child.label(
+                egui::RichText::new("MASTER")
+                    .strong()
+                    .color(Color32::from_rgb(255, 80, 100)),
+            );
+            m_child.label(
+                egui::RichText::new("MAIN")
+                    .small()
+                    .color(Color32::from_rgb(150, 165, 185)),
+            );
+
+            m_child.add_space(6.0);
+
+            // Master Mute Button
+            let m_mute_fill = if *self.master_muted {
+                Color32::from_rgb(220, 45, 45)
+            } else {
+                Color32::from_rgb(45, 49, 58)
+            };
+            let m_mute_btn = egui::Button::new(
+                egui::RichText::new(if *self.master_muted { "MUTED" } else { "MUTE" })
+                    .small()
+                    .strong()
+                    .color(Color32::WHITE),
+            )
+            .fill(m_mute_fill);
+
+            let m_btn_w = (master_width - 12.0).clamp(72.0, 110.0);
+            if m_child.add_sized([m_btn_w, 20.0], m_mute_btn).clicked() {
+                *self.master_muted = !*self.master_muted;
+                action.master_mute_toggled = Some(*self.master_muted);
+            }
+
+            m_child.add_space(10.0);
+
+            // Master Meter & Fader
+            m_child.horizontal(|ui| {
+                ui.add(
+                    PeakMeter::new(self.master_meter_l, self.master_meter_r)
+                        .size(vec2(24.0, 128.0)),
+                );
+
+                ui.add_space(6.0);
+
+                ui.vertical(|ui| {
+                    let m_fader = egui::Slider::new(self.master_volume, 0.0..=1.0)
+                        .vertical()
+                        .show_value(false);
+
+                    if ui.add_sized([28.0, 128.0], m_fader).changed() {
+                        action.master_volume_changed = Some(*self.master_volume);
+                    }
+                });
+            });
+
+            m_child.add_space(4.0);
+
+            // Master dB Readout & 0 dB reset
+            let m_db = if *self.master_volume > 1e-4 {
+                20.0 * self.master_volume.log10()
+            } else {
+                -60.0
+            };
+            m_child.label(
+                egui::RichText::new(format!("{:.1} dB", m_db))
+                    .small()
+                    .monospace()
+                    .color(Color32::from_rgb(255, 210, 100)),
+            );
+
+            m_child.horizontal(|ui| {
+                let m_sub_w = ((master_width - 14.0) / 2.0).clamp(36.0, 52.0);
+                if ui
+                    .add_sized([m_sub_w, 16.0], egui::Button::new("0 dB").small())
+                    .clicked()
+                {
+                    *self.master_volume = 0.5;
+                    action.master_volume_changed = Some(0.5);
+                }
+
+                let m_fx_count = self.master_effects.added_plugins().len();
+                let m_fx_label = if m_fx_count > 0 {
+                    format!("FX ({m_fx_count})")
+                } else {
+                    "FX".to_string()
+                };
+                let m_fx_color = if m_fx_count > 0 {
+                    Color32::from_rgb(255, 140, 60)
+                } else {
+                    Color32::from_rgb(170, 180, 195)
+                };
+                if ui
+                    .add_sized(
+                        [m_sub_w, 16.0],
+                        egui::Button::new(
+                            egui::RichText::new(m_fx_label).small().color(m_fx_color),
+                        ),
+                    )
+                    .on_hover_text("Open Master Effect Plugins Rack")
+                    .clicked()
+                {
+                    *self.selected_track_idx = MAX_TRACKS;
+                    action.selected_track_changed = Some(MAX_TRACKS);
+                    action.open_effects_for_track = Some(MAX_TRACKS);
+                }
+            });
+
+            m_child.add_space(4.0);
+            m_child.separator();
+            m_child.add_space(2.0);
+
+            render_added_effects_row(
+                &mut m_child,
+                master_width - 8.0,
+                self.master_effects,
+                &mut action.master_effects_changed,
+                &mut action.open_effects_for_track,
+                &mut action.open_effect_editor,
+                MAX_TRACKS,
+            );
+
+            // Vertical Separator after Master Strip
+            ui.separator();
 
             // Render each Track Channel Strip
             for i in 0..*self.track_count {
@@ -127,32 +279,26 @@ impl<'a> MixerConsole<'a> {
                 );
 
                 // Top accent color bar
-                let accent_rect = Rect::from_min_size(rect.min, vec2(strip_width, 4.0));
+                let accent_rect = Rect::from_min_size(rect.min, vec2(strip_width, 3.0));
                 let (r, g, b) = meta.color_rgb;
                 painter.rect_filled(accent_rect, 4.0, Color32::from_rgb(r, g, b));
 
                 // Strip Content Child UI
                 let mut child = ui.new_child(
                     egui::UiBuilder::new()
-                        .max_rect(rect.shrink(5.0))
+                        .max_rect(rect.shrink(4.0))
                         .layout(egui::Layout::top_down(egui::Align::Center)),
                 );
 
                 child.add_space(3.0);
 
-                // Track Number & Type badge
-                child.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("#{}", meta.id + 1))
-                            .strong()
-                            .color(Color32::from_rgb(r, g, b)),
-                    );
-                    ui.label(
-                        egui::RichText::new(meta.track_type.name())
-                            .small()
-                            .color(Color32::from_rgb(160, 170, 185)),
-                    );
-                });
+                // Track Number (no Audio/MIDI label; routing depends on patterns)
+                child.label(
+                    egui::RichText::new(format!("#{}", meta.id + 1))
+                        .strong()
+                        .small()
+                        .color(Color32::from_rgb(r, g, b)),
+                );
 
                 // Track Name
                 if child
@@ -186,18 +332,15 @@ impl<'a> MixerConsole<'a> {
                     format!("R{:.0}%", (strip.pan * 100.0).round())
                 };
 
-                child.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Pan:").small());
-                    ui.label(
-                        egui::RichText::new(pan_text)
-                            .small()
-                            .color(Color32::from_rgb(0, 220, 200)),
-                    );
-                });
+                child.label(
+                    egui::RichText::new(pan_text)
+                        .small()
+                        .color(Color32::from_rgb(0, 220, 200)),
+                );
 
                 let pan_slider = egui::Slider::new(&mut strip.pan, -1.0..=1.0).show_value(false);
-                let pan_w = (strip_width - 20.0).clamp(70.0, 110.0);
-                if child.add_sized([pan_w, 16.0], pan_slider).changed() {
+                let pan_w = (strip_width - 14.0).clamp(56.0, 96.0);
+                if child.add_sized([pan_w, 14.0], pan_slider).changed() {
                     action.pan_changed = Some((i, strip.pan));
                 }
 
@@ -205,7 +348,7 @@ impl<'a> MixerConsole<'a> {
 
                 // Mute & Solo Buttons
                 child.horizontal(|ui| {
-                    let btn_w = ((strip_width - 16.0) / 2.0).clamp(38.0, 55.0);
+                    let btn_w = ((strip_width - 12.0) / 2.0).clamp(30.0, 46.0);
                     let mute_fill = if strip.muted {
                         Color32::from_rgb(220, 50, 50) // Red when muted
                     } else {
@@ -280,7 +423,7 @@ impl<'a> MixerConsole<'a> {
                 );
 
                 child.horizontal(|ui| {
-                    let btn_w = ((strip_width - 16.0) / 2.0).clamp(38.0, 55.0);
+                    let btn_w = ((strip_width - 12.0) / 2.0).clamp(30.0, 46.0);
                     if ui
                         .add_sized([btn_w, 16.0], egui::Button::new("0 dB").small())
                         .clicked()
@@ -337,168 +480,13 @@ impl<'a> MixerConsole<'a> {
                 );
             }
 
-            // Vertical Separator before Master Strip
-            ui.separator();
-
-            // MASTER CHANNEL STRIP
-            let (m_rect, m_resp) =
-                ui.allocate_exact_size(vec2(master_width, master_height), egui::Sense::click());
-            if m_resp.clicked() {
-                *self.selected_track_idx = MAX_TRACKS;
-                action.selected_track_changed = Some(MAX_TRACKS);
-            }
-
-            let m_painter = ui.painter_at(m_rect);
-            m_painter.rect_filled(m_rect, 4.0, Color32::from_rgb(32, 34, 44));
-            m_painter.rect_stroke(
-                m_rect,
-                4.0,
-                Stroke::new(1.2, Color32::from_rgb(60, 68, 85)),
-                egui::StrokeKind::Inside,
-            );
-
-            // Top Red/White Master Accent
-            let m_accent = Rect::from_min_size(m_rect.min, vec2(master_width, 4.0));
-            m_painter.rect_filled(m_accent, 4.0, Color32::from_rgb(255, 60, 80));
-
-            let mut m_child = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(m_rect.shrink(5.0))
-                    .layout(egui::Layout::top_down(egui::Align::Center)),
-            );
-
-            m_child.add_space(3.0);
-            m_child.label(
-                egui::RichText::new("MASTER BUS")
-                    .strong()
-                    .color(Color32::from_rgb(255, 80, 100)),
-            );
-            m_child.label(
-                egui::RichText::new("MAIN STEREO")
-                    .small()
-                    .color(Color32::from_rgb(170, 185, 205)),
-            );
-
-            m_child.add_space(6.0);
-
-            // Master Mute Button
-            let m_mute_fill = if *self.master_muted {
-                Color32::from_rgb(220, 45, 45)
-            } else {
-                Color32::from_rgb(50, 54, 65)
-            };
-            let m_mute_btn = egui::Button::new(
-                egui::RichText::new(if *self.master_muted {
-                    "🔇 MUTED"
-                } else {
-                    "🔊 MUTE"
-                })
-                .strong()
-                .color(Color32::WHITE),
-            )
-            .fill(m_mute_fill);
-
-            let m_btn_w = (master_width - 15.0).clamp(90.0, 130.0);
-            if m_child.add_sized([m_btn_w, 22.0], m_mute_btn).clicked() {
-                *self.master_muted = !*self.master_muted;
-                action.master_mute_toggled = Some(*self.master_muted);
-            }
-
-            m_child.add_space(10.0);
-
-            // Master Meter & Fader
-            m_child.horizontal(|ui| {
-                ui.add(
-                    PeakMeter::new(self.master_meter_l, self.master_meter_r)
-                        .size(vec2(28.0, 120.0)),
-                );
-
-                ui.add_space(6.0);
-
-                ui.vertical(|ui| {
-                    let m_fader = egui::Slider::new(self.master_volume, 0.0..=1.0)
-                        .vertical()
-                        .show_value(false);
-
-                    if ui.add_sized([34.0, 120.0], m_fader).changed() {
-                        action.master_volume_changed = Some(*self.master_volume);
-                    }
-                });
-            });
-
-            m_child.add_space(4.0);
-
-            // Master dB Readout & 0 dB reset
-            let m_db = if *self.master_volume > 1e-4 {
-                20.0 * self.master_volume.log10()
-            } else {
-                -60.0
-            };
-            m_child.label(
-                egui::RichText::new(format!("{:.1} dB", m_db))
-                    .small()
-                    .monospace()
-                    .color(Color32::from_rgb(255, 210, 100)),
-            );
-
-            m_child.horizontal(|ui| {
-                let m_sub_w = ((master_width - 15.0) / 2.0).clamp(42.0, 60.0);
-                if ui
-                    .add_sized([m_sub_w, 18.0], egui::Button::new("0 dB").small())
-                    .clicked()
-                {
-                    *self.master_volume = 0.5;
-                    action.master_volume_changed = Some(0.5);
-                }
-
-                let m_fx_count = self.master_effects.added_plugins().len();
-                let m_fx_label = if m_fx_count > 0 {
-                    format!("FX ({m_fx_count})")
-                } else {
-                    "FX".to_string()
-                };
-                let m_fx_color = if m_fx_count > 0 {
-                    Color32::from_rgb(255, 140, 60)
-                } else {
-                    Color32::from_rgb(170, 180, 195)
-                };
-                if ui
-                    .add_sized(
-                        [m_sub_w, 18.0],
-                        egui::Button::new(
-                            egui::RichText::new(m_fx_label).small().color(m_fx_color),
-                        ),
-                    )
-                    .on_hover_text("Open Master Effect Plugins Rack")
-                    .clicked()
-                {
-                    *self.selected_track_idx = MAX_TRACKS;
-                    action.selected_track_changed = Some(MAX_TRACKS);
-                    action.open_effects_for_track = Some(MAX_TRACKS);
-                }
-            });
-
-            m_child.add_space(4.0);
-            m_child.separator();
-            m_child.add_space(2.0);
-
-            render_added_effects_row(
-                &mut m_child,
-                master_width - 10.0,
-                self.master_effects,
-                &mut action.master_effects_changed,
-                &mut action.open_effects_for_track,
-                &mut action.open_effect_editor,
-                MAX_TRACKS,
-            );
-
             let add_track = ui
                 .add_enabled(
                     *self.track_count < MAX_TRACKS,
                     egui::Button::new("＋ Add Track").wrap(),
                 )
                 .on_hover_text(if *self.track_count < MAX_TRACKS {
-                    "Add a MIDI mixer track"
+                    "Add a mixer track"
                 } else {
                     "Maximum of 16 mixer tracks reached"
                 });
@@ -529,9 +517,9 @@ impl<'a> MixerConsole<'a> {
 
         let num_tracks = *self.track_count;
         let avail_w = ui.available_width();
-        let base_strip_width = 110.0;
-        let base_master_width = 125.0;
-        let spacing = 6.0;
+        let base_strip_width = 86.0;
+        let base_master_width = 104.0;
+        let spacing = 4.0;
         let needed_w = (num_tracks as f32 * (base_strip_width + spacing))
             + 12.0
             + base_master_width

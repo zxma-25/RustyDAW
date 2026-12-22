@@ -7890,6 +7890,14 @@ impl eframe::App for DawApp {
                         });
                         ui.label(format!("Current version: {}", env!("CARGO_PKG_VERSION")));
                         ui.label(&self.update_check_status);
+                        if self.update_install_rx.is_some() {
+                            ui.add(
+                                egui::ProgressBar::new(0.0)
+                                    .animate(true)
+                                    .text("Downloading & verifying update…")
+                                    .desired_width(260.0),
+                            );
+                        }
                         if let Some(release) = self.update_notification.clone() {
                             ui.horizontal(|ui| {
                                 if release.has_install_asset() && update::can_install_update() {
