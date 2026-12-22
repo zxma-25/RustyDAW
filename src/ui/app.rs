@@ -1,14 +1,15 @@
 use crate::audio::{
     Arrangement, ArrangementClip, ArrangementClipKind, AudioClip, AudioCommand, AudioEngine,
-    AudioEngineHandle, AudioTelemetry, DawSettings, EffectPluginKind, FilterType, InstrumentConfig,
-    InstrumentSample, MAX_TRACKS, MidiClip, PlaybackSource, PluginKind, SamplePlaybackMode,
-    SnapGrid, TrackChannelStrip, TrackEffectsConfig, TrackMetadata, TransportClock, Waveform,
-    compile_midi_events,
+    AudioEngineHandle, AudioTelemetry, DawSettings, EffectPluginKind, FilterType, FluxSamplerState,
+    InstrumentConfig, InstrumentSample, MAX_TRACKS, MidiClip, PlaybackSource, PluginKind,
+    SamplePlaybackMode, SnapGrid, TrackChannelStrip, TrackEffectsConfig, TrackMetadata,
+    TransportClock, Waveform, compile_midi_events,
     pattern::MidiPattern,
     project::{LoadedProject, ProjectCapture, ProjectSnapshot},
     render::{OfflineRenderConfig, render_to_mp3, render_to_wav},
 };
 use crate::ui::icons::{IconName, IconSet};
+use crate::ui::widgets::flux_sampler::{FluxSamplerUiState, show_flux_sampler_editor};
 use crate::ui::widgets::{
     ArrangementState, ArrangementWidget, MixerConsole, PianoRollState, PianoRollWidget,
     SidebarDragPayload, TimelineView, serum_adsr_screen, serum_filter_screen, serum_knob,
@@ -553,6 +554,9 @@ pub struct DawApp {
     plugin_editor_part: Option<(u64, usize)>,
     instrument_samples: Vec<InstrumentSample>,
     next_instrument_sample_id: u64,
+    flux_samplers: Vec<FluxSamplerState>,
+    next_flux_id: u64,
+    flux_ui_state: FluxSamplerUiState,
     instrument_sample_path_input: String,
     sample_preview_path: Option<PathBuf>,
     sample_preview_clip: Option<AudioClip>,
@@ -765,6 +769,9 @@ impl DawApp {
             plugin_editor_part: None,
             instrument_samples: Vec::new(),
             next_instrument_sample_id: 1,
+            flux_samplers: Vec::new(),
+            next_flux_id: 1,
+            flux_ui_state: FluxSamplerUiState::default(),
             instrument_sample_path_input: String::new(),
             sample_preview_path: None,
             sample_preview_clip: None,
@@ -1020,6 +1027,9 @@ impl DawApp {
         self.send_command(AudioCommand::UpdateInstrumentSamples(Arc::from(
             self.instrument_samples.clone(),
         )));
+        self.send_command(AudioCommand::UpdateFluxSamplers(Arc::from(
+            self.flux_samplers.clone(),
+        )));
         for command in [
             AudioCommand::SetVolume(self.volume),
             AudioCommand::Mute(self.muted),
@@ -1083,6 +1093,9 @@ impl DawApp {
         self.send_command(AudioCommand::UpdateInstrumentSamples(Arc::from(
             self.instrument_samples.clone(),
         )));
+        self.send_command(AudioCommand::UpdateFluxSamplers(Arc::from(
+            self.flux_samplers.clone(),
+        )));
     }
 
     fn sync_pattern_arrangement_with_engine(&mut self) {
@@ -1094,6 +1107,9 @@ impl DawApp {
         let midi_events = compile_midi_events(&pattern_arrangement, &self.patterns);
         self.send_command(AudioCommand::UpdateInstrumentSamples(Arc::from(
             self.instrument_samples.clone(),
+        )));
+        self.send_command(AudioCommand::UpdateFluxSamplers(Arc::from(
+            self.flux_samplers.clone(),
         )));
         self.send_command(AudioCommand::UpdatePatternArrangement(Arc::new(
             pattern_arrangement,
@@ -1288,6 +1304,26 @@ impl DawApp {
         self.pattern_status_message = Some("MIDI pattern deleted.".into());
     }
 
+    fn ensure_flux_sampler(&mut self, instrument: &mut InstrumentConfig) -> u64 {
+        if let Some(flux_id) = instrument.flux_id
+            && self.flux_samplers.iter().any(|flux| flux.id == flux_id)
+        {
+            return flux_id;
+        }
+        let flux_id = self.next_flux_id.max(1);
+        self.next_flux_id = flux_id.saturating_add(1).max(1);
+        self.flux_samplers.push(FluxSamplerState::new(flux_id));
+        instrument.flux_id = Some(flux_id);
+        self.sync_flux_samplers_with_engine();
+        flux_id
+    }
+
+    fn sync_flux_samplers_with_engine(&mut self) {
+        self.send_command(AudioCommand::UpdateFluxSamplers(Arc::from(
+            self.flux_samplers.clone(),
+        )));
+    }
+
     fn instrument_plugin_name(&self, plugin: PluginKind) -> String {
         resolve_instrument_plugin_name(&self.plugin_manager, plugin)
     }
@@ -1303,6 +1339,13 @@ impl DawApp {
         track_idx: usize,
         plugin: PluginKind,
     ) {
+        let mut instrument = InstrumentConfig {
+            plugin,
+            ..InstrumentConfig::default()
+        };
+        if plugin == PluginKind::FluxSampler {
+            self.ensure_flux_sampler(&mut instrument);
+        }
         let plugin_name = self.instrument_plugin_name(plugin);
         let Some(pattern) = self
             .patterns
@@ -1317,10 +1360,7 @@ impl DawApp {
         if let Err(error) = pattern.add_part_with_instrument(
             track_idx,
             MidiClip::new(&part_name, pattern.length_beats),
-            InstrumentConfig {
-                plugin,
-                ..InstrumentConfig::default()
-            },
+            instrument,
         ) {
             self.pattern_status_message = Some(error);
             return;
@@ -1340,10 +1380,13 @@ impl DawApp {
         let Some(target) = self.plugin_picker_target.take() else {
             return;
         };
-        let instrument = InstrumentConfig {
+        let mut instrument = InstrumentConfig {
             plugin: self.plugin_picker_selection,
             ..InstrumentConfig::default()
         };
+        if instrument.plugin == PluginKind::FluxSampler {
+            self.ensure_flux_sampler(&mut instrument);
+        }
         let plugin_name = self.instrument_plugin_name(instrument.plugin);
         match target {
             PluginPickerTarget::AddEmpty {
@@ -1774,6 +1817,16 @@ impl DawApp {
         clip: AudioClip,
     ) {
         self.stop_sample_preview();
+        let is_flux = self
+            .patterns
+            .iter()
+            .find(|pattern| pattern.id == pattern_id)
+            .and_then(|pattern| pattern.parts.get(part_idx))
+            .is_some_and(|part| part.instrument.plugin == PluginKind::FluxSampler);
+        if is_flux {
+            self.attach_flux_sample(pattern_id, part_idx, path, clip);
+            return;
+        }
         let Some(part) = self
             .patterns
             .iter_mut()
@@ -1807,6 +1860,61 @@ impl DawApp {
             "Loaded '{}' as an Audio Sampler instrument.",
             clip.name
         ));
+    }
+
+    fn attach_flux_sample(
+        &mut self,
+        pattern_id: u64,
+        part_idx: usize,
+        path: PathBuf,
+        clip: AudioClip,
+    ) {
+        let mut instrument = match self
+            .patterns
+            .iter()
+            .find(|pattern| pattern.id == pattern_id)
+            .and_then(|pattern| pattern.parts.get(part_idx))
+        {
+            Some(part) => part.instrument,
+            None => {
+                self.pattern_status_message =
+                    Some("The MIDI pattern no longer exists; sample was not assigned.".into());
+                return;
+            }
+        };
+        instrument.plugin = PluginKind::FluxSampler;
+        let flux_id = self.ensure_flux_sampler(&mut instrument);
+        let sample_id = self.next_instrument_sample_id;
+        self.next_instrument_sample_id = sample_id.saturating_add(1).max(1);
+        let clip_name = clip.name.clone();
+        let sample = InstrumentSample {
+            id: sample_id,
+            name: clip_name.clone(),
+            sample_rate: clip.sample_rate,
+            samples: Arc::clone(&clip.samples),
+        };
+        if let Some(flux) = self.flux_samplers.iter_mut().find(|f| f.id == flux_id) {
+            flux.set_sample(sample);
+        }
+        if let Some(part) = self
+            .patterns
+            .iter_mut()
+            .find(|pattern| pattern.id == pattern_id)
+            .and_then(|pattern| pattern.parts.get_mut(part_idx))
+        {
+            part.instrument = instrument;
+            part.midi_clip.name = PluginKind::FluxSampler.label().to_string();
+        }
+        self.flux_ui_state.selected_slice_idx = 0;
+        self.flux_ui_state.zoom = 1.0;
+        self.flux_ui_state.pan = 0.0;
+        self.instrument_sample_path_input = path.to_string_lossy().to_string();
+        self.sync_flux_samplers_with_engine();
+        self.sync_pattern_arrangement_with_engine();
+        self.sync_arrangement_with_engine();
+        self.mark_project_modified();
+        self.pattern_status_message =
+            Some(format!("Loaded '{clip_name}' into Flux (Sampler)."));
     }
 
     fn load_instrument_sample_from_path(&mut self, pattern_id: u64, part_idx: usize) {
@@ -1848,6 +1956,7 @@ impl DawApp {
             arrangement: &self.arrangement,
             patterns: &self.patterns,
             instrument_samples: &self.instrument_samples,
+            flux_samplers: &self.flux_samplers,
             selected_pattern_id: self.selected_pattern_id,
         })
     }
@@ -1865,6 +1974,7 @@ impl DawApp {
             arrangement: self.arrangement.clone(),
             patterns: self.patterns.clone(),
             instrument_samples: self.instrument_samples.clone(),
+            flux_samplers: self.flux_samplers.clone(),
             plugin_manager: Some(self.plugin_manager.clone()),
         }
     }
@@ -2220,6 +2330,15 @@ impl DawApp {
         self.arrangement = project.arrangement;
         self.patterns = project.patterns;
         self.instrument_samples = project.instrument_samples;
+        self.flux_samplers = project.flux_samplers;
+        self.next_flux_id = self
+            .flux_samplers
+            .iter()
+            .map(|flux| flux.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+            .max(1);
         self.next_instrument_sample_id = self
             .instrument_samples
             .iter()
@@ -6244,6 +6363,64 @@ impl eframe::App for DawApp {
                                         egui::Color32::from_rgb(255, 185, 45),
                                         "Load a WAV or MP3 to use this sampler. Notes play a preview tone until a sample is assigned.",
                                     );
+                                }
+                            } else if instrument.plugin == PluginKind::FluxSampler {
+                                let prev_flux_id = instrument.flux_id;
+                                let flux_id = self.ensure_flux_sampler(instrument);
+                                if prev_flux_id != Some(flux_id) {
+                                    changed = true;
+                                }
+                                let drop_frame = egui::Frame::new()
+                                    .fill(egui::Color32::TRANSPARENT)
+                                    .stroke(egui::Stroke::NONE);
+                                let mut flux_output =
+                                    crate::ui::widgets::flux_sampler::FluxSamplerOutput::default();
+                                let (_, dropped_payload) =
+                                    ui.dnd_drop_zone::<SidebarDragPayload, _>(drop_frame, |ui| {
+                                        if let Some(flux) = self
+                                            .flux_samplers
+                                            .iter_mut()
+                                            .find(|flux| flux.id == flux_id)
+                                        {
+                                            flux_output = show_flux_sampler_editor(
+                                                ui,
+                                                flux,
+                                                &mut self.flux_ui_state,
+                                                &mut self.instrument_sample_path_input,
+                                                self.instrument_sample_load_rx.is_some(),
+                                            );
+                                        }
+                                    });
+                                if let Some(SidebarDragPayload::AudioSample { path, .. }) =
+                                    dropped_payload.as_deref()
+                                {
+                                    self.instrument_sample_path_input =
+                                        path.to_string_lossy().to_string();
+                                    self.load_instrument_sample_from_path(pattern_id, part_idx);
+                                }
+                                if flux_output.choose_sample {
+                                    choose_sample = true;
+                                }
+                                if flux_output.load_sample {
+                                    load_sample = true;
+                                }
+                                if flux_output.modified {
+                                    self.sync_flux_samplers_with_engine();
+                                    self.mark_project_modified();
+                                }
+                                if let Some(slice_idx) = flux_output.audition_slice {
+                                    self.sync_flux_samplers_with_engine();
+                                    self.send_command(AudioCommand::PreviewFluxSlice {
+                                        flux_id,
+                                        slice_idx,
+                                    });
+                                }
+                                if self.instrument_sample_load_rx.is_some() {
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label("Loading audio sample…");
+                                    });
                                 }
                             } else {
                                 // Serum-inspired Header & Global Bar

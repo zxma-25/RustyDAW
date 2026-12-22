@@ -43,9 +43,10 @@ pub enum DawPlugin {
 
 #[allow(dead_code)]
 impl DawPlugin {
-    pub const ALL_GENERATIVE: [DawPlugin; 2] = [
+    pub const ALL_GENERATIVE: [DawPlugin; 3] = [
         DawPlugin::Generative(PluginKind::OxideSynth),
         DawPlugin::Generative(PluginKind::AudioSampler),
+        DawPlugin::Generative(PluginKind::FluxSampler),
     ];
 
     pub const ALL_EFFECTS: [DawPlugin; 5] = [
@@ -446,6 +447,7 @@ pub enum PluginKind {
     #[default]
     OxideSynth,
     AudioSampler,
+    FluxSampler,
     // External plugins (VST2, VST3, CLAP) - store plugin manager slot ID
     ExternalVst2(u64),
     ExternalVst3(u64),
@@ -457,6 +459,7 @@ impl PluginKind {
         match self {
             Self::OxideSynth => "OxyGen Synth",
             Self::AudioSampler => "Audio Sampler",
+            Self::FluxSampler => "Flux (Sampler)",
             Self::ExternalVst2(_) => "External VST2",
             Self::ExternalVst3(_) => "External VST3",
             Self::ExternalClap(_) => "External CLAP",
@@ -494,6 +497,9 @@ impl PluginKind {
             Self::AudioSampler => {
                 "Generative sampler playing back and pitch-tracking loaded audio samples"
             }
+            Self::FluxSampler => {
+                "Sample chopper with transient/grid slicing, pitch, reverse, filter, and choke"
+            }
             Self::ExternalVst2(_) => "External VST2 plugin loaded from plugin manager",
             Self::ExternalVst3(_) => "External VST3 plugin loaded from plugin manager",
             Self::ExternalClap(_) => "External CLAP plugin loaded from plugin manager",
@@ -501,8 +507,8 @@ impl PluginKind {
     }
 
     /// Returns built-in plugins only (for use in ALL constant)
-    pub fn builtin() -> [Self; 2] {
-        [Self::OxideSynth, Self::AudioSampler]
+    pub fn builtin() -> [Self; 3] {
+        [Self::OxideSynth, Self::AudioSampler, Self::FluxSampler]
     }
 }
 
@@ -539,6 +545,8 @@ pub struct InstrumentConfig {
     #[serde(default)]
     pub sample_id: Option<u64>,
     #[serde(default)]
+    pub flux_id: Option<u64>,
+    #[serde(default)]
     pub sample_playback_mode: SamplePlaybackMode,
 }
 
@@ -548,6 +556,7 @@ impl Default for InstrumentConfig {
             plugin: PluginKind::OxideSynth,
             synth: SynthConfig::default(),
             sample_id: None,
+            flux_id: None,
             sample_playback_mode: SamplePlaybackMode::default(),
         }
     }
@@ -723,6 +732,7 @@ pub(crate) struct SynthVoice {
     sample_position: f64,
     sample_step: f64,
     sample_rate: f32,
+    flux_voice: super::flux::FluxVoiceState,
 }
 
 impl Default for SynthVoice {
@@ -748,6 +758,7 @@ impl Default for SynthVoice {
             sample_position: 0.0,
             sample_step: 1.0,
             sample_rate: 44_100.0,
+            flux_voice: super::flux::FluxVoiceState::default(),
         }
     }
 }
@@ -759,11 +770,33 @@ impl SynthVoice {
         sample_rate: f32,
         instrument_samples: &[InstrumentSample],
     ) {
+        self.start_with_flux(event, sample_rate, instrument_samples, &[]);
+    }
+
+    pub fn start_with_flux(
+        &mut self,
+        event: MidiEvent,
+        sample_rate: f32,
+        instrument_samples: &[InstrumentSample],
+        flux_samplers: &[super::flux::FluxSamplerState],
+    ) {
         self.active = true;
         self.event = event;
         self.sample_rate = sample_rate;
         self.sample_position = 0.0;
         self.filter_state.reset();
+        if event.instrument.plugin == PluginKind::FluxSampler {
+            if !self.flux_voice.start(
+                event.instrument.flux_id,
+                event.pitch,
+                None,
+                sample_rate,
+                flux_samplers,
+            ) {
+                self.active = false;
+            }
+            return;
+        }
         self.sample_index = event.instrument.sample_id.and_then(|sample_id| {
             instrument_samples
                 .iter()
@@ -849,12 +882,46 @@ impl SynthVoice {
         beat: f64,
         bpm: f64,
     ) -> (f32, f32) {
+        self.sample_with_flux(instrument_samples, &[], beat, bpm)
+    }
+
+    #[inline]
+    pub fn sample_with_flux(
+        &mut self,
+        instrument_samples: &[InstrumentSample],
+        flux_samplers: &[super::flux::FluxSamplerState],
+        beat: f64,
+        bpm: f64,
+    ) -> (f32, f32) {
         if !self.active {
             return (0.0, 0.0);
         }
 
         if self.event.instrument.plugin == PluginKind::AudioSampler {
             return self.sample_instrument(instrument_samples, beat, bpm);
+        }
+        if self.event.instrument.plugin == PluginKind::FluxSampler {
+            let velocity = self.event.velocity as f32 / 127.0;
+            let is_note_gated = self
+                .flux_voice
+                .flux_index
+                .and_then(|idx| flux_samplers.get(idx))
+                .map(|flux| flux.playback_mode == SamplePlaybackMode::NoteGated)
+                .unwrap_or(false);
+            if is_note_gated && beat >= self.event.end_beat {
+                self.flux_voice.trigger_release();
+            }
+            let out = self.flux_voice.render_frame(
+                flux_samplers,
+                &mut self.filter_state,
+                bpm,
+                self.sample_rate,
+                velocity * self.event.gain,
+            );
+            if self.flux_voice.finished {
+                self.active = false;
+            }
+            return out;
         }
 
         let config = self.event.instrument.synth;

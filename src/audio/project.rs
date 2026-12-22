@@ -7,7 +7,8 @@ use super::effects::TrackEffectsConfig;
 use super::messages::PlaybackSource;
 use super::midi::MidiClip;
 use super::pattern::MidiPattern;
-use super::synth::{InstrumentConfig, InstrumentSample, PluginKind};
+use super::flux::{FluxSamplerState, FluxSlice};
+use super::synth::{FilterType, InstrumentConfig, InstrumentSample, PluginKind, SamplePlaybackMode};
 use super::track::{MAX_TRACKS, TrackChannelStrip};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -288,6 +289,29 @@ impl MidiPatternProject {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FluxSamplerProject {
+    pub id: u64,
+    pub audio_asset: Option<usize>,
+    pub sample_id: Option<u64>,
+    pub slices: Vec<FluxSlice>,
+    pub root_note: u8,
+    pub playback_mode: SamplePlaybackMode,
+    pub choke_mode: bool,
+    pub global_pitch_semitones: f32,
+    pub fine_tune_cents: f32,
+    pub tempo_sync: bool,
+    pub original_bpm: f64,
+    pub reverse_global: bool,
+    pub attack_ms: f32,
+    pub release_ms: f32,
+    pub filter_enabled: bool,
+    pub filter_type: FilterType,
+    pub filter_cutoff_hz: f32,
+    pub filter_resonance: f32,
+    pub gain: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectDocument {
     pub format_identifier: String,
     pub schema_version: u32,
@@ -313,6 +337,8 @@ pub struct ProjectDocument {
     pub patterns: Vec<MidiPatternProject>,
     #[serde(default)]
     pub selected_pattern_id: Option<u64>,
+    #[serde(default)]
+    pub flux_samplers: Vec<FluxSamplerProject>,
 }
 
 pub struct ProjectCapture<'a> {
@@ -334,6 +360,7 @@ pub struct ProjectCapture<'a> {
     pub arrangement: &'a Arrangement,
     pub patterns: &'a [MidiPattern],
     pub instrument_samples: &'a [InstrumentSample],
+    pub flux_samplers: &'a [FluxSamplerState],
     pub selected_pattern_id: Option<u64>,
 }
 
@@ -360,6 +387,7 @@ pub struct LoadedProject {
     pub arrangement: Arrangement,
     pub patterns: Vec<MidiPattern>,
     pub instrument_samples: Vec<InstrumentSample>,
+    pub flux_samplers: Vec<FluxSamplerState>,
     pub selected_pattern_id: Option<u64>,
 }
 
@@ -375,6 +403,49 @@ impl ProjectSnapshot {
         for instrument_sample in capture.instrument_samples {
             register_instrument_sample(instrument_sample, &mut assets, &mut samples);
         }
+        let flux_samplers = capture
+            .flux_samplers
+            .iter()
+            .map(|flux| {
+                let (audio_asset, sample_id) = if let Some(sample) = &flux.sample {
+                    (
+                        Some(register_raw_audio_asset(
+                            &sample.name,
+                            sample.sample_rate,
+                            sample.samples.len() / 2,
+                            &sample.samples,
+                            None,
+                            &mut assets,
+                            &mut samples,
+                        )),
+                        Some(sample.id),
+                    )
+                } else {
+                    (None, None)
+                };
+                FluxSamplerProject {
+                    id: flux.id,
+                    audio_asset,
+                    sample_id,
+                    slices: flux.slices.to_vec(),
+                    root_note: flux.root_note,
+                    playback_mode: flux.playback_mode,
+                    choke_mode: flux.choke_mode,
+                    global_pitch_semitones: flux.global_pitch_semitones,
+                    fine_tune_cents: flux.fine_tune_cents,
+                    tempo_sync: flux.tempo_sync,
+                    original_bpm: flux.original_bpm,
+                    reverse_global: flux.reverse_global,
+                    attack_ms: flux.attack_ms,
+                    release_ms: flux.release_ms,
+                    filter_enabled: flux.filter_enabled,
+                    filter_type: flux.filter_type,
+                    filter_cutoff_hz: flux.filter_cutoff_hz,
+                    filter_resonance: flux.filter_resonance,
+                    gain: flux.gain,
+                }
+            })
+            .collect();
 
         let mut clips = Vec::with_capacity(capture.arrangement.clips.len());
         for clip in &capture.arrangement.clips {
@@ -461,6 +532,7 @@ impl ProjectSnapshot {
                     .map(MidiPatternProject::from)
                     .collect(),
                 selected_pattern_id: capture.selected_pattern_id,
+                flux_samplers,
             },
             audio_samples: samples,
         })
@@ -685,6 +757,42 @@ impl ProjectSnapshot {
             .map(MidiPatternProject::restore)
             .collect::<Result<Vec<_>, _>>()?;
 
+        let flux_samplers = document
+            .flux_samplers
+            .iter()
+            .map(|flux| {
+                let sample = flux
+                    .audio_asset
+                    .and_then(|asset_idx| audio_assets.get(asset_idx))
+                    .map(|clip| InstrumentSample {
+                        id: flux.sample_id.unwrap_or(flux.id),
+                        name: clip.name.clone(),
+                        sample_rate: clip.sample_rate,
+                        samples: Arc::clone(&clip.samples),
+                    });
+                FluxSamplerState {
+                    id: flux.id,
+                    sample,
+                    slices: Arc::from(flux.slices.clone()),
+                    root_note: flux.root_note,
+                    playback_mode: flux.playback_mode,
+                    choke_mode: flux.choke_mode,
+                    global_pitch_semitones: flux.global_pitch_semitones,
+                    fine_tune_cents: flux.fine_tune_cents,
+                    tempo_sync: flux.tempo_sync,
+                    original_bpm: flux.original_bpm,
+                    reverse_global: flux.reverse_global,
+                    attack_ms: flux.attack_ms,
+                    release_ms: flux.release_ms,
+                    filter_enabled: flux.filter_enabled,
+                    filter_type: flux.filter_type,
+                    filter_cutoff_hz: flux.filter_cutoff_hz,
+                    filter_resonance: flux.filter_resonance,
+                    gain: flux.gain,
+                }
+            })
+            .collect();
+
         Ok(LoadedProject {
             bpm: document.bpm,
             time_signature: document.time_signature,
@@ -705,6 +813,7 @@ impl ProjectSnapshot {
             arrangement,
             patterns,
             instrument_samples,
+            flux_samplers,
             selected_pattern_id: document.selected_pattern_id,
         })
     }
@@ -715,22 +824,43 @@ fn register_audio_asset(
     assets: &mut Vec<AudioAssetProject>,
     samples: &mut Vec<Arc<[f32]>>,
 ) -> usize {
+    register_raw_audio_asset(
+        &clip.name,
+        clip.sample_rate,
+        clip.frames,
+        &clip.samples,
+        None,
+        assets,
+        samples,
+    )
+}
+
+fn register_raw_audio_asset(
+    name: &str,
+    sample_rate: u32,
+    frames: usize,
+    sample_data: &Arc<[f32]>,
+    instrument_sample_id: Option<u64>,
+    assets: &mut Vec<AudioAssetProject>,
+    samples: &mut Vec<Arc<[f32]>>,
+) -> usize {
     if let Some(index) = samples.iter().enumerate().position(|(index, existing)| {
-        Arc::ptr_eq(existing, &clip.samples)
-            && assets[index].name == clip.name
-            && assets[index].sample_rate == clip.sample_rate
-            && assets[index].frames == clip.frames
+        Arc::ptr_eq(existing, sample_data)
+            && assets[index].name == name
+            && assets[index].sample_rate == sample_rate
+            && assets[index].frames == frames
+            && assets[index].instrument_sample_id == instrument_sample_id
     }) {
         return index;
     }
     let index = samples.len();
     assets.push(AudioAssetProject {
-        name: clip.name.clone(),
-        sample_rate: clip.sample_rate,
-        frames: clip.frames,
-        instrument_sample_id: None,
+        name: name.to_string(),
+        sample_rate,
+        frames,
+        instrument_sample_id,
     });
-    samples.push(Arc::clone(&clip.samples));
+    samples.push(Arc::clone(sample_data));
     index
 }
 
@@ -1075,6 +1205,7 @@ mod tests {
                 sample_rate: active_audio_clip.sample_rate,
                 samples: Arc::clone(&active_audio_clip.samples),
             }],
+            flux_samplers: &[],
             selected_pattern_id: Some(1),
         })
         .unwrap()
