@@ -4059,13 +4059,6 @@ impl eframe::App for DawApp {
                                     )
                                 };
 
-                                if action_btn(ui, "✨ Load MIDI Demo", accent_amber).clicked() {
-                                    self.arrangement = Arrangement::create_demo_project(44_100);
-                                    self.sync_arrangement_with_engine();
-                                    self.arrangement_status_message =
-                                        Some("Loaded a 16-bar MIDI-only demo arrangement.".to_string());
-                                }
-
                                 if let Some(clip_id) = self.arrangement_state.selected_clip_id {
                                     let selected_count =
                                         self.arrangement_state.selected_clip_ids.len();
@@ -6767,12 +6760,6 @@ impl eframe::App for DawApp {
                             self.active_midi_clip.duplicate_loop();
                             active_clip_changed = true;
                             self.midi_status_message = Some("Duplicated loop length.".to_string());
-                        }
-                        if ui.button("✨ Demo Arp").clicked() {
-                            self.active_midi_clip = MidiClip::generate_demo_arpeggio();
-                            active_clip_changed = true;
-                            self.midi_status_message =
-                                Some("Loaded demo C-Minor arpeggio.".to_string());
                         }
                         if ui.button("🗑 Clear").clicked() {
                             self.active_midi_clip.clear();
