@@ -215,6 +215,8 @@ pub struct PatternPartProject {
     #[serde(default = "default_pattern_part_enabled")]
     pub enabled: bool,
     #[serde(default)]
+    pub soloed: bool,
+    #[serde(default)]
     pub instrument: InstrumentConfig,
     pub midi_clip: MidiClipProject,
 }
@@ -248,6 +250,7 @@ impl From<&MidiPattern> for MidiPatternProject {
                     track_idx: part.track_idx,
                     volume: part.volume,
                     enabled: part.enabled,
+                    soloed: part.soloed,
                     instrument: part.instrument,
                     midi_clip: MidiClipProject::from(&part.midi_clip),
                 })
@@ -274,6 +277,7 @@ impl MidiPatternProject {
             if let Some(restored) = pattern.parts.last_mut() {
                 restored.volume = part.volume;
                 restored.enabled = part.enabled;
+                restored.soloed = part.soloed;
                 restored.instrument = part.instrument;
                 restored.midi_clip.name = part.instrument.plugin.label().to_string();
             }
@@ -974,6 +978,7 @@ mod tests {
         .unwrap();
         assert_eq!(part.volume, 1.0);
         assert!(part.enabled);
+        assert!(!part.soloed);
     }
 
     #[test]

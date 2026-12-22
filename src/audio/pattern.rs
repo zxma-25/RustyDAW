@@ -8,6 +8,7 @@ pub struct MidiPatternPart {
     pub track_idx: usize,
     pub volume: f32,
     pub enabled: bool,
+    pub soloed: bool,
     pub instrument: InstrumentConfig,
     pub midi_clip: MidiClip,
 }
@@ -57,10 +58,26 @@ impl MidiPattern {
             track_idx,
             volume: 1.0,
             enabled: true,
+            soloed: false,
             instrument,
             midi_clip,
         });
         Ok(())
+    }
+
+    pub fn any_part_soloed(&self) -> bool {
+        self.parts.iter().any(|part| part.soloed)
+    }
+
+    pub fn is_part_active(&self, part_idx: usize) -> bool {
+        let Some(part) = self.parts.get(part_idx) else {
+            return false;
+        };
+        if self.any_part_soloed() {
+            part.soloed && part.enabled
+        } else {
+            part.enabled
+        }
     }
 
     pub fn to_arrangement(&self, beats_per_bar: u32) -> Arrangement {
@@ -234,5 +251,43 @@ mod tests {
         assert_eq!(events[1].instrument.plugin, PluginKind::AudioSampler);
         assert_eq!(events[1].instrument.sample_id, Some(42));
         assert_eq!(events[1].track_idx, 2);
+    }
+
+    #[test]
+    fn soloing_pattern_part_limits_active_parts_and_compiled_events() {
+        use super::super::synth::compile_midi_events;
+
+        let mut pattern = MidiPattern::new(1, "Drums");
+        let mut kick = MidiClip::new("Kick", 4.0);
+        kick.add_note(36, 0.0, 0.5, 110);
+        let mut snare = MidiClip::new("Snare", 4.0);
+        snare.add_note(38, 1.0, 0.5, 100);
+        let mut hats = MidiClip::new("Hats", 4.0);
+        hats.add_note(42, 0.5, 0.25, 80);
+
+        pattern.add_part(0, kick).unwrap();
+        pattern.add_part(1, snare).unwrap();
+        pattern.add_part(2, hats).unwrap();
+
+        assert!(!pattern.any_part_soloed());
+        assert!(pattern.is_part_active(0));
+        assert!(pattern.is_part_active(1));
+        assert!(pattern.is_part_active(2));
+
+        pattern.parts[1].soloed = true;
+        assert!(pattern.any_part_soloed());
+        assert!(!pattern.is_part_active(0));
+        assert!(pattern.is_part_active(1));
+        assert!(!pattern.is_part_active(2));
+
+        let arr = pattern.to_arrangement(4);
+        let events = compile_midi_events(&arr, &[pattern.clone()]);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].pitch, 38);
+
+        // Muting a soloed part silences it as well
+        pattern.parts[1].enabled = false;
+        assert!(!pattern.is_part_active(1));
+        assert!(compile_midi_events(&arr, &[pattern]).is_empty());
     }
 }

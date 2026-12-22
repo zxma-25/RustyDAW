@@ -463,6 +463,15 @@ impl PluginKind {
         }
     }
 
+    pub fn external_slot_id(self) -> Option<u64> {
+        match self {
+            Self::ExternalVst2(slot_id)
+            | Self::ExternalVst3(slot_id)
+            | Self::ExternalClap(slot_id) => Some(slot_id),
+            _ => None,
+        }
+    }
+
     pub fn category(self) -> PluginCategory {
         PluginCategory::Generative
     }
@@ -588,7 +597,7 @@ pub fn compile_midi_events(arrangement: &Arrangement, patterns: &[MidiPattern]) 
                     continue;
                 };
                 for (part_idx, part) in pattern.parts.iter().enumerate() {
-                    if !part.enabled {
+                    if !pattern.is_part_active(part_idx) {
                         continue;
                     }
                     append_notes(

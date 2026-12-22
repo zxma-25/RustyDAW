@@ -928,6 +928,7 @@ impl<'a> ArrangementWidget<'a> {
                         if !pattern.parts.is_empty() && inner_preview.width() > 10.0 {
                             let part_height = inner_preview.height() / pattern.parts.len() as f32;
                             for (part_idx, part) in pattern.parts.iter().enumerate() {
+                                let part_active = pattern.is_part_active(part_idx);
                                 let part_top = inner_preview.min.y + part_idx as f32 * part_height;
                                 let part_rect = Rect::from_min_size(
                                     pos2(inner_preview.min.x, part_top),
@@ -956,7 +957,7 @@ impl<'a> ArrangementWidget<'a> {
                                         egui::Align2::LEFT_CENTER,
                                         format!("{} · {}", part.midi_clip.name, mixer_name),
                                         egui::FontId::proportional(8.0),
-                                        if lane_enabled && part.enabled {
+                                        if lane_enabled && part_active {
                                             Color32::from_rgb(225, 232, 240)
                                         } else {
                                             Color32::from_rgb(125, 130, 140)
@@ -997,7 +998,7 @@ impl<'a> ArrangementWidget<'a> {
                                                 255,
                                                 255,
                                                 255,
-                                                if lane_enabled && part.enabled { 220 } else { 55 },
+                                                if lane_enabled && part_active { 220 } else { 55 },
                                             ),
                                         );
                                     }

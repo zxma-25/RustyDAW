@@ -282,6 +282,26 @@ fn render_drumkit_folder_contents(
     }
 }
 
+fn resolve_instrument_plugin_name(
+    plugin_manager: &crate::audio::vst_host::ExternalPluginManager,
+    plugin: PluginKind,
+) -> String {
+    plugin
+        .external_slot_id()
+        .and_then(|slot_id| plugin_manager.slot_name(slot_id))
+        .unwrap_or_else(|| plugin.label().to_string())
+}
+
+fn pattern_part_dot_color(enabled: bool, soloed: bool, any_soloed: bool) -> egui::Color32 {
+    if soloed && enabled {
+        egui::Color32::from_rgb(240, 95, 170)
+    } else if enabled && !any_soloed {
+        egui::Color32::from_rgb(0, 210, 220)
+    } else {
+        egui::Color32::from_rgb(100, 105, 115)
+    }
+}
+
 fn pattern_volume_knob(ui: &mut egui::Ui, value: &mut f32) -> bool {
     let original_value = *value;
     let (rect, response) =
@@ -1268,6 +1288,10 @@ impl DawApp {
         self.pattern_status_message = Some("MIDI pattern deleted.".into());
     }
 
+    fn instrument_plugin_name(&self, plugin: PluginKind) -> String {
+        resolve_instrument_plugin_name(&self.plugin_manager, plugin)
+    }
+
     fn open_plugin_picker(&mut self, target: PluginPickerTarget) {
         self.plugin_picker_target = Some(target);
         self.plugin_picker_selection = PluginKind::OxideSynth;
@@ -1279,6 +1303,7 @@ impl DawApp {
         track_idx: usize,
         plugin: PluginKind,
     ) {
+        let plugin_name = self.instrument_plugin_name(plugin);
         let Some(pattern) = self
             .patterns
             .iter_mut()
@@ -1300,15 +1325,15 @@ impl DawApp {
             self.pattern_status_message = Some(error);
             return;
         }
+        if let Some(part) = pattern.parts.get_mut(part_idx) {
+            part.midi_clip.name = plugin_name.clone();
+        }
 
         self.select_pattern_part(pattern_id, part_idx);
         self.plugin_editor_part = Some((pattern_id, part_idx));
         self.sync_arrangement_with_engine();
         self.mark_project_modified();
-        self.pattern_status_message = Some(format!(
-            "Added '{part_name}' with {}.",
-            plugin.label()
-        ));
+        self.pattern_status_message = Some(format!("Added '{part_name}' with {plugin_name}."));
     }
 
     fn apply_plugin_selection(&mut self) {
@@ -1319,6 +1344,7 @@ impl DawApp {
             plugin: self.plugin_picker_selection,
             ..InstrumentConfig::default()
         };
+        let plugin_name = self.instrument_plugin_name(instrument.plugin);
         match target {
             PluginPickerTarget::AddEmpty {
                 pattern_id,
@@ -1343,14 +1369,15 @@ impl DawApp {
                     self.pattern_status_message = Some(error);
                     return;
                 }
+                if let Some(part) = pattern.parts.get_mut(part_idx) {
+                    part.midi_clip.name = plugin_name.clone();
+                }
                 self.select_pattern_part(pattern_id, part_idx);
                 self.plugin_editor_part = Some((pattern_id, part_idx));
                 self.sync_arrangement_with_engine();
                 self.mark_project_modified();
-                self.pattern_status_message = Some(format!(
-                    "Added '{name}' with {}.",
-                    instrument.plugin.label()
-                ));
+                self.pattern_status_message =
+                    Some(format!("Added '{name}' with {plugin_name}."));
             }
             PluginPickerTarget::AddCurrent {
                 pattern_id,
@@ -1374,6 +1401,9 @@ impl DawApp {
                     self.pattern_status_message = Some(error);
                     return;
                 }
+                if let Some(part) = pattern.parts.get_mut(part_idx) {
+                    part.midi_clip.name = plugin_name.clone();
+                }
                 for clip in self
                     .arrangement
                     .clips
@@ -1386,10 +1416,8 @@ impl DawApp {
                 self.plugin_editor_part = Some((pattern_id, part_idx));
                 self.sync_arrangement_with_engine();
                 self.mark_project_modified();
-                self.pattern_status_message = Some(format!(
-                    "Added the current MIDI clip with {}.",
-                    instrument.plugin.label()
-                ));
+                self.pattern_status_message =
+                    Some(format!("Added the current MIDI clip with {plugin_name}."));
             }
             PluginPickerTarget::CreatePatternFromCurrent {
                 pattern_name,
@@ -1403,6 +1431,9 @@ impl DawApp {
                     self.pattern_status_message = Some(error);
                     return;
                 }
+                if let Some(part) = pattern.parts.first_mut() {
+                    part.midi_clip.name = plugin_name.clone();
+                }
                 self.next_pattern_id = self.next_pattern_id.saturating_add(1);
                 self.selected_pattern_id = Some(pattern.id);
                 self.pattern_name_input = pattern.name.clone();
@@ -1414,10 +1445,8 @@ impl DawApp {
                 self.sync_pattern_arrangement_with_engine();
                 self.active_view = ActiveView::Pattern;
                 self.mark_project_modified();
-                self.pattern_status_message = Some(format!(
-                    "Created a pattern with {}.",
-                    instrument.plugin.label()
-                ));
+                self.pattern_status_message =
+                    Some(format!("Created a pattern with {plugin_name}."));
             }
             PluginPickerTarget::Replace {
                 pattern_id,
@@ -1434,7 +1463,7 @@ impl DawApp {
                     return;
                 };
                 part.instrument = instrument;
-                part.midi_clip.name = instrument.plugin.label().to_string();
+                part.midi_clip.name = plugin_name.clone();
                 if self.editing_pattern_id == Some(pattern_id)
                     && self.editing_pattern_part_idx == part_idx
                 {
@@ -1444,10 +1473,8 @@ impl DawApp {
                 self.sync_pattern_arrangement_with_engine();
                 self.sync_arrangement_with_engine();
                 self.mark_project_modified();
-                self.pattern_status_message = Some(format!(
-                    "Replaced plugin with {}.",
-                    instrument.plugin.label()
-                ));
+                self.pattern_status_message =
+                    Some(format!("Replaced plugin with {plugin_name}."));
             }
         }
     }
@@ -4574,6 +4601,8 @@ impl eframe::App for DawApp {
                         } else {
                             let mut part_updates = Vec::new();
                             let mut part_enabled_updates = Vec::new();
+                            let mut part_solo_updates = Vec::new();
+                            let any_soloed = pattern.any_part_soloed();
                             egui::Grid::new(("pattern_parts_grid", pattern.id))
                                 .num_columns(5)
                                 .spacing(egui::vec2(10.0, 4.0))
@@ -4624,16 +4653,22 @@ impl eframe::App for DawApp {
                                         } else {
                                             part.enabled
                                         };
+                                        let part_soloed = part.soloed;
+                                        let part_active = if any_soloed {
+                                            part_soloed && part_enabled
+                                        } else {
+                                            part_enabled
+                                        };
                                         let enabled_painter = ui.painter_at(enabled_rect);
                                         let enabled_center = enabled_rect.center();
                                         enabled_painter.circle_filled(
                                             enabled_center,
                                             5.5,
-                                            if part_enabled {
-                                                egui::Color32::from_rgb(0, 210, 220)
-                                            } else {
-                                                egui::Color32::from_rgb(100, 105, 115)
-                                            },
+                                            pattern_part_dot_color(
+                                                part_enabled,
+                                                part_soloed,
+                                                any_soloed,
+                                            ),
                                         );
                                         enabled_painter.circle_stroke(
                                             enabled_center,
@@ -4647,13 +4682,40 @@ impl eframe::App for DawApp {
                                                 },
                                             ),
                                         );
-                                        enabled_response.on_hover_text(if part_enabled {
-                                            "Pattern part enabled - click to bypass"
-                                        } else {
-                                            "Pattern part bypassed - click to enable"
-                                        });
-                                        let display_name = if part.instrument.plugin == PluginKind::AudioSampler && part.instrument.sample_id.is_none() {
+                                        enabled_response
+                                            .on_hover_text(if part_soloed && part_enabled {
+                                                "Pattern part soloed - click to mute, right-click for Mute/Solo"
+                                            } else if part_active {
+                                                "Pattern part enabled - click to mute, right-click for Mute/Solo"
+                                            } else if !part_enabled {
+                                                "Pattern part muted - click to enable, right-click for Mute/Solo"
+                                            } else {
+                                                "Pattern part bypassed by solo - click to mute, right-click for Mute/Solo"
+                                            })
+                                            .context_menu(|ui| {
+                                                if ui.selectable_label(!part.enabled, "Mute").clicked() {
+                                                    part_enabled_updates.push((index, !part.enabled));
+                                                    ui.close();
+                                                }
+                                                if ui.selectable_label(part.soloed, "Solo").clicked() {
+                                                    let next_solo = !part.soloed;
+                                                    part_solo_updates.push((index, next_solo));
+                                                    if next_solo && !part.enabled {
+                                                        part_enabled_updates.push((index, true));
+                                                    }
+                                                    ui.close();
+                                                }
+                                            });
+                                        let display_name = if part.instrument.plugin == PluginKind::AudioSampler
+                                            && part.instrument.sample_id.is_none()
+                                        {
                                             format!("{} (No sample)", part.midi_clip.name)
+                                        } else if let Some(slot_id) =
+                                            part.instrument.plugin.external_slot_id()
+                                        {
+                                            self.plugin_manager
+                                                .slot_name(slot_id)
+                                                .unwrap_or_else(|| part.midi_clip.name.clone())
                                         } else {
                                             part.midi_clip.name.clone()
                                         };
@@ -4662,7 +4724,7 @@ impl eframe::App for DawApp {
                                             egui::Button::new(
                                                 egui::RichText::new(&display_name)
                                                     .strong()
-                                                    .color(if part_enabled {
+                                                    .color(if part_active {
                                                         ui.visuals().text_color()
                                                     } else {
                                                         egui::Color32::from_rgb(125, 130, 140)
@@ -4783,7 +4845,7 @@ impl eframe::App for DawApp {
                                                     egui::vec2(width, 4.0),
                                                 ),
                                                 1.0,
-                                                if part_enabled {
+                                                if part_active {
                                                     egui::Color32::from_rgb(69, 205, 190)
                                                 } else {
                                                     egui::Color32::from_rgb(75, 85, 90)
@@ -4822,6 +4884,7 @@ impl eframe::App for DawApp {
                                 });
                             let has_part_updates = !part_updates.is_empty();
                             let has_enabled_updates = !part_enabled_updates.is_empty();
+                            let has_solo_updates = !part_solo_updates.is_empty();
                             for (index, volume, track_idx) in part_updates {
                                 if let Some(part) = self
                                     .patterns
@@ -4834,8 +4897,33 @@ impl eframe::App for DawApp {
                                 }
                                 self.mark_project_modified();
                             }
-                            for (index, enabled) in part_enabled_updates {
-                                if !enabled {
+                            if has_enabled_updates || has_solo_updates {
+                                let mut newly_bypassed = Vec::new();
+                                if let Some(target_pattern) = self
+                                    .patterns
+                                    .iter_mut()
+                                    .find(|item| item.id == pattern.id)
+                                {
+                                    let previously_active: Vec<bool> = (0..target_pattern.parts.len())
+                                        .map(|idx| target_pattern.is_part_active(idx))
+                                        .collect();
+                                    for (index, enabled) in part_enabled_updates {
+                                        if let Some(part) = target_pattern.parts.get_mut(index) {
+                                            part.enabled = enabled;
+                                        }
+                                    }
+                                    for (index, soloed) in part_solo_updates {
+                                        if let Some(part) = target_pattern.parts.get_mut(index) {
+                                            part.soloed = soloed;
+                                        }
+                                    }
+                                    for (index, was_active) in previously_active.into_iter().enumerate() {
+                                        if was_active && !target_pattern.is_part_active(index) {
+                                            newly_bypassed.push(index);
+                                        }
+                                    }
+                                }
+                                for index in newly_bypassed {
                                     self.send_command(AudioCommand::BypassMidiSource(
                                         crate::audio::MidiBypassTarget::PatternPart {
                                             pattern_id: pattern.id,
@@ -4843,17 +4931,9 @@ impl eframe::App for DawApp {
                                         },
                                     ));
                                 }
-                                if let Some(part) = self
-                                    .patterns
-                                    .iter_mut()
-                                    .find(|item| item.id == pattern.id)
-                                    .and_then(|pattern| pattern.parts.get_mut(index))
-                                {
-                                    part.enabled = enabled;
-                                }
                                 self.mark_project_modified();
                             }
-                            if has_part_updates || has_enabled_updates {
+                            if has_part_updates || has_enabled_updates || has_solo_updates {
                                 self.sync_pattern_arrangement_with_engine();
                             }
                         }
@@ -5112,7 +5192,10 @@ impl eframe::App for DawApp {
                         egui::ComboBox::from_id_salt("pattern_plugin_selection")
                             .selected_text(format!(
                                 "{} [{}]",
-                                self.plugin_picker_selection.label(),
+                                resolve_instrument_plugin_name(
+                                    &self.plugin_manager,
+                                    self.plugin_picker_selection,
+                                ),
                                 self.plugin_picker_selection.category().label()
                             ))
                             .show_ui(ui, |ui| {
@@ -5144,9 +5227,9 @@ impl eframe::App for DawApp {
                                             external_plugin,
                                             format!(
                                                 "{} [{}] - {} (ID #{})",
-                                                external_plugin.label(),
-                                                external_plugin.category().label(),
                                                 desc.name,
+                                                external_plugin.category().label(),
+                                                desc.format.label(),
                                                 slot_id
                                             ),
                                         );
@@ -7710,6 +7793,59 @@ mod tests {
                 .filter_map(|p| p.file_name()?.to_str())
                 .collect::<Vec<_>>(),
             vec!["snare_01.wav"]
+        );
+    }
+
+    #[test]
+    fn pattern_part_dot_color_renders_pink_when_soloed() {
+        let pink = super::egui::Color32::from_rgb(240, 95, 170);
+        let cyan = super::egui::Color32::from_rgb(0, 210, 220);
+        let grey = super::egui::Color32::from_rgb(100, 105, 115);
+
+        assert_eq!(super::pattern_part_dot_color(true, false, false), cyan);
+        assert_eq!(super::pattern_part_dot_color(false, false, false), grey);
+        assert_eq!(super::pattern_part_dot_color(true, true, true), pink);
+        assert_eq!(super::pattern_part_dot_color(true, false, true), grey);
+        assert_eq!(super::pattern_part_dot_color(false, true, true), grey);
+    }
+
+    #[test]
+    fn resolve_instrument_plugin_name_uses_loaded_vst_name() {
+        use crate::audio::vst_host::{
+            DiscoveredPlugin, ExternalPluginManager, ExternalPluginType, PluginFormat,
+        };
+
+        let manager = ExternalPluginManager::new();
+        let slot_id = manager
+            .load_plugin(
+                DiscoveredPlugin {
+                    id: "VST3:serum".into(),
+                    name: "Serum".into(),
+                    vendor: "Xfer".into(),
+                    version: "1.0".into(),
+                    format: PluginFormat::Vst3,
+                    plugin_type: ExternalPluginType::Both,
+                    path: PathBuf::from("/nonexistent/Serum.vst3"),
+                },
+                None,
+                44_100.0,
+            )
+            .unwrap();
+
+        assert_eq!(
+            super::resolve_instrument_plugin_name(&manager, super::PluginKind::ExternalVst3(slot_id)),
+            "Serum"
+        );
+        assert_eq!(
+            super::resolve_instrument_plugin_name(
+                &manager,
+                super::PluginKind::ExternalVst3(slot_id + 1),
+            ),
+            "External VST3"
+        );
+        assert_eq!(
+            super::resolve_instrument_plugin_name(&manager, super::PluginKind::OxideSynth),
+            "OxyGen Synth"
         );
     }
 }

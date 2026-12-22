@@ -307,6 +307,14 @@ impl ExternalPluginManager {
         Err("Plugin slot not found".to_string())
     }
 
+    /// Return the loaded plugin's display name for `slot_id`, if present.
+    pub fn slot_name(&self, slot_id: u64) -> Option<String> {
+        self.slots
+            .lock()
+            .ok()
+            .and_then(|slots| slots.get(&slot_id).map(|slot| slot.descriptor.name.clone()))
+    }
+
     /// List all loaded slots.
     pub fn list_slots(&self) -> Vec<(u64, DiscoveredPlugin, Option<usize>, bool)> {
         if let Ok(slots) = self.slots.lock() {
