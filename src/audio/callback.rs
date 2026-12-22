@@ -2,7 +2,8 @@ use super::arrangement::{Arrangement, ArrangementClipKind};
 use super::clock::TransportClock;
 use super::effects::TrackEffects;
 use super::messages::{AudioCommand, AudioTelemetry, MidiBypassTarget, PlaybackSource};
-use super::synth::{InstrumentSample, MidiEvent, PluginKind, SynthVoice};
+use super::flux::{FluxSamplerState, FluxVoiceState};
+use super::synth::{InstrumentSample, MidiEvent, PluginKind, SvfFilterState, SynthVoice};
 use super::track::{MAX_TRACKS, TrackChannelStrip, is_track_active};
 use super::vst_host::{EXTERNAL_PLUGIN_BLOCK_SIZE, ExternalPluginManager, HostedMidiEvent};
 use rtrb::{Consumer, Producer};
@@ -88,6 +89,8 @@ pub struct AudioProcessor {
     external_plugin_left: Vec<f32>,
     external_plugin_right: Vec<f32>,
     instrument_samples: Arc<[InstrumentSample]>,
+    flux_samplers: Arc<[FluxSamplerState]>,
+    flux_preview: Option<(FluxVoiceState, SvfFilterState)>,
 
     cmd_consumer: Consumer<AudioCommand>,
     telemetry_producer: Producer<AudioTelemetry>,
@@ -120,6 +123,8 @@ impl AudioProcessor {
             playhead_frame: 0,
             is_looping: true,
             sample_preview: None,
+            flux_samplers: Arc::from([]),
+            flux_preview: None,
 
             clock,
             prev_beat_index: usize::MAX,
@@ -646,6 +651,24 @@ impl AudioProcessor {
                 AudioCommand::UpdateInstrumentSamples(samples) => {
                     self.instrument_samples = samples;
                 }
+                AudioCommand::UpdateFluxSamplers(samplers) => {
+                    self.flux_samplers = samplers;
+                }
+                AudioCommand::PreviewFluxSlice { flux_id, slice_idx } => {
+                    let mut voice = FluxVoiceState::default();
+                    if voice.start(
+                        Some(flux_id),
+                        0,
+                        Some(slice_idx),
+                        self.sample_rate,
+                        &self.flux_samplers,
+                    ) {
+                        self.flux_preview = Some((voice, SvfFilterState::default()));
+                    }
+                }
+                AudioCommand::StopFluxPreview => {
+                    self.flux_preview = None;
+                }
             }
         }
     }
@@ -762,7 +785,29 @@ impl AudioProcessor {
                             | PluginKind::ExternalVst3(slot_id)
                             | PluginKind::ExternalClap(slot_id) => {}
                             _ => {
-                                // Built-in instrument (OxideSynth, AudioSampler)
+                                // Built-in instrument (OxideSynth, AudioSampler, FluxSampler)
+                                if event.instrument.plugin == PluginKind::FluxSampler {
+                                    let choke = event
+                                        .instrument
+                                        .flux_id
+                                        .and_then(|id| {
+                                            self.flux_samplers.iter().find(|f| f.id == id)
+                                        })
+                                        .map(|f| f.choke_mode)
+                                        .unwrap_or(true);
+                                    if choke {
+                                        for voice in &mut self.synth_voices {
+                                            if voice.active
+                                                && voice.event.instrument.plugin
+                                                    == PluginKind::FluxSampler
+                                                && voice.event.instrument.flux_id
+                                                    == event.instrument.flux_id
+                                            {
+                                                voice.active = false;
+                                            }
+                                        }
+                                    }
+                                }
                                 let voice_idx = self
                                     .synth_voices
                                     .iter()
@@ -783,10 +828,11 @@ impl AudioProcessor {
                                             .map(|(index, _)| index)
                                             .unwrap_or(0)
                                     });
-                                self.synth_voices[voice_idx].start(
+                                self.synth_voices[voice_idx].start_with_flux(
                                     event,
                                     self.sample_rate,
                                     &self.instrument_samples,
+                                    &self.flux_samplers,
                                 );
                             }
                         }
@@ -802,8 +848,12 @@ impl AudioProcessor {
                 for voice in &mut self.synth_voices {
                     if voice.active {
                         let track_idx = voice.event.track_idx;
-                        let (sample_l, sample_r) =
-                            voice.sample(&self.instrument_samples, total_beats, self.clock.bpm);
+                        let (sample_l, sample_r) = voice.sample_with_flux(
+                            &self.instrument_samples,
+                            &self.flux_samplers,
+                            total_beats,
+                            self.clock.bpm,
+                        );
                         raw_track_l[track_idx] += sample_l;
                         raw_track_r[track_idx] += sample_r;
                     }
@@ -967,6 +1017,27 @@ impl AudioProcessor {
         let (preview_peak_l, preview_peak_r) = self.mix_sample_preview(output);
         peak_l = peak_l.max(preview_peak_l);
         peak_r = peak_r.max(preview_peak_r);
+        if let Some((mut voice, mut filter)) = self.flux_preview {
+            let bpm = self.clock.bpm;
+            let sr = self.sample_rate;
+            let gain = if self.muted { 0.0 } else { self.volume };
+            for frame in output.chunks_exact_mut(self.channels) {
+                let (l, r) = voice.render_frame(&self.flux_samplers, &mut filter, bpm, sr, 1.0);
+                let out_l = l * gain;
+                let out_r = r * gain;
+                frame[0] += out_l;
+                if self.channels > 1 {
+                    frame[1] += out_r;
+                }
+                peak_l = peak_l.max(out_l.abs());
+                peak_r = peak_r.max(out_r.abs());
+            }
+            if voice.finished {
+                self.flux_preview = None;
+            } else {
+                self.flux_preview = Some((voice, filter));
+            }
+        }
 
         // Compute sample-accurate musical time
         let musical_time = self.clock.frame_to_musical_time(self.playhead_frame);
@@ -1204,6 +1275,7 @@ mod tests {
             instrument: InstrumentConfig {
                 plugin: PluginKind::AudioSampler,
                 sample_id: Some(10),
+                flux_id: None,
                 sample_playback_mode: SamplePlaybackMode::OneShot,
                 synth: SynthConfig::default(),
             },

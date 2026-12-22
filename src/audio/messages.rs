@@ -1,5 +1,6 @@
 use super::arrangement::Arrangement;
 use super::effects::TrackEffectsConfig;
+use super::flux::FluxSamplerState;
 use super::synth::{InstrumentSample, MidiEvent};
 use super::track::MAX_TRACKS;
 use serde::{Deserialize, Serialize};
@@ -84,6 +85,12 @@ pub enum AudioCommand {
     },
     BypassMidiSource(MidiBypassTarget),
     UpdateInstrumentSamples(Arc<[InstrumentSample]>),
+    UpdateFluxSamplers(Arc<[FluxSamplerState]>),
+    PreviewFluxSlice {
+        flux_id: u64,
+        slice_idx: usize,
+    },
+    StopFluxPreview,
 }
 
 /// Telemetry metrics sent from the real-time Audio Thread (Producer) to the UI (Consumer).

@@ -4,6 +4,7 @@ use super::clip::AudioClip;
 use super::effects::TrackEffectsConfig;
 use super::messages::{AudioCommand, AudioTelemetry, PlaybackSource};
 use super::pattern::MidiPattern;
+use super::flux::FluxSamplerState;
 use super::synth::{InstrumentSample, PluginKind, compile_midi_events};
 use super::track::{MAX_TRACKS, TrackChannelStrip};
 use super::vst_host::ExternalPluginManager;
@@ -30,6 +31,8 @@ pub struct OfflineRenderConfig {
     pub arrangement: Arrangement,
     pub patterns: Vec<MidiPattern>,
     pub instrument_samples: Vec<InstrumentSample>,
+    #[allow(dead_code)]
+    pub flux_samplers: Vec<FluxSamplerState>,
     pub plugin_manager: Option<ExternalPluginManager>,
 }
 
@@ -89,8 +92,38 @@ pub fn render_to_wav(config: OfflineRenderConfig, path: impl AsRef<Path>) -> Res
         })
         .max()
         .unwrap_or(0);
+    let flux_tail_frames = midi_events
+        .iter()
+        .filter(|event| event.instrument.plugin == PluginKind::FluxSampler)
+        .filter_map(|event| {
+            let flux = config
+                .flux_samplers
+                .iter()
+                .find(|f| Some(f.id) == event.instrument.flux_id)?;
+            let sample = flux.sample.as_ref()?;
+            let slice_idx = flux.slice_index_for_pitch(event.pitch)?;
+            let slice = flux.slices.get(slice_idx)?;
+            if sample.sample_rate == 0 {
+                return None;
+            }
+            let total_semitones = f64::from(flux.global_pitch_semitones)
+                + f64::from(slice.pitch_semitones)
+                + f64::from(flux.fine_tune_cents) / 100.0;
+            let tempo_mult = if flux.tempo_sync && flux.original_bpm > 0.0 {
+                (config.bpm / flux.original_bpm).clamp(0.25, 4.0)
+            } else {
+                1.0
+            };
+            let playback_rate = (sample.sample_rate as f64 / sample_rate as f64)
+                * 2.0_f64.powf(total_semitones / 12.0)
+                * tempo_mult;
+            let frames = slice.len_frames() as f64 / playback_rate.max(0.01);
+            frames.is_finite().then_some(frames.ceil() as u64)
+        })
+        .max()
+        .unwrap_or(0);
     let total_frames = (song_frames as u64)
-        .checked_add(sample_tail_frames)
+        .checked_add(sample_tail_frames.max(flux_tail_frames))
         .and_then(|frames| frames.checked_add(sample_rate as u64 * EFFECT_TAIL_SECONDS as u64))
         .ok_or_else(|| {
             "Arrangement and instrument tails exceed the standard WAV file size limit.".to_string()
@@ -141,6 +174,7 @@ pub fn render_to_wav(config: OfflineRenderConfig, path: impl AsRef<Path>) -> Res
             events: Arc::from(midi_events),
         },
         AudioCommand::UpdateInstrumentSamples(Arc::from(config.instrument_samples.clone())),
+        AudioCommand::UpdateFluxSamplers(Arc::from(config.flux_samplers.clone())),
     ];
     if let Some(clip) = config.active_audio_clip {
         commands.push(AudioCommand::LoadClip {
@@ -306,6 +340,7 @@ mod tests {
             arrangement,
             patterns: Vec::new(),
             instrument_samples: Vec::new(),
+            flux_samplers: Vec::new(),
             plugin_manager: None,
         }
     }
@@ -478,5 +513,49 @@ mod tests {
         config.bpm = f64::NAN;
         assert!(render_to_wav(config, &path).is_err());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn offline_render_plays_flux_sampler_chops() {
+        use crate::audio::flux::{DEFAULT_FLUX_ROOT_NOTE, FluxSamplerState, FluxSlice};
+
+        let path = std::env::temp_dir().join(format!(
+            "oxide-offline-flux-render-{}.wav",
+            std::process::id()
+        ));
+        let mut config = test_config();
+        config.arrangement.clips.clear();
+
+        let mut flux = FluxSamplerState::new(11);
+        let frames = 2048usize;
+        let samples = vec![0.4f32; frames * 2];
+        flux.set_sample(InstrumentSample {
+            id: 55,
+            name: "ChopSample".into(),
+            sample_rate: WAV_SAMPLE_RATE,
+            samples: Arc::from(samples),
+        });
+        flux.slices = Arc::from(vec![
+            FluxSlice::new(0, 1024),
+            FluxSlice::new(1024, 2048),
+        ]);
+        config.flux_samplers.push(flux);
+
+        let mut pattern = MidiPattern::new(1, "Flux Chops");
+        let mut midi = MidiClip::new("Flux", 1.0);
+        midi.add_note(DEFAULT_FLUX_ROOT_NOTE + 1, 0.0, 0.5, 110);
+        pattern.add_part(1, midi).unwrap();
+        pattern.parts[0].instrument.plugin = PluginKind::FluxSampler;
+        pattern.parts[0].instrument.flux_id = Some(11);
+        pattern
+            .place_as_clip(&mut config.arrangement, 0.0, 4)
+            .unwrap();
+        config.patterns.push(pattern);
+
+        render_to_wav(config, &path).unwrap();
+        let mut reader = hound::WavReader::open(&path).unwrap();
+        assert!(reader.samples::<i16>().any(|sample| sample.unwrap().abs() > 100));
+        drop(reader);
+        std::fs::remove_file(path).unwrap();
     }
 }

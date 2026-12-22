@@ -4,6 +4,7 @@ pub mod clip;
 pub mod clock;
 pub mod effects;
 pub mod engine;
+pub mod flux;
 pub mod messages;
 pub mod midi;
 pub mod pattern;
@@ -22,6 +23,7 @@ pub use clock::{MusicalTime, TransportClock};
 #[allow(unused_imports)]
 pub use effects::{EffectPluginKind, OxideLimiterConfig, TrackEffectsConfig};
 pub use engine::{AudioEngine, AudioEngineHandle};
+pub use flux::FluxSamplerState;
 pub use messages::{AudioCommand, AudioTelemetry, MidiBypassTarget, PlaybackSource};
 pub use midi::{MidiClip, MidiNote};
 pub use settings::DawSettings;
