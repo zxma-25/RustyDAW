@@ -36,6 +36,7 @@ pub enum ActiveView {
 enum PendingProjectOpen {
     FileDialog,
     DirectPath,
+    NewProject,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -2435,6 +2436,182 @@ impl DawApp {
         self.project_dirty = false;
     }
 
+    fn request_new_project(&mut self) {
+        if self.project_open_rx.is_some() || self.project_save_rx.is_some() {
+            return;
+        }
+        if self.project_dirty {
+            self.pending_project_open = Some(PendingProjectOpen::NewProject);
+            return;
+        }
+        self.new_project();
+    }
+
+    fn new_project(&mut self) {
+        self.playing = false;
+        self.send_command(AudioCommand::Pause);
+
+        let track_volumes = self.settings.track_volumes;
+        let track_pans = self.settings.track_pans;
+        let sample_rate = self.engine.as_ref().map_or(44100, |engine| engine.sample_rate);
+
+        self.bpm = self.settings.bpm;
+        self.time_sig_num = 4;
+        self.time_sig_den = 4;
+        self.clock = TransportClock::new(sample_rate as f64, self.bpm, 4, 4);
+        self.volume = self.settings.volume;
+        self.muted = false;
+        self.looping = true;
+        self.playback_source = PlaybackSource::Playlist;
+        self.metronome_enabled = false;
+        self.metronome_volume = 0.6;
+        self.tap_tempo_times.clear();
+
+        self.tracks = TrackMetadata::default_tracks();
+        self.track_strips = std::array::from_fn(|index| {
+            TrackChannelStrip::new(track_volumes[index], track_pans[index])
+        });
+        self.track_effects = [TrackEffectsConfig::default(); MAX_TRACKS];
+        self.master_effects = TrackEffectsConfig::default();
+        self.mixer_track_count = 4;
+        self.selected_mixer_track_idx = 0;
+
+        self.active_clip = None;
+        self.audio_selection = None;
+        self.audio_selection_anchor = None;
+        self.active_midi_clip = MidiClip::new("MIDI Pattern 1", 4.0);
+        self.piano_roll_state = PianoRollState::default();
+        self.arrangement = Arrangement::new(16);
+        self.arrangement_state = ArrangementState::default();
+        self.editing_arrangement_clip_id = None;
+        self.editing_pattern_id = None;
+        self.editing_pattern_part_idx = 0;
+        self.patterns = Vec::new();
+        self.selected_pattern_id = None;
+        self.next_pattern_id = 1;
+        self.pattern_name_input = "Pattern 1".to_string();
+        self.rename_pattern_target = None;
+        self.rename_pattern_input = String::new();
+        self.playlist_pattern_clip_options = None;
+        self.pattern_track_idx = 1;
+        self.pattern_status_message = None;
+        self.instrument_samples = Vec::new();
+        self.next_instrument_sample_id = 1;
+        self.flux_samplers = Vec::new();
+        self.next_flux_id = 1;
+        self.flux_ui_state = FluxSamplerUiState::default();
+        self.instrument_sample_path_input = String::new();
+        self.sample_preview_path = None;
+        self.sample_preview_clip = None;
+        self.sample_preview_load_rx = None;
+        self.sample_preview_error = None;
+        self.plugin_picker_target = None;
+        self.plugin_picker_selection = PluginKind::OxideSynth;
+        self.plugin_editor_part = None;
+        self.effect_picker_target = None;
+        self.effect_picker_selection = EffectPluginKind::OxideLimiter;
+        self.effect_editor_target = None;
+        self.eq_active_band = 0;
+        self.vst_editor_target = None;
+        self.vst3_editor_window = None;
+        self.mixer_status_message = None;
+        self.clip_status_message =
+            Some("Load a WAV or MP3 file to add audio to the Playlist.".to_string());
+        self.midi_status_message = Some(
+            "MIDI editor ready. Routed MIDI clips play through OxyGen Synth.".to_string(),
+        );
+        self.arrangement_status_message = Some(
+            "Empty Playlist ready with 4 lanes. Add more lanes as your song structure grows."
+                .to_string(),
+        );
+
+        self.project_path = None;
+        self.project_path_input = String::new();
+        self.project_dirty = true;
+        self.project_revision = self.project_revision.wrapping_add(1);
+        self.project_status_message = Some(format!(
+            "New unsaved project · Oxide schema v{}",
+            crate::audio::project::SCHEMA_VERSION
+        ));
+        self.pending_project_open = None;
+        self.project_open_rx = None;
+        self.project_save_rx = None;
+        self.file_dialog_rx = None;
+        self.instrument_sample_load_rx = None;
+        self.midi_import_rx = None;
+        self.midi_export_rx = None;
+        self.midi_path_input = String::new();
+        self.export_wav_rx = None;
+        self.pattern_audio_export_rx = None;
+        self.export_status_message = None;
+        self.meter_l = 0.0;
+        self.meter_r = 0.0;
+        self.telemetry = AudioTelemetry::default();
+        self._disposed_clips.clear();
+
+        self.send_command(AudioCommand::UnloadClip);
+        self.send_command(AudioCommand::UpdateArrangement(Arc::new(self.arrangement.clone())));
+        let midi_events = compile_midi_events(&self.arrangement, &self.patterns);
+        self.send_command(AudioCommand::UpdateMidiEvents {
+            source: PlaybackSource::Playlist,
+            events: Arc::from(midi_events),
+        });
+        let pattern_arrangement = Arrangement::new(4);
+        self.send_command(AudioCommand::UpdatePatternArrangement(Arc::new(
+            pattern_arrangement.clone(),
+        )));
+        let pattern_events = compile_midi_events(&pattern_arrangement, &self.patterns);
+        self.send_command(AudioCommand::UpdateMidiEvents {
+            source: PlaybackSource::Pattern,
+            events: Arc::from(pattern_events),
+        });
+        self.send_command(AudioCommand::UpdateInstrumentSamples(Arc::from(
+            self.instrument_samples.clone(),
+        )));
+        self.send_command(AudioCommand::UpdateFluxSamplers(Arc::from(
+            self.flux_samplers.clone(),
+        )));
+        for command in [
+            AudioCommand::SetVolume(self.volume),
+            AudioCommand::Mute(self.muted),
+            AudioCommand::SetMasterEffects(self.master_effects),
+            AudioCommand::SetLooping(self.looping),
+            AudioCommand::SetPlaybackSource(self.playback_source),
+            AudioCommand::SetBpm(self.bpm),
+            AudioCommand::SetTimeSignature {
+                num: self.time_sig_num,
+                den: self.time_sig_den,
+            },
+            AudioCommand::SetMetronome(self.metronome_enabled),
+            AudioCommand::SetMetronomeVolume(self.metronome_volume),
+        ] {
+            self.send_command(command);
+        }
+        for index in 0..MAX_TRACKS {
+            self.send_command(AudioCommand::SetTrackVolume {
+                track_idx: index,
+                volume: self.track_strips[index].volume,
+            });
+            self.send_command(AudioCommand::SetTrackPan {
+                track_idx: index,
+                pan: self.track_strips[index].pan,
+            });
+            self.send_command(AudioCommand::SetTrackMute {
+                track_idx: index,
+                muted: self.track_strips[index].muted,
+            });
+            self.send_command(AudioCommand::SetTrackSolo {
+                track_idx: index,
+                soloed: self.track_strips[index].soloed,
+            });
+            self.send_command(AudioCommand::SetTrackEffects {
+                track_idx: index,
+                config: self.track_effects[index],
+            });
+        }
+        self.send_command(AudioCommand::Seek(0));
+    }
+
     fn poll_telemetry(&mut self) {
         if let Some(engine) = &mut self.engine {
             let mut got_any = false;
@@ -2888,7 +3065,7 @@ impl eframe::App for DawApp {
         }
         let shortcuts = if ui.ctx().egui_wants_keyboard_input() {
             (
-                false, false, false, false, false, false, false, false, false, false, false,
+                false, false, false, false, false, false, false, false, false, false, false, false,
             )
         } else {
             ui.ctx().input(|input| {
@@ -2909,6 +3086,7 @@ impl eframe::App for DawApp {
                     input.key_pressed(egui::Key::Delete)
                         || input.key_pressed(egui::Key::Backspace),
                     input.key_pressed(egui::Key::Escape),
+                    input.modifiers.command && input.key_pressed(egui::Key::N),
                 )
             })
         };
@@ -2953,6 +3131,9 @@ impl eframe::App for DawApp {
         }
         if shortcuts.0 {
             self.open_project_dialog(frame);
+        }
+        if shortcuts.11 {
+            self.request_new_project();
         }
 
         fn render_external_plugin_controls(
@@ -3083,6 +3264,11 @@ impl eframe::App for DawApp {
 
                     // File menu
                     ui.menu_button("File", |ui| {
+                        if ui.button("New Project   Ctrl+N").clicked() {
+                            self.request_new_project();
+                            ui.close();
+                        }
+                        ui.separator();
                         if ui.button("Open Project…   Ctrl+O").clicked() {
                             self.open_project_dialog(frame);
                             ui.close();
@@ -7866,9 +8052,24 @@ impl eframe::App for DawApp {
                 .resizable(false)
                 .open(&mut window_open)
                 .show(ui.ctx(), |ui| {
-                    ui.label("Opening another project will replace the current session.");
+                    let is_new_project = matches!(
+                        self.pending_project_open,
+                        Some(PendingProjectOpen::NewProject)
+                    );
+                    ui.label(if is_new_project {
+                        "Starting a new project will replace the current session."
+                    } else {
+                        "Opening another project will replace the current session."
+                    });
                     ui.horizontal(|ui| {
-                        if ui.button("Discard and Open").clicked() {
+                        if ui
+                            .button(if is_new_project {
+                                "Discard and New"
+                            } else {
+                                "Discard and Open"
+                            })
+                            .clicked()
+                        {
                             discard_and_open = true;
                         }
                         if ui.button("Cancel").clicked() {
@@ -7880,6 +8081,7 @@ impl eframe::App for DawApp {
                 match self.pending_project_open.take() {
                     Some(PendingProjectOpen::FileDialog) => self.start_open_project_dialog(frame),
                     Some(PendingProjectOpen::DirectPath) => self.start_open_project_from_path(),
+                    Some(PendingProjectOpen::NewProject) => self.new_project(),
                     None => {}
                 }
             } else if cancel || !window_open {
