@@ -1,6 +1,7 @@
 pub mod arrangement;
 pub mod eq;
 pub mod flux_sampler;
+pub mod fx_ui;
 pub mod meter;
 pub mod mixer;
 pub mod piano_roll;

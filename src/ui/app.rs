@@ -6125,184 +6125,26 @@ impl eframe::App for DawApp {
                                 }
                             }
                             EffectPluginKind::StereoDelay => {
-                                ui.label(
-                                    egui::RichText::new("Stereo ping-pong delay")
-                                        .small()
-                                        .italics()
-                                        .color(egui::Color32::from_rgb(180, 180, 190)),
-                                );
-                                ui.add_space(4.0);
-                                if ui
-                                    .checkbox(&mut effects_config.delay.enabled, "Enabled")
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                                ui.add_space(4.0);
-                                ui.label("Time (ms):");
-                                if ui
-                                    .add(
-                                        egui::Slider::new(
-                                            &mut effects_config.delay.time_ms,
-                                            1.0..=2000.0,
-                                        )
-                                        .suffix(" ms")
-                                        .logarithmic(true),
-                                    )
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                                ui.label("Feedback:");
-                                if ui
-                                    .add(
-                                        egui::Slider::new(
-                                            &mut effects_config.delay.feedback,
-                                            0.0..=0.92,
-                                        )
-                                        .step_by(0.01),
-                                    )
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                                ui.label("Mix:");
-                                if ui
-                                    .add(
-                                        egui::Slider::new(
-                                            &mut effects_config.delay.mix,
-                                            0.0..=1.0,
-                                        )
-                                        .step_by(0.01),
-                                    )
-                                    .changed()
-                                {
+                                if crate::ui::widgets::fx_ui::show_delay_editor(
+                                    ui,
+                                    &mut effects_config.delay,
+                                ) {
                                     changed = true;
                                 }
                             }
                             EffectPluginKind::Reverb => {
-                                ui.label(
-                                    egui::RichText::new("Algorithmic stereo room reverberator")
-                                        .small()
-                                        .italics()
-                                        .color(egui::Color32::from_rgb(180, 180, 190)),
-                                );
-                                ui.add_space(4.0);
-                                if ui
-                                    .checkbox(&mut effects_config.reverb.enabled, "Enabled")
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                                ui.add_space(4.0);
-                                ui.label("Room Size:");
-                                if ui
-                                    .add(
-                                        egui::Slider::new(
-                                            &mut effects_config.reverb.room_size,
-                                            0.1..=0.95,
-                                        )
-                                        .step_by(0.01),
-                                    )
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                                ui.label("Mix:");
-                                if ui
-                                    .add(
-                                        egui::Slider::new(
-                                            &mut effects_config.reverb.mix,
-                                            0.0..=1.0,
-                                        )
-                                        .step_by(0.01),
-                                    )
-                                    .changed()
-                                {
+                                if crate::ui::widgets::fx_ui::show_reverb_editor(
+                                    ui,
+                                    &mut effects_config.reverb,
+                                ) {
                                     changed = true;
                                 }
                             }
                             EffectPluginKind::Compressor => {
-                                ui.label(
-                                    egui::RichText::new("Downward dynamic range compressor")
-                                        .small()
-                                        .italics()
-                                        .color(egui::Color32::from_rgb(180, 180, 190)),
-                                );
-                                ui.add_space(4.0);
-                                if ui
-                                    .checkbox(&mut effects_config.compressor.enabled, "Enabled")
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                                ui.add_space(4.0);
-                                ui.label("Threshold (dB):");
-                                if ui
-                                    .add(
-                                        egui::Slider::new(
-                                            &mut effects_config.compressor.threshold_db,
-                                            -60.0..=0.0,
-                                        )
-                                        .suffix(" dB"),
-                                    )
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                                ui.label("Ratio:");
-                                if ui
-                                    .add(
-                                        egui::Slider::new(
-                                            &mut effects_config.compressor.ratio,
-                                            1.0..=20.0,
-                                        )
-                                        .step_by(0.1),
-                                    )
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                                ui.label("Attack (ms):");
-                                if ui
-                                    .add(
-                                        egui::Slider::new(
-                                            &mut effects_config.compressor.attack_ms,
-                                            0.1..=200.0,
-                                        )
-                                        .suffix(" ms")
-                                        .logarithmic(true),
-                                    )
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                                ui.label("Release (ms):");
-                                if ui
-                                    .add(
-                                        egui::Slider::new(
-                                            &mut effects_config.compressor.release_ms,
-                                            5.0..=2000.0,
-                                        )
-                                        .suffix(" ms")
-                                        .logarithmic(true),
-                                    )
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                                ui.label("Makeup Gain (dB):");
-                                if ui
-                                    .add(
-                                        egui::Slider::new(
-                                            &mut effects_config.compressor.makeup_db,
-                                            0.0..=24.0,
-                                        )
-                                        .suffix(" dB")
-                                        .step_by(0.1),
-                                    )
-                                    .changed()
-                                {
+                                if crate::ui::widgets::fx_ui::show_compressor_editor(
+                                    ui,
+                                    &mut effects_config.compressor,
+                                ) {
                                     changed = true;
                                 }
                             }
@@ -6635,64 +6477,112 @@ impl eframe::App for DawApp {
                                     });
                                 }
                             } else {
-                                // Serum-inspired Header & Global Bar
-                                ui.horizontal(|ui| {
-                                    ui.heading(
-                                        egui::RichText::new("OxyGen Synth")
-                                            .strong()
-                                            .color(egui::Color32::from_rgb(0, 215, 230)),
-                                    );
-                                    ui.add_space(8.0);
-                                    changed |= ui
-                                        .checkbox(&mut instrument.synth.enabled, "POWER")
-                                        .changed();
-
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui.button("⟲ Reset Defaults").clicked() {
-                                                instrument.synth =
-                                                    crate::audio::synth::SynthConfig::default();
+                                // Studio Header & Global Bar
+                                egui::Frame::group(ui.style())
+                                    .fill(egui::Color32::from_rgb(16, 22, 30))
+                                    .stroke(egui::Stroke::new(
+                                        1.0,
+                                        egui::Color32::from_rgb(38, 66, 82),
+                                    ))
+                                    .inner_margin(egui::Margin::same(10))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.heading(
+                                                egui::RichText::new("OXYGEN")
+                                                    .strong()
+                                                    .color(egui::Color32::from_rgb(0, 215, 230)),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new("SYNTH")
+                                                    .small()
+                                                    .color(egui::Color32::from_rgb(135, 160, 180)),
+                                            );
+                                            ui.add_space(6.0);
+                                            let active = instrument.synth.enabled;
+                                            let pwr_fill = if active {
+                                                egui::Color32::from_rgb(0, 115, 130)
+                                            } else {
+                                                egui::Color32::from_rgb(42, 46, 56)
+                                            };
+                                            let pwr_stroke = if active {
+                                                egui::Color32::from_rgb(0, 215, 230)
+                                            } else {
+                                                egui::Color32::from_rgb(65, 70, 82)
+                                            };
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new(if active {
+                                                            "ACTIVE"
+                                                        } else {
+                                                            "BYPASS"
+                                                        })
+                                                        .small()
+                                                        .strong()
+                                                        .color(egui::Color32::WHITE),
+                                                    )
+                                                    .fill(pwr_fill)
+                                                    .stroke(egui::Stroke::new(1.0, pwr_stroke))
+                                                    .min_size(egui::vec2(64.0, 20.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                instrument.synth.enabled = !instrument.synth.enabled;
                                                 changed = true;
                                             }
-                                        },
-                                    );
-                                });
 
-                                ui.add_space(4.0);
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new("⟲ Reset")
+                                                                .fill(egui::Color32::from_rgb(
+                                                                    34, 42, 54,
+                                                                )),
+                                                        )
+                                                        .on_hover_text("Reset OxyGen Synth to defaults")
+                                                        .clicked()
+                                                    {
+                                                        instrument.synth =
+                                                            crate::audio::synth::SynthConfig::default();
+                                                        changed = true;
+                                                    }
+                                                },
+                                            );
+                                        });
 
-                                // Master & Drive Strip
-                                ui.group(|ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new("GLOBAL")
-                                                .small()
-                                                .strong()
-                                                .color(egui::Color32::from_rgb(140, 160, 185)),
-                                        );
-                                        ui.separator();
-                                        changed |= serum_knob(
-                                            ui,
-                                            &mut instrument.synth.drive,
-                                            0.0,
-                                            1.0,
-                                            "DRIVE",
-                                            "",
-                                            egui::Color32::from_rgb(255, 95, 80),
-                                            false,
-                                        );
-                                        changed |= serum_knob(
-                                            ui,
-                                            &mut instrument.synth.glide_ms,
-                                            0.0,
-                                            500.0,
-                                            "PORTA",
-                                            "ms",
-                                            egui::Color32::from_rgb(175, 120, 255),
-                                            false,
-                                        );
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new("GLOBAL")
+                                                    .small()
+                                                    .strong()
+                                                    .color(egui::Color32::from_rgb(130, 155, 180)),
+                                            );
+                                            ui.separator();
+                                            changed |= serum_knob(
+                                                ui,
+                                                &mut instrument.synth.drive,
+                                                0.0,
+                                                1.0,
+                                                "DRIVE",
+                                                "",
+                                                egui::Color32::from_rgb(255, 95, 80),
+                                                false,
+                                            );
+                                            changed |= serum_knob(
+                                                ui,
+                                                &mut instrument.synth.glide_ms,
+                                                0.0,
+                                                500.0,
+                                                "PORTA",
+                                                "ms",
+                                                egui::Color32::from_rgb(175, 120, 255),
+                                                false,
+                                            );
+                                        });
                                     });
-                                });
 
                                 ui.add_space(4.0);
 
