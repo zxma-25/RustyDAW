@@ -3899,7 +3899,9 @@ impl eframe::App for DawApp {
                 .corner_radius(egui::CornerRadius::same(6))
                 .inner_margin(egui::Margin::symmetric(12, 8))
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
+                    ui.with_layout(
+                        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                        |ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                         ui.style_mut().spacing.button_padding = egui::vec2(6.0, 4.0);
 
@@ -4034,13 +4036,14 @@ impl eframe::App for DawApp {
                             .fill(bg_panel)
                             .stroke(egui::Stroke::new(1.0, transport_border))
                             .corner_radius(egui::CornerRadius::same(4))
-                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .inner_margin(egui::Margin::symmetric(10, 4))
                             .show(ui, |ui| {
+                                ui.set_height(24.0);
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
                                     ui.label(
                                         egui::RichText::new(bar_beat)
-                                            .font(egui::FontId::monospace(18.0))
+                                            .font(egui::FontId::monospace(16.0))
                                             .color(accent_cyan),
                                     );
                                     ui.separator();
@@ -4063,7 +4066,7 @@ impl eframe::App for DawApp {
                                 .range(30.0..=300.0)
                                 .suffix(" BPM")
                                 .custom_formatter(|v, _| format!("{:.0}", v));
-                            let bpm_response = ui.add_sized([76.0, 28.0], bpm_drag);
+                            let bpm_response = ui.add_sized([76.0, 32.0], bpm_drag);
                             if bpm_response.changed() {
                                 self.clock.bpm = self.bpm;
                                 self.send_command(AudioCommand::SetBpm(self.bpm));
@@ -4073,7 +4076,7 @@ impl eframe::App for DawApp {
                             // Tap Tempo
                             if ui
                                 .add_sized(
-                                    [44.0, 28.0],
+                                    [44.0, 32.0],
                                     egui::Button::new(
                                         egui::RichText::new("TAP").strong().size(11.0).color(text_primary),
                                     )
@@ -4115,7 +4118,7 @@ impl eframe::App for DawApp {
                             let metronome_handle = self.icons.get(crate::ui::icons::IconName::Metronome);
                             if ui
                                 .add_sized(
-                                    [38.0, 28.0],
+                                    [38.0, 32.0],
                                     egui::Button::image(
                                         egui::Image::new(metronome_handle)
                                             .fit_to_exact_size(egui::vec2(16.0, 16.0))
@@ -4146,7 +4149,7 @@ impl eframe::App for DawApp {
                                 -60.0
                             };
                             let volume_response = ui.add_sized(
-                                [100.0, 28.0],
+                                [100.0, 32.0],
                                 egui::Slider::new(&mut self.volume, 0.0..=1.0)
                                     .show_value(false)
                                     .text_color(text_primary),
@@ -4165,7 +4168,7 @@ impl eframe::App for DawApp {
                             let volume_handle = self.icons.get(crate::ui::icons::IconName::Volume);
                             if ui
                                 .add_sized(
-                                    [38.0, 28.0],
+                                    [38.0, 32.0],
                                     egui::Button::image(
                                         egui::Image::new(volume_handle)
                                             .fit_to_exact_size(egui::vec2(16.0, 16.0))
