@@ -60,6 +60,7 @@ pub struct PianoRollState {
     selected_note_ids: HashSet<u64>,
     ruler_selection: Option<(f64, f64)>,
     clipboard: Option<NoteClipboard>,
+    pub pressed_pitches: HashSet<u8>,
 }
 
 impl Default for PianoRollState {
@@ -76,6 +77,7 @@ impl Default for PianoRollState {
             selected_note_ids: HashSet::new(),
             ruler_selection: None,
             clipboard: None,
+            pressed_pitches: HashSet::new(),
         }
     }
 }
@@ -270,7 +272,10 @@ impl<'a> PianoRollWidget<'a> {
                 );
 
                 let key_hovered = mouse_pos.map_or(false, |pos| key_rect.contains(pos));
-                let (key_fill, key_text_color) = if is_black {
+                let key_pressed = self.state.pressed_pitches.contains(&p);
+                let (key_fill, key_text_color) = if key_pressed {
+                    (Color32::from_rgb(0, 215, 230), Color32::from_rgb(18, 20, 24))
+                } else if is_black {
                     let fill = if key_hovered {
                         Color32::from_rgb(55, 58, 68)
                     } else {

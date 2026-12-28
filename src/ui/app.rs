@@ -3070,12 +3070,77 @@ impl DawApp {
             }
         }
     }
+    fn handle_virtual_midi_keyboard(&mut self, ctx: &egui::Context) {
+        let base_note = (self.virtual_midi_octave.clamp(1, 7) as i16 + 1) * 12;
+        let track_idx = self.selected_mixer_track_idx.min(MAX_TRACKS - 1);
+
+        let focused = ctx.input(|i| i.focused);
+        if !self.key_mapping_enabled || ctx.egui_wants_keyboard_input() || !focused {
+            if !self.held_virtual_keys.is_empty() {
+                self.held_virtual_keys.clear();
+                self.piano_roll_state.pressed_pitches.clear();
+                self.send_command(AudioCommand::AllLiveNotesOff);
+            }
+            return;
+        }
+
+        const KEY_MAP: &[(egui::Key, i16)] = &[
+            // Lower octave: Z-M with sharps on S, D, G, H, J
+            (egui::Key::Z, 0),
+            (egui::Key::S, 1),
+            (egui::Key::X, 2),
+            (egui::Key::D, 3),
+            (egui::Key::C, 4),
+            (egui::Key::V, 5),
+            (egui::Key::G, 6),
+            (egui::Key::B, 7),
+            (egui::Key::H, 8),
+            (egui::Key::N, 9),
+            (egui::Key::J, 10),
+            (egui::Key::M, 11),
+            // Upper octave: Q-U with sharps on 2, 3, 5, 6, 7
+            (egui::Key::Q, 12),
+            (egui::Key::Num2, 13),
+            (egui::Key::W, 14),
+            (egui::Key::Num3, 15),
+            (egui::Key::E, 16),
+            (egui::Key::R, 17),
+            (egui::Key::Num5, 18),
+            (egui::Key::T, 19),
+            (egui::Key::Num6, 20),
+            (egui::Key::Y, 21),
+            (egui::Key::Num7, 22),
+            (egui::Key::U, 23),
+        ];
+
+        ctx.input(|input| {
+            for &(key, semitone) in KEY_MAP {
+                let note = (base_note + semitone).clamp(0, 127) as u8;
+                let is_down = input.key_down(key);
+                let was_held = self.held_virtual_keys.contains(&key);
+                if is_down && !was_held && !input.modifiers.command && !input.modifiers.ctrl {
+                    self.held_virtual_keys.insert(key);
+                    self.piano_roll_state.pressed_pitches.insert(note);
+                    self.send_command(AudioCommand::LiveNoteOn {
+                        note,
+                        velocity: self.virtual_midi_velocity,
+                        track_idx,
+                    });
+                } else if !is_down && was_held {
+                    self.held_virtual_keys.remove(&key);
+                    self.piano_roll_state.pressed_pitches.remove(&note);
+                    self.send_command(AudioCommand::LiveNoteOff { note, track_idx });
+                }
+            }
+        });
+    }
 }
 
 impl eframe::App for DawApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.poll_telemetry();
         self.poll_update_check();
+        self.handle_virtual_midi_keyboard(ui.ctx());
         if self.update_install_rx.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }

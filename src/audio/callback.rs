@@ -670,12 +670,50 @@ impl AudioProcessor {
                     self.flux_preview = None;
                 }
                 AudioCommand::LiveNoteOn { note, velocity, track_idx } => {
-                    let _ = (note, velocity, track_idx);
+                    let track_idx = track_idx.min(MAX_TRACKS - 1);
+                    let event = MidiEvent {
+                        start_beat: self.last_midi_beat,
+                        end_beat: self.last_midi_beat + 9999.0,
+                        pitch: note,
+                        velocity,
+                        track_idx,
+                        gain: 1.0,
+                        instrument: crate::audio::synth::InstrumentConfig::default(),
+                        lane_idx: 0,
+                        pattern_id: None,
+                        pattern_part_idx: None,
+                    };
+                    let voice_idx = self
+                        .synth_voices
+                        .iter()
+                        .position(|voice| !voice.active)
+                        .unwrap_or(0);
+                    self.synth_voices[voice_idx].start_with_flux(
+                        event,
+                        self.sample_rate,
+                        &self.instrument_samples,
+                        &self.flux_samplers,
+                    );
                 }
                 AudioCommand::LiveNoteOff { note, track_idx } => {
-                    let _ = (note, track_idx);
+                    let track_idx = track_idx.min(MAX_TRACKS - 1);
+                    for voice in &mut self.synth_voices {
+                        if voice.active
+                            && voice.event.pitch == note
+                            && voice.event.track_idx == track_idx
+                            && voice.event.end_beat > self.last_midi_beat + 1000.0
+                        {
+                            voice.event.end_beat = self.last_midi_beat;
+                        }
+                    }
                 }
-                AudioCommand::AllLiveNotesOff => {}
+                AudioCommand::AllLiveNotesOff => {
+                    for voice in &mut self.synth_voices {
+                        if voice.active && voice.event.end_beat > self.last_midi_beat + 1000.0 {
+                            voice.event.end_beat = self.last_midi_beat;
+                        }
+                    }
+                }
             }
         }
     }
