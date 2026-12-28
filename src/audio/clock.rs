@@ -9,10 +9,48 @@ pub struct MusicalTime {
     pub seconds: f64,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum TimeDisplayFormat {
+    #[default]
+    Bst,
+    MsCs,
+}
+
+impl TimeDisplayFormat {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Bst => "bst",
+            Self::MsCs => "mscs",
+        }
+    }
+
+    pub fn from_setting(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "mscs" | "m:s:cs" => Self::MsCs,
+            _ => Self::Bst,
+        }
+    }
+}
+
 impl MusicalTime {
     /// Formatted as "BAR : BEAT : 16TH" (e.g. "001 : 02 : 03")
     pub fn format_bar_beat(&self) -> String {
         format!("{:03} : {:02} : {:02}", self.bar, self.beat, self.sixteenth)
+    }
+
+    /// Formatted as "B:S:T" (Bars : Steps/Sixteenths : Ticks)
+    pub fn format_b_s_t(&self) -> String {
+        let step = (self.beat.saturating_sub(1)) * 4 + self.sixteenth;
+        format!("{:03}:{:02}:{:03}", self.bar, step, self.tick)
+    }
+
+    /// Formatted as "M:S:CS" (Minutes : Seconds : Centiseconds)
+    pub fn format_m_s_cs(&self) -> String {
+        let total_seconds = self.seconds.max(0.0);
+        let mins = (total_seconds / 60.0).floor() as u32;
+        let secs = (total_seconds % 60.0).floor() as u32;
+        let centis = ((total_seconds % 1.0) * 100.0).floor() as u32;
+        format!("{:02}:{:02}:{:02}", mins, secs, centis)
     }
 
     /// Formatted as standard timecode "MM:SS.mmm"

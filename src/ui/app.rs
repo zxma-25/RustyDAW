@@ -585,6 +585,15 @@ pub struct DawApp {
     // UI State
     sidebar_open: bool,
     sidebar_width: f32,
+    time_display_format: crate::audio::clock::TimeDisplayFormat,
+    key_mapping_enabled: bool,
+    virtual_midi_octave: i8,
+    virtual_midi_velocity: u8,
+    held_virtual_keys: std::collections::HashSet<egui::Key>,
+    midi_record_enabled: bool,
+    record_countdown_beats: u32,
+    record_countdown_remaining: f64,
+    active_recorded_notes: Vec<(u8, u8, f64)>,
 
     // Icons
     icons: IconSet,
@@ -686,6 +695,8 @@ impl DawApp {
             )
         });
 
+        let settings_time_display_format = settings.time_display_format;
+        let settings_record_countdown_beats = settings.record_countdown_beats;
         let mut app = Self {
             oxide_icon,
             engine,
@@ -798,6 +809,15 @@ impl DawApp {
             _disposed_clips: Vec::new(),
             sidebar_open: true,
             sidebar_width: 240.0,
+            time_display_format: settings_time_display_format,
+            key_mapping_enabled: false,
+            virtual_midi_octave: 4,
+            virtual_midi_velocity: 100,
+            held_virtual_keys: std::collections::HashSet::new(),
+            midi_record_enabled: false,
+            record_countdown_beats: settings_record_countdown_beats,
+            record_countdown_remaining: 0.0,
+            active_recorded_notes: Vec::new(),
             icons: IconSet::new(&cc.egui_ctx),
         };
 
@@ -3899,7 +3919,9 @@ impl eframe::App for DawApp {
                 .corner_radius(egui::CornerRadius::same(6))
                 .inner_margin(egui::Margin::symmetric(12, 8))
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
+                    ui.with_layout(
+                        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                        |ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                         ui.style_mut().spacing.button_padding = egui::vec2(6.0, 4.0);
 
@@ -4025,45 +4047,72 @@ impl eframe::App for DawApp {
 
                         ui.separator();
 
-                        // --- Time Display ---
+                        // --- Time Display (single switchable readout: B:S:T / M:S:CS) ---
                         let m_time = self.clock.frame_to_musical_time(self.telemetry.playhead_frame);
-                        let bar_beat = m_time.format_bar_beat();
-                        let timecode = m_time.format_timecode();
+                        let time_text = match self.time_display_format {
+                            crate::audio::clock::TimeDisplayFormat::Bst => m_time.format_b_s_t(),
+                            crate::audio::clock::TimeDisplayFormat::MsCs => m_time.format_m_s_cs(),
+                        };
 
-                        egui::Frame::new().stroke(egui::Stroke::NONE)
+                        let timer_response = egui::Frame::new().stroke(egui::Stroke::NONE)
                             .fill(bg_panel)
                             .stroke(egui::Stroke::new(1.0, transport_border))
                             .corner_radius(egui::CornerRadius::same(4))
-                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .inner_margin(egui::Margin::symmetric(10, 4))
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
-                                    ui.label(
-                                        egui::RichText::new(bar_beat)
-                                            .font(egui::FontId::monospace(18.0))
-                                            .color(accent_cyan),
-                                    );
-                                    ui.separator();
-                                    ui.label(
-                                        egui::RichText::new(timecode)
-                                            .font(egui::FontId::monospace(14.0))
-                                            .color(text_secondary),
-                                    );
-                                });
+                                ui.set_height(24.0);
+                                ui.label(
+                                    egui::RichText::new(time_text)
+                                        .font(egui::FontId::monospace(16.0))
+                                        .color(accent_cyan),
+                                );
+                            })
+                            .response;
+                        let timer_response = ui.interact(
+                            timer_response.rect,
+                            ui.id().with("transport_timer_ctx"),
+                            egui::Sense::click(),
+                        );
+                        timer_response
+                            .on_hover_text("Right-click to switch between B:S:T and M:S:CS")
+                            .context_menu(|ui| {
+                                if ui
+                                    .selectable_label(
+                                        self.time_display_format == crate::audio::clock::TimeDisplayFormat::Bst,
+                                        "B:S:T (Bars:Steps:Ticks)",
+                                    )
+                                    .clicked()
+                                {
+                                    self.time_display_format = crate::audio::clock::TimeDisplayFormat::Bst;
+                                    self.settings.time_display_format = self.time_display_format;
+                                    self.persist_settings();
+                                    ui.close();
+                                }
+                                if ui
+                                    .selectable_label(
+                                        self.time_display_format == crate::audio::clock::TimeDisplayFormat::MsCs,
+                                        "M:S:CS (Minutes:Seconds:Centiseconds)",
+                                    )
+                                    .clicked()
+                                {
+                                    self.time_display_format = crate::audio::clock::TimeDisplayFormat::MsCs;
+                                    self.settings.time_display_format = self.time_display_format;
+                                    self.persist_settings();
+                                    ui.close();
+                                }
                             });
 
                         ui.separator();
 
-                        // --- Tempo / BPM & Metronome ---
+                        // --- Tempo / BPM, Key mapping & Metronome ---
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
-                            ui.label(egui::RichText::new("BPM").size(11.0).color(text_muted));
                             let bpm_drag = egui::DragValue::new(&mut self.bpm)
                                 .speed(0.5)
                                 .range(30.0..=300.0)
                                 .suffix(" BPM")
                                 .custom_formatter(|v, _| format!("{:.0}", v));
-                            let bpm_response = ui.add_sized([76.0, 28.0], bpm_drag);
+                            let bpm_response = ui.add_sized([76.0, 32.0], bpm_drag);
                             if bpm_response.changed() {
                                 self.clock.bpm = self.bpm;
                                 self.send_command(AudioCommand::SetBpm(self.bpm));
@@ -4073,7 +4122,7 @@ impl eframe::App for DawApp {
                             // Tap Tempo
                             if ui
                                 .add_sized(
-                                    [44.0, 28.0],
+                                    [44.0, 32.0],
                                     egui::Button::new(
                                         egui::RichText::new("TAP").strong().size(11.0).color(text_primary),
                                     )
@@ -4098,6 +4147,135 @@ impl eframe::App for DawApp {
 
                             ui.separator();
 
+                            // --- Key mapping toggle ---
+                            let km_active = self.key_mapping_enabled;
+                            let km_handle = if km_active {
+                                self.icons.get(crate::ui::icons::IconName::KeyMappingEnabled)
+                            } else {
+                                self.icons.get(crate::ui::icons::IconName::KeyMappingDisabled)
+                            };
+                            if ui
+                                .add_sized(
+                                    [38.0, 32.0],
+                                    egui::Button::image(
+                                        egui::Image::new(km_handle)
+                                            .fit_to_exact_size(egui::vec2(16.0, 16.0))
+                                            .tint(if km_active { egui::Color32::from_rgb(18, 20, 24) } else { text_primary }),
+                                    )
+                                    .fill(if km_active { accent_cyan } else { bg_panel })
+                                    .corner_radius(egui::CornerRadius::same(4))
+                                    .stroke(egui::Stroke::new(1.0, if km_active { accent_cyan } else { transport_border })),
+                                )
+                                .on_hover_text("Key mapping: Toggle PC keyboard MIDI input")
+                                .clicked()
+                            {
+                                self.key_mapping_enabled = !self.key_mapping_enabled;
+                                if !self.key_mapping_enabled {
+                                    self.held_virtual_keys.clear();
+                                    self.send_command(AudioCommand::AllLiveNotesOff);
+                                }
+                            }
+
+                            // --- MIDI Record toggle ---
+                            let rec_active = self.midi_record_enabled;
+                            let rec_counting_in = rec_active && self.record_countdown_remaining > 0.0;
+                            let rec_fill = if rec_counting_in {
+                                accent_amber
+                            } else if rec_active {
+                                egui::Color32::from_rgb(215, 55, 55)
+                            } else {
+                                bg_panel
+                            };
+                            let rec_border = if rec_counting_in {
+                                accent_amber
+                            } else if rec_active {
+                                egui::Color32::from_rgb(235, 75, 75)
+                            } else {
+                                transport_border
+                            };
+                            let rec_handle = if rec_active {
+                                self.icons.get(crate::ui::icons::IconName::MidiRecordEnabled)
+                            } else {
+                                self.icons.get(crate::ui::icons::IconName::MidiRecordDisabled)
+                            };
+                            let rec_tooltip = if rec_counting_in {
+                                format!("MIDI Recording (count-in: {:.0}) — Click to stop", self.record_countdown_remaining.ceil())
+                            } else if rec_active {
+                                "MIDI Recording active — Click to stop (right-click for countdown)"
+                                    .to_string()
+                            } else {
+                                "MIDI Record — Click to record (right-click for countdown)"
+                                    .to_string()
+                            };
+                            let rec_response = ui
+                                .add_sized(
+                                    [38.0, 32.0],
+                                    egui::Button::image(
+                                        egui::Image::new(rec_handle)
+                                            .fit_to_exact_size(egui::vec2(16.0, 16.0))
+                                            .tint(if rec_active {
+                                                egui::Color32::from_rgb(18, 20, 24)
+                                            } else {
+                                                egui::Color32::from_rgb(220, 75, 75)
+                                            }),
+                                    )
+                                    .fill(rec_fill)
+                                    .corner_radius(egui::CornerRadius::same(4))
+                                    .stroke(egui::Stroke::new(1.0, rec_border)),
+                                )
+                                .on_hover_text(rec_tooltip);
+                            if rec_response.clicked() {
+                                self.midi_record_enabled = !self.midi_record_enabled;
+                                if self.midi_record_enabled {
+                                    self.record_countdown_remaining = self.record_countdown_beats as f64;
+                                    self.active_recorded_notes.clear();
+                                    if !self.playing {
+                                        self.send_command(AudioCommand::Play);
+                                    }
+                                } else {
+                                    self.record_countdown_remaining = 0.0;
+                                    self.active_recorded_notes.clear();
+                                    self.held_virtual_keys.clear();
+                                    self.send_command(AudioCommand::AllLiveNotesOff);
+                                }
+                            }
+                            rec_response.context_menu(|ui| {
+                                ui.label(egui::RichText::new("Record Countdown").strong());
+                                ui.separator();
+                                for (beats, label) in [
+                                    (0u32, "Off / No Countdown"),
+                                    (3u32, "3 counts"),
+                                    (5u32, "5 counts"),
+                                ] {
+                                    if ui
+                                        .selectable_label(self.record_countdown_beats == beats, label)
+                                        .clicked()
+                                    {
+                                        self.record_countdown_beats = beats;
+                                        self.settings.record_countdown_beats = beats;
+                                        self.persist_settings();
+                                        ui.close();
+                                    }
+                                }
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.label("Custom:");
+                                    let mut custom = self.record_countdown_beats.max(1);
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut custom)
+                                                .range(1..=32)
+                                                .suffix(" counts"),
+                                        )
+                                        .changed()
+                                    {
+                                        self.record_countdown_beats = custom;
+                                        self.settings.record_countdown_beats = custom;
+                                        self.persist_settings();
+                                    }
+                                });
+                            });
+
                             // --- Metronome ---
                             let metronome_active = self.metronome_enabled;
                             let metronome_flash = self.playing && self.telemetry.is_downbeat;
@@ -4115,7 +4293,7 @@ impl eframe::App for DawApp {
                             let metronome_handle = self.icons.get(crate::ui::icons::IconName::Metronome);
                             if ui
                                 .add_sized(
-                                    [38.0, 28.0],
+                                    [38.0, 32.0],
                                     egui::Button::image(
                                         egui::Image::new(metronome_handle)
                                             .fit_to_exact_size(egui::vec2(16.0, 16.0))
@@ -4146,7 +4324,7 @@ impl eframe::App for DawApp {
                                 -60.0
                             };
                             let volume_response = ui.add_sized(
-                                [100.0, 28.0],
+                                [100.0, 32.0],
                                 egui::Slider::new(&mut self.volume, 0.0..=1.0)
                                     .show_value(false)
                                     .text_color(text_primary),
@@ -4165,7 +4343,7 @@ impl eframe::App for DawApp {
                             let volume_handle = self.icons.get(crate::ui::icons::IconName::Volume);
                             if ui
                                 .add_sized(
-                                    [38.0, 28.0],
+                                    [38.0, 32.0],
                                     egui::Button::image(
                                         egui::Image::new(volume_handle)
                                             .fit_to_exact_size(egui::vec2(16.0, 16.0))
@@ -7959,6 +8137,10 @@ impl eframe::App for DawApp {
                                     ("Ctrl + C", "Copy selected notes or selected bars"),
                                     ("Ctrl + V", "Paste at the cursor"),
                                     ("Ctrl + B", "Duplicate the selected bar or notes"),
+                                    ("Key mapping button", "Toggle PC/laptop keyboard MIDI input"),
+                                    ("Z-M (sharps: S,D,G,H,J)", "Play lower octave on virtual keyboard"),
+                                    ("Q-U (sharps: 2,3,5,6,7)", "Play upper octave on virtual keyboard"),
+                                    ("Right-click timer", "Switch readout between B:S:T and M:S:CS"),
                                 ] {
                                     ui.label(
                                         egui::RichText::new(shortcut)
