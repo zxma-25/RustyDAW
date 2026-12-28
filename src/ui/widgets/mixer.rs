@@ -584,7 +584,7 @@ fn render_external_effects_row(
 
 /// Renders the added effect plugins row under a track or master strip as a horizontal wrapped flow.
 /// Each plugin is displayed with a colored label and a tiny '×' removal button.
-/// The Oxide Limiter is given a distinct visual cue (bright orange background and ⚡ icon).
+/// The Oxide Limiter is given a distinct visual cue (bright orange background).
 fn render_added_effects_row(
     ui: &mut Ui,
     available_width: f32,
@@ -618,7 +618,7 @@ fn render_added_effects_row(
                             EffectPluginKind::OxideLimiter => (
                                 Color32::from_rgb(230, 95, 20), // Distinct bright orange visual cue
                                 Color32::WHITE,
-                                "⚡ Oxide Limiter",
+                                "Oxide Limiter",
                             ),
                             EffectPluginKind::ParametricEq => (
                                 Color32::from_rgb(32, 85, 140),
@@ -656,7 +656,7 @@ fn render_added_effects_row(
                             let chip_resp = ui.add(chip);
                             let chip_resp = if is_oxide {
                                 chip_resp.on_hover_text(
-                                    "⚡ Oxide Limiter: Peak brickwall limiter\nClick to open limiter controls.",
+                                    "Oxide Limiter: Peak brickwall limiter\nClick to open limiter controls.",
                                 )
                             } else {
                                 chip_resp.on_hover_text(format!(

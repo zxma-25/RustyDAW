@@ -3841,7 +3841,7 @@ impl eframe::App for DawApp {
                 ui.group(|ui| {
                     ui.colored_label(
                         egui::Color32::from_rgb(0, 220, 180),
-                        "📂 Drop a WAV or MP3 file here to load into timeline!",
+                        "Drop a WAV or MP3 file here to load into timeline!",
                     );
                 });
                 ui.add_space(3.0);
@@ -3907,11 +3907,14 @@ impl eframe::App for DawApp {
                             }
 
                             // Stop
+                            let stop_handle = self.icons.get(crate::ui::icons::IconName::Stop);
                             if ui
                                 .add_sized(
                                     [40.0, 32.0],
-                                    egui::Button::new(
-                                        egui::RichText::new("⏹").size(16.0).color(text_primary),
+                                    egui::Button::image(
+                                        egui::Image::new(stop_handle)
+                                            .fit_to_exact_size(egui::vec2(16.0, 16.0))
+                                            .tint(text_primary),
                                     )
                                     .fill(bg_panel)
                                     .corner_radius(egui::CornerRadius::same(4))
@@ -3929,7 +3932,7 @@ impl eframe::App for DawApp {
                                 .add_sized(
                                     [44.0, 32.0],
                                     egui::Button::new(
-                                        egui::RichText::new("🔁").size(14.0).color(if loop_active { egui::Color32::from_rgb(18, 20, 24) } else { text_primary }),
+                                        egui::RichText::new("Loop").size(12.0).color(if loop_active { egui::Color32::from_rgb(18, 20, 24) } else { text_primary }),
                                     )
                                     .fill(if loop_active { accent_blue } else { bg_panel })
                                     .corner_radius(egui::CornerRadius::same(4))
@@ -4078,11 +4081,14 @@ impl eframe::App for DawApp {
                             } else {
                                 text_muted
                             };
+                            let metronome_handle = self.icons.get(crate::ui::icons::IconName::Metronome);
                             if ui
                                 .add_sized(
                                     [38.0, 28.0],
-                                    egui::Button::new(
-                                        egui::RichText::new("🔔").size(14.0).color(if metronome_active { egui::Color32::from_rgb(18, 20, 24) } else { text_primary }),
+                                    egui::Button::image(
+                                        egui::Image::new(metronome_handle)
+                                            .fit_to_exact_size(egui::vec2(16.0, 16.0))
+                                            .tint(if metronome_active { egui::Color32::from_rgb(18, 20, 24) } else { text_primary }),
                                     )
                                     .fill(if metronome_active { metronome_color } else { bg_panel })
                                     .corner_radius(egui::CornerRadius::same(4))
@@ -4125,11 +4131,14 @@ impl eframe::App for DawApp {
                             );
 
                             let mute_active = self.muted;
+                            let volume_handle = self.icons.get(crate::ui::icons::IconName::Volume);
                             if ui
                                 .add_sized(
                                     [38.0, 28.0],
-                                    egui::Button::new(
-                                        egui::RichText::new(if mute_active { "🔇" } else { "🔊" }).size(14.0).color(if mute_active { egui::Color32::from_rgb(18, 20, 24) } else { text_primary }),
+                                    egui::Button::image(
+                                        egui::Image::new(volume_handle)
+                                            .fit_to_exact_size(egui::vec2(16.0, 16.0))
+                                            .tint(if mute_active { egui::Color32::from_rgb(18, 20, 24) } else { text_primary }),
                                     )
                                     .fill(if mute_active { egui::Color32::from_rgb(200, 70, 70) } else { bg_panel })
                                     .corner_radius(egui::CornerRadius::same(4))
@@ -4260,7 +4269,7 @@ impl eframe::App for DawApp {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                             ui.heading(
-                                egui::RichText::new("🎼 Playlist")
+                                egui::RichText::new("Playlist")
                                     .size(18.0)
                                     .color(text_primary),
                             )
@@ -4436,9 +4445,9 @@ impl eframe::App for DawApp {
                                 let selected_count =
                                     self.arrangement_state.selected_clip_ids.len();
                                 let delete_label = if selected_count > 1 {
-                                    format!("🗑 Delete Clips ({selected_count}) [Del]")
+                                    format!("Delete Clips ({selected_count}) [Del]")
                                 } else {
-                                    "🗑 Delete Clip [Del]".to_string()
+                                    "Delete Clip [Del]".to_string()
                                 };
                                 let duplicate_label = if selected_count > 1 {
                                     format!("⎘ Duplicate Clips ({selected_count})")
@@ -5656,7 +5665,7 @@ impl eframe::App for DawApp {
                                 for plugin in EffectPluginKind::ALL {
                                     let is_oxide = plugin == EffectPluginKind::OxideLimiter;
                                     let text = if is_oxide {
-                                        format!("⚡ {} - {}", plugin.label(), plugin.description())
+                                        format!("{} - {}", plugin.label(), plugin.description())
                                     } else {
                                         format!("{} - {}", plugin.label(), plugin.description())
                                     };
@@ -5764,11 +5773,11 @@ impl eframe::App for DawApp {
                 };
 
                 let icon_title = match plugin_kind {
-                    EffectPluginKind::OxideLimiter => format!("⚡ {title}"),
-                    EffectPluginKind::ParametricEq => format!("📊 {title}"),
-                    EffectPluginKind::StereoDelay => format!("🔁 {title}"),
-                    EffectPluginKind::Reverb => format!("🌊 {title}"),
-                    EffectPluginKind::Compressor => format!("🔧 {title}"),
+                    EffectPluginKind::OxideLimiter => title.to_string(),
+                    EffectPluginKind::ParametricEq => title.to_string(),
+                    EffectPluginKind::StereoDelay => title.to_string(),
+                    EffectPluginKind::Reverb => title.to_string(),
+                    EffectPluginKind::Compressor => title.to_string(),
                 };
 
                 let mut editor_open = true;
@@ -6607,7 +6616,14 @@ impl eframe::App for DawApp {
                                         let col = &mut cols[osc_idx];
                                         let osc = &mut instrument.synth.oscillators[osc_idx];
                                         let color = osc_colors[osc_idx];
-                                        col.group(|ui| {
+                                        egui::Frame::group(col.style())
+                                            .fill(egui::Color32::from_rgb(16, 20, 28))
+                                            .stroke(egui::Stroke::new(
+                                                1.0,
+                                                color.gamma_multiply(0.45),
+                                            ))
+                                            .inner_margin(egui::Margin::same(8))
+                                            .show(col, |ui| {
                                             ui.set_max_width(ui.available_width());
                                             ui.horizontal(|ui| {
                                                 ui.label(
@@ -6674,7 +6690,14 @@ impl eframe::App for DawApp {
                                         let osc_idx = 2;
                                         let osc = &mut instrument.synth.oscillators[osc_idx];
                                         let color = osc_colors[osc_idx];
-                                        cols[0].group(|ui| {
+                                        egui::Frame::group(cols[0].style())
+                                            .fill(egui::Color32::from_rgb(16, 20, 28))
+                                            .stroke(egui::Stroke::new(
+                                                1.0,
+                                                color.gamma_multiply(0.45),
+                                            ))
+                                            .inner_margin(egui::Margin::same(8))
+                                            .show(&mut cols[0], |ui| {
                                             ui.set_max_width(ui.available_width());
                                             ui.horizontal(|ui| {
                                                 ui.label(
@@ -6735,7 +6758,14 @@ impl eframe::App for DawApp {
                                     {
                                         let osc = &mut instrument.synth.bass;
                                         let color = osc_colors[3];
-                                        cols[1].group(|ui| {
+                                        egui::Frame::group(cols[1].style())
+                                            .fill(egui::Color32::from_rgb(16, 20, 28))
+                                            .stroke(egui::Stroke::new(
+                                                1.0,
+                                                color.gamma_multiply(0.45),
+                                            ))
+                                            .inner_margin(egui::Margin::same(8))
+                                            .show(&mut cols[1], |ui| {
                                             ui.set_max_width(ui.available_width());
                                             ui.horizontal(|ui| {
                                                 ui.label(
@@ -6797,16 +6827,55 @@ impl eframe::App for DawApp {
                                 // Filter and Envelopes Section in Dual Columns
                                 ui.columns(2, |columns| {
                                     // Left: SVF Filter with Real-time curve screen
-                                    columns[0].group(|ui| {
+                                    let flt_color = egui::Color32::from_rgb(255, 150, 50);
+                                    egui::Frame::group(columns[0].style())
+                                        .fill(egui::Color32::from_rgb(18, 20, 26))
+                                        .stroke(egui::Stroke::new(
+                                            1.0,
+                                            flt_color.gamma_multiply(0.45),
+                                        ))
+                                        .inner_margin(egui::Margin::same(8))
+                                        .show(&mut columns[0], |ui| {
                                         ui.horizontal(|ui| {
                                             ui.label(
                                                 egui::RichText::new("SVF FILTER")
                                                     .strong()
-                                                    .color(egui::Color32::from_rgb(255, 150, 50)),
+                                                    .color(flt_color),
                                             );
-                                            changed |= ui
-                                                .checkbox(&mut instrument.synth.filter.enabled, "ON")
-                                                .changed();
+                                            let flt_on = instrument.synth.filter.enabled;
+                                            let flt_fill = if flt_on {
+                                                flt_color.gamma_multiply(0.35)
+                                            } else {
+                                                egui::Color32::from_rgb(42, 46, 56)
+                                            };
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new(if flt_on {
+                                                            "ON"
+                                                        } else {
+                                                            "OFF"
+                                                        })
+                                                        .small()
+                                                        .strong()
+                                                        .color(egui::Color32::WHITE),
+                                                    )
+                                                    .fill(flt_fill)
+                                                    .stroke(egui::Stroke::new(
+                                                        1.0,
+                                                        if flt_on {
+                                                            flt_color
+                                                        } else {
+                                                            egui::Color32::from_rgb(65, 70, 82)
+                                                        },
+                                                    ))
+                                                    .min_size(egui::vec2(42.0, 18.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                instrument.synth.filter.enabled = !flt_on;
+                                                changed = true;
+                                            }
                                             egui::ComboBox::from_id_salt((
                                                 "filter_type_sel",
                                                 pattern_id,
@@ -6883,8 +6952,15 @@ impl eframe::App for DawApp {
 
                                     // Right: Dual ADSR Envelopes with Visual Curve screens
                                     columns[1].vertical(|ui| {
-                                        ui.group(|ui| {
-                                            let amp_color = egui::Color32::from_rgb(45, 195, 255);
+                                        let amp_color = egui::Color32::from_rgb(45, 195, 255);
+                                        egui::Frame::group(ui.style())
+                                            .fill(egui::Color32::from_rgb(16, 20, 28))
+                                            .stroke(egui::Stroke::new(
+                                                1.0,
+                                                amp_color.gamma_multiply(0.45),
+                                            ))
+                                            .inner_margin(egui::Margin::same(8))
+                                            .show(ui, |ui| {
                                             serum_adsr_screen(
                                                 ui,
                                                 &mut instrument.synth.amp_adsr,
@@ -6982,7 +7058,7 @@ impl eframe::App for DawApp {
                             ) {
                                 "Open Plugin Editor"
                             } else {
-                                "🎹 Instrument Settings"
+                                "Instrument Settings"
                             };
                             if ui.button(editor_button).clicked() {
                                 self.plugin_editor_part =
@@ -7123,7 +7199,7 @@ impl eframe::App for DawApp {
                             active_clip_changed = true;
                             self.midi_status_message = Some("Duplicated loop length.".to_string());
                         }
-                        if ui.button("🗑 Clear").clicked() {
+                        if ui.button("Clear").clicked() {
                             self.active_midi_clip.clear();
                             active_clip_changed = true;
                             self.midi_status_message = Some("Cleared all notes.".to_string());
@@ -7189,7 +7265,7 @@ impl eframe::App for DawApp {
                 ui.group(|ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
-                        ui.heading("🎛 Multi-Track Mixer Console");
+                        ui.heading("Multi-Track Mixer Console");
                         ui.separator();
                         ui.label(
                             egui::RichText::new(
@@ -7377,7 +7453,7 @@ impl eframe::App for DawApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                         ui.heading("Audio Clip Timeline");
-                        if ui.button("📂 Open Audio File...").clicked() {
+                        if ui.button("Open Audio File...").clicked() {
                             self.open_audio_dialog(frame);
                         }
                         if ui.button("✖ Clear Clip").clicked() {
@@ -7515,11 +7591,19 @@ impl eframe::App for DawApp {
             // 7. SETTINGS SECTION
             if self.active_view == ActiveView::Settings {
                 ui.group(|ui| {
-                    ui.heading("⚙ Settings");
+                    ui.horizontal(|ui| {
+                        self.icons.show(ui, crate::ui::icons::IconName::Settings);
+                        ui.heading("Settings");
+                    });
+                    ui.add_space(8.0);
+                    ui.separator();
                     ui.add_space(8.0);
 
-                    ui.group(|ui| {
-                        ui.label(egui::RichText::new("🔊 Audio").strong().size(16.0));
+                    {
+                        ui.horizontal(|ui| {
+                            self.icons.show(ui, crate::ui::icons::IconName::Volume);
+                            ui.label(egui::RichText::new("Audio").strong().size(16.0));
+                        });
                         ui.add_space(4.0);
                         let previous_input = self.settings.audio_input_device.clone();
                         let previous_output = self.settings.audio_output_device.clone();
@@ -7601,16 +7685,23 @@ impl eframe::App for DawApp {
                         if let Some(error) = &self.engine_error {
                             ui.colored_label(egui::Color32::LIGHT_RED, error);
                         }
-                    });
+                    }
 
-                    ui.add_space(12.0);
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
 
                     // VST Plugin Custom Paths
-                    ui.group(|ui| {
+                    {
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("🔌 VST Plugin Search Paths").strong().size(16.0));
+                            self.icons.show(ui, crate::ui::icons::IconName::ExternalPlugin);
+                            ui.label(egui::RichText::new("VST Plugin Search Paths").strong().size(16.0));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button("🔄 Scan Plugins").clicked() {
+                                let scan_handle = self.icons.get(crate::ui::icons::IconName::ScanPlugins);
+                                if ui.add(egui::Button::image_and_text(
+                                    egui::Image::new(scan_handle).fit_to_exact_size(egui::vec2(14.0, 14.0)),
+                                    "Scan Plugins",
+                                )).clicked() {
                                     self.plugin_scanner.custom_paths = self.settings.vst_custom_paths.clone();
                                     let found = self.plugin_scanner.scan();
                                     self.plugin_manager_status = Some(format!("Found {} plugins in system and custom paths.", found.len()));
@@ -7636,10 +7727,18 @@ impl eframe::App for DawApp {
                                         ui.label(format!("{}", idx + 1));
                                         ui.label(egui::RichText::new(path.display().to_string()).small().monospace());
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            if ui.small_button("✖ Remove").clicked() {
+                                            let remove_handle = self.icons.get(crate::ui::icons::IconName::Remove);
+                                            if ui.add(egui::Button::image_and_text(
+                                                egui::Image::new(remove_handle).fit_to_exact_size(egui::vec2(14.0, 14.0)),
+                                                "Remove",
+                                            ).small()).clicked() {
                                                 to_remove = Some(idx);
                                             }
-                                            if ui.small_button("📂 Open").clicked() {
+                                            let open_handle = self.icons.get(crate::ui::icons::IconName::OpenFolder);
+                                            if ui.add(egui::Button::image_and_text(
+                                                egui::Image::new(open_handle).fit_to_exact_size(egui::vec2(14.0, 14.0)),
+                                                "Open",
+                                            ).small()).clicked() {
                                                 let _ = std::process::Command::new("xdg-open").arg(path).spawn();
                                             }
                                         });
@@ -7651,7 +7750,7 @@ impl eframe::App for DawApp {
                                 }
                             });
                         }
-                    });
+                    }
 
                     // Scan status
                     if let Some(status) = &self.plugin_manager_status {
@@ -7659,12 +7758,15 @@ impl eframe::App for DawApp {
                         ui.add_space(4.0);
                     }
 
-                    ui.add_space(12.0);
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
 
                     // Drumkit/Sample Custom Paths
-                    ui.group(|ui| {
+                    {
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("🥁 Drumkit / Sample Search Paths").strong().size(16.0));
+                            self.icons.show(ui, crate::ui::icons::IconName::Folder);
+                            ui.label(egui::RichText::new("Drumkit / Sample Search Paths").strong().size(16.0));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.button("+ Add Folder").clicked() {
                                     if let Some(folder) = rfd::FileDialog::new().pick_folder() {
@@ -7687,10 +7789,18 @@ impl eframe::App for DawApp {
                                         ui.label(format!("{}", idx + 1));
                                         ui.label(egui::RichText::new(path.display().to_string()).small().monospace());
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            if ui.small_button("✖ Remove").clicked() {
+                                            let remove_handle = self.icons.get(crate::ui::icons::IconName::Remove);
+                                            if ui.add(egui::Button::image_and_text(
+                                                egui::Image::new(remove_handle).fit_to_exact_size(egui::vec2(14.0, 14.0)),
+                                                "Remove",
+                                            ).small()).clicked() {
                                                 to_remove = Some(idx);
                                             }
-                                            if ui.small_button("📂 Open").clicked() {
+                                            let open_handle = self.icons.get(crate::ui::icons::IconName::OpenFolder);
+                                            if ui.add(egui::Button::image_and_text(
+                                                egui::Image::new(open_handle).fit_to_exact_size(egui::vec2(14.0, 14.0)),
+                                                "Open",
+                                            ).small()).clicked() {
                                                 let _ = std::process::Command::new("xdg-open").arg(path).spawn();
                                             }
                                         });
@@ -7702,11 +7812,15 @@ impl eframe::App for DawApp {
                                 }
                             });
                         }
-                    });
+                    }
 
-                    ui.add_space(12.0);
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
 
-                    ui.collapsing("⌨ Shortcuts", |ui| {
+                    ui.horizontal(|ui| {
+                        self.icons.show(ui, crate::ui::icons::IconName::KeyboardShortcuts);
+                        ui.collapsing("Shortcuts", |ui| {
                         ui.label(
                             egui::RichText::new("Piano Roll")
                                 .strong()
@@ -7740,11 +7854,14 @@ impl eframe::App for DawApp {
                                 .color(egui::Color32::GRAY),
                         );
                     });
+                    });
 
-                    ui.add_space(12.0);
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
 
                     // Info
-                    ui.collapsing("ℹ About", |ui| {
+                    ui.collapsing("About", |ui| {
                         ui.label("Oxide DAW v0.1.0");
                         ui.label("A learning-oriented Digital Audio Workstation built from scratch in Rust");
                         ui.add_space(4.0);
@@ -7758,11 +7875,15 @@ impl eframe::App for DawApp {
                         });
                     });
 
-                    ui.add_space(12.0);
-                    ui.group(|ui| {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    {
                         ui.horizontal(|ui| {
+                            self.icons.show(ui, crate::ui::icons::IconName::Updates);
                             ui.label(
-                                egui::RichText::new("⬆ Updates")
+                                egui::RichText::new("Updates")
                                     .strong()
                                     .size(16.0),
                             );
@@ -7826,7 +7947,7 @@ impl eframe::App for DawApp {
                             .small()
                             .color(egui::Color32::GRAY),
                         );
-                    });
+                    }
                 });
 
                 ui.add_space(4.0);

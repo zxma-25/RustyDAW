@@ -85,7 +85,7 @@ pub fn show_reverb_editor(ui: &mut egui::Ui, config: &mut ReverbConfig) -> bool 
         .stroke(Stroke::new(1.0, Color32::from_rgb(48, 68, 92)))
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
-            changed |= fx_header(ui, "🌊 REVERB", "Stereo Room", &mut config.enabled, accent);
+            changed |= fx_header(ui, "REVERB", "Stereo Room", &mut config.enabled, accent);
             ui.add_space(6.0);
 
             // Impulse response decay visualizer
@@ -218,7 +218,7 @@ pub fn show_delay_editor(ui: &mut egui::Ui, config: &mut DelayConfig) -> bool {
         .stroke(Stroke::new(1.0, Color32::from_rgb(66, 52, 92)))
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
-            changed |= fx_header(ui, "🔁 STEREO DELAY", "Ping-Pong", &mut config.enabled, accent);
+            changed |= fx_header(ui, "STEREO DELAY", "Ping-Pong", &mut config.enabled, accent);
             ui.add_space(6.0);
 
             let desired = vec2(ui.available_width().max(260.0), 118.0);
@@ -346,7 +346,7 @@ pub fn show_compressor_editor(ui: &mut egui::Ui, config: &mut CompressorConfig) 
         .stroke(Stroke::new(1.0, Color32::from_rgb(44, 78, 66)))
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
-            changed |= fx_header(ui, "🔧 COMPRESSOR", "Dynamics", &mut config.enabled, accent);
+            changed |= fx_header(ui, "COMPRESSOR", "Dynamics", &mut config.enabled, accent);
             ui.add_space(6.0);
 
             let desired = vec2(ui.available_width().max(260.0), 124.0);
