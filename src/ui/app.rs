@@ -3462,7 +3462,18 @@ impl eframe::App for DawApp {
                             self.icons.show(ui, crate::ui::icons::IconName::Browser);
                             ui.heading(egui::RichText::new("Browser").size(16.0).color(egui::Color32::from_rgb(180, 200, 220)));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("⛶").on_hover_text("Toggle sidebar").clicked() {
+                                let collapse_handle = self.icons.get(crate::ui::icons::IconName::BrowserCollapse);
+                                if ui
+                                    .add(
+                                        egui::Button::image(
+                                            egui::Image::new(collapse_handle)
+                                                .fit_to_exact_size(egui::vec2(16.0, 16.0)),
+                                        )
+                                        .small(),
+                                    )
+                                    .on_hover_text("Collapse sidebar")
+                                    .clicked()
+                                {
                                     self.sidebar_open = !self.sidebar_open;
                                 }
                             });
@@ -3514,7 +3525,18 @@ impl eframe::App for DawApp {
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new("DRUMKITS").small().strong().color(egui::Color32::from_rgb(120, 140, 160)));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("➕").on_hover_text("Add drumkit folder").clicked() {
+                                let add_handle = self.icons.get(crate::ui::icons::IconName::Add);
+                                if ui
+                                    .add(
+                                        egui::Button::image(
+                                            egui::Image::new(add_handle)
+                                                .fit_to_exact_size(egui::vec2(14.0, 14.0)),
+                                        )
+                                        .small(),
+                                    )
+                                    .on_hover_text("Add drumkit folder")
+                                    .clicked()
+                                {
                                     self.file_dialog_kind = FileDialogKind::DrumkitFolder;
                                     let (tx, rx) = channel();
                                     self.file_dialog_rx = Some(rx);
@@ -3534,7 +3556,7 @@ impl eframe::App for DawApp {
                         if self.settings.drumkit_custom_paths.is_empty() {
                             ui.label(egui::RichText::new("No drumkit folders configured").small().italics().color(egui::Color32::from_rgb(100, 110, 120)));
                             ui.add_space(4.0);
-                            ui.label(egui::RichText::new("Click ➕ to add a folder with .wav/.mp3 samples").small().italics().color(egui::Color32::from_rgb(80, 90, 100)));
+                            ui.label(egui::RichText::new("Click + to add a folder with .wav/.mp3 samples").small().italics().color(egui::Color32::from_rgb(80, 90, 100)));
                         } else {
                             // Scrollable area for drumkit folders
                             egui::ScrollArea::vertical()
@@ -3737,7 +3759,16 @@ impl eframe::App for DawApp {
             egui::Area::new(egui::Id::unique("sidebar_toggle"))
                 .anchor(egui::Align2::LEFT_CENTER, egui::vec2(4.0, 0.0))
                 .show(ui.ctx(), |ui| {
-                    if ui.add_sized([32.0, 48.0], egui::Button::new("▶").fill(egui::Color32::from_rgb(38, 42, 50)))
+                    let expand_handle = self.icons.get(crate::ui::icons::IconName::BrowserExpand);
+                    if ui
+                        .add_sized(
+                            [32.0, 48.0],
+                            egui::Button::image(
+                                egui::Image::new(expand_handle)
+                                    .fit_to_exact_size(egui::vec2(16.0, 16.0)),
+                            )
+                            .fill(egui::Color32::from_rgb(38, 42, 50)),
+                        )
                         .on_hover_text("Expand sidebar")
                         .clicked()
                     {
@@ -4321,11 +4352,41 @@ impl eframe::App for DawApp {
                                         .stroke(egui::Stroke::new(1.0, section_border)),
                                     )
                                 };
-                                if icon_btn(ui, "➖").clicked() {
+                                let zoom_out_handle = self.icons.get(crate::ui::icons::IconName::ZoomOut);
+                                if ui
+                                    .add_sized(
+                                        [30.0, 28.0],
+                                        egui::Button::image(
+                                            egui::Image::new(zoom_out_handle)
+                                                .fit_to_exact_size(egui::vec2(16.0, 16.0))
+                                                .tint(text_primary),
+                                        )
+                                        .fill(bg_panel)
+                                        .corner_radius(egui::CornerRadius::same(4))
+                                        .stroke(egui::Stroke::new(1.0, section_border)),
+                                    )
+                                    .on_hover_text("Zoom out")
+                                    .clicked()
+                                {
                                     self.arrangement_state.beat_width =
                                         (self.arrangement_state.beat_width - 4.0).max(12.0);
                                 }
-                                if icon_btn(ui, "➕").clicked() {
+                                let zoom_in_handle = self.icons.get(crate::ui::icons::IconName::ZoomIn);
+                                if ui
+                                    .add_sized(
+                                        [30.0, 28.0],
+                                        egui::Button::image(
+                                            egui::Image::new(zoom_in_handle)
+                                                .fit_to_exact_size(egui::vec2(16.0, 16.0))
+                                                .tint(text_primary),
+                                        )
+                                        .fill(bg_panel)
+                                        .corner_radius(egui::CornerRadius::same(4))
+                                        .stroke(egui::Stroke::new(1.0, section_border)),
+                                    )
+                                    .on_hover_text("Zoom in")
+                                    .clicked()
+                                {
                                     self.arrangement_state.beat_width =
                                         (self.arrangement_state.beat_width + 4.0).min(80.0);
                                 }
@@ -4421,8 +4482,19 @@ impl eframe::App for DawApp {
 
                             let add_lane_enabled = self.arrangement.lane_count
                                 < crate::audio::arrangement::MAX_ARRANGEMENT_LANES;
+                            let add_lane_handle = self.icons.get(crate::ui::icons::IconName::AddPlaylistLane);
                             let add_lane = ui.add_enabled_ui(add_lane_enabled, |ui| {
-                                action_btn(ui, "＋ Add Lane", accent_cyan)
+                                ui.add(
+                                    egui::Button::image_and_text(
+                                        egui::Image::new(add_lane_handle)
+                                            .fit_to_exact_size(egui::vec2(15.0, 15.0))
+                                            .tint(egui::Color32::from_rgb(18, 20, 24)),
+                                        egui::RichText::new("Add Lane").size(11.5).strong().color(egui::Color32::from_rgb(18, 20, 24)),
+                                    )
+                                    .fill(accent_cyan)
+                                    .corner_radius(egui::CornerRadius::same(4))
+                                    .min_size(egui::vec2(0.0, 28.0)),
+                                )
                             });
                             if add_lane.inner.clicked() {
                                 match self.arrangement.add_lane() {
@@ -4437,7 +4509,21 @@ impl eframe::App for DawApp {
                                 }
                             }
 
-                            if action_btn(ui, "➕ Add Pattern Clip", accent_cyan).clicked() {
+                            let add_clip_handle = self.icons.get(crate::ui::icons::IconName::AddPatternClip);
+                            if ui
+                                .add(
+                                    egui::Button::image_and_text(
+                                        egui::Image::new(add_clip_handle)
+                                            .fit_to_exact_size(egui::vec2(15.0, 15.0))
+                                            .tint(egui::Color32::from_rgb(18, 20, 24)),
+                                        egui::RichText::new("Add Pattern Clip").size(11.5).strong().color(egui::Color32::from_rgb(18, 20, 24)),
+                                    )
+                                    .fill(accent_cyan)
+                                    .corner_radius(egui::CornerRadius::same(4))
+                                    .min_size(egui::vec2(0.0, 28.0)),
+                                )
+                                .clicked()
+                            {
                                 self.create_pattern_clip_in_playlist();
                             }
 
@@ -4880,7 +4966,15 @@ impl eframe::App for DawApp {
                                         );
                                     }
                                     ui.separator();
-                                    if ui.button("＋ Add New Pattern").clicked() {
+                                    let add_pat_handle = self.icons.get(crate::ui::icons::IconName::Add);
+                                    if ui
+                                        .add(egui::Button::image_and_text(
+                                            egui::Image::new(add_pat_handle)
+                                                .fit_to_exact_size(egui::vec2(14.0, 14.0)),
+                                            "Add New Pattern",
+                                        ))
+                                        .clicked()
+                                    {
                                         add_new_pattern = true;
                                         ui.close();
                                     }
@@ -6321,7 +6415,11 @@ impl eframe::App for DawApp {
                                                     if ui
                                                         .add_enabled(
                                                             self.instrument_sample_load_rx.is_none(),
-                                                            egui::Button::new("＋  Choose Audio")
+                                                            egui::Button::image_and_text(
+                                                                egui::Image::new(self.icons.get(crate::ui::icons::IconName::Add))
+                                                                    .fit_to_exact_size(egui::vec2(14.0, 14.0)),
+                                                                "Choose Audio",
+                                                            )
                                                                 .fill(egui::Color32::from_rgb(
                                                                     0, 105, 120,
                                                                 )),
@@ -7162,7 +7260,15 @@ impl eframe::App for DawApp {
                         ui.separator();
 
                         // Quantize Button
-                        if ui.button("⏱ Quantize").clicked() {
+                        let quantize_handle = self.icons.get(crate::ui::icons::IconName::Quantize);
+                        if ui
+                            .add(egui::Button::image_and_text(
+                                egui::Image::new(quantize_handle)
+                                    .fit_to_exact_size(egui::vec2(14.0, 14.0)),
+                                "Quantize",
+                            ))
+                            .clicked()
+                        {
                             let grid = self.piano_roll_state.snap_grid;
                             self.active_midi_clip.quantize(grid);
                             active_clip_changed = true;
@@ -7706,7 +7812,15 @@ impl eframe::App for DawApp {
                                     let found = self.plugin_scanner.scan();
                                     self.plugin_manager_status = Some(format!("Found {} plugins in system and custom paths.", found.len()));
                                 }
-                                if ui.button("+ Add Folder").clicked() {
+                                let add_folder_handle = self.icons.get(crate::ui::icons::IconName::Add);
+                                if ui
+                                    .add(egui::Button::image_and_text(
+                                        egui::Image::new(add_folder_handle)
+                                            .fit_to_exact_size(egui::vec2(14.0, 14.0)),
+                                        "Add Folder",
+                                    ))
+                                    .clicked()
+                                {
                                     if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                                         self.settings.vst_custom_paths.push(folder);
                                         self.save_settings();
@@ -7768,7 +7882,15 @@ impl eframe::App for DawApp {
                             self.icons.show(ui, crate::ui::icons::IconName::Folder);
                             ui.label(egui::RichText::new("Drumkit / Sample Search Paths").strong().size(16.0));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button("+ Add Folder").clicked() {
+                                let add_folder_handle = self.icons.get(crate::ui::icons::IconName::Add);
+                                if ui
+                                    .add(egui::Button::image_and_text(
+                                        egui::Image::new(add_folder_handle)
+                                            .fit_to_exact_size(egui::vec2(14.0, 14.0)),
+                                        "Add Folder",
+                                    ))
+                                    .clicked()
+                                {
                                     if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                                         self.settings.drumkit_custom_paths.push(folder);
                                         self.save_settings();
