@@ -91,6 +91,18 @@ pub enum AudioCommand {
         slice_idx: usize,
     },
     StopFluxPreview,
+
+    // Live MIDI Input (hardware MIDI / virtual PC keyboard)
+    LiveNoteOn {
+        note: u8,
+        velocity: u8,
+        track_idx: usize,
+    },
+    LiveNoteOff {
+        note: u8,
+        track_idx: usize,
+    },
+    AllLiveNotesOff,
 }
 
 /// Telemetry metrics sent from the real-time Audio Thread (Producer) to the UI (Consumer).

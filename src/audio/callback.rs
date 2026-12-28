@@ -669,6 +669,13 @@ impl AudioProcessor {
                 AudioCommand::StopFluxPreview => {
                     self.flux_preview = None;
                 }
+                AudioCommand::LiveNoteOn { note, velocity, track_idx } => {
+                    let _ = (note, velocity, track_idx);
+                }
+                AudioCommand::LiveNoteOff { note, track_idx } => {
+                    let _ = (note, track_idx);
+                }
+                AudioCommand::AllLiveNotesOff => {}
             }
         }
     }
