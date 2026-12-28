@@ -3919,7 +3919,9 @@ impl eframe::App for DawApp {
                 .corner_radius(egui::CornerRadius::same(6))
                 .inner_margin(egui::Margin::symmetric(12, 8))
                 .show(ui, |ui| {
-                    ui.with_layout(
+                    ui.set_max_height(32.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), 32.0),
                         egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
                         |ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
