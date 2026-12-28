@@ -13,6 +13,7 @@ pub struct DawSettings {
     pub audio_input_device: Option<String>,
     pub audio_output_device: Option<String>,
     pub time_display_format: TimeDisplayFormat,
+    pub record_countdown_beats: u32,
 }
 
 impl Default for DawSettings {
@@ -27,6 +28,7 @@ impl Default for DawSettings {
             audio_input_device: None,
             audio_output_device: None,
             time_display_format: TimeDisplayFormat::default(),
+            record_countdown_beats: 0,
         }
     }
 }
@@ -69,6 +71,11 @@ impl DawSettings {
                         }
                         "time_display_format" => {
                             settings.time_display_format = TimeDisplayFormat::from_setting(val);
+                        }
+                        "record_countdown_beats" => {
+                            if let Ok(num) = val.parse::<u32>() {
+                                settings.record_countdown_beats = num.min(32);
+                            }
                         }
                         "track_vol_0" => {
                             if let Ok(num) = val.parse::<f32>() {
@@ -151,7 +158,8 @@ impl DawSettings {
              track_pan_3 = {:.3}\n\
              audio_input_device = {}\n\
              audio_output_device = {}\n\
-             time_display_format = \"{}\"\n",
+             time_display_format = \"{}\"\n\
+             record_countdown_beats = {}\n",
             self.volume,
             self.bpm,
             self.track_volumes[0],
@@ -165,6 +173,7 @@ impl DawSettings {
             encode_setting_string(self.audio_input_device.as_deref()),
             encode_setting_string(self.audio_output_device.as_deref()),
             self.time_display_format.as_str(),
+            self.record_countdown_beats,
         );
 
         for (idx, p) in self.vst_custom_paths.iter().enumerate() {
@@ -208,6 +217,7 @@ mod tests {
             audio_input_device: Some("Input \"A\"".to_string()),
             audio_output_device: Some("Output B".to_string()),
             time_display_format: TimeDisplayFormat::MsCs,
+            record_countdown_beats: 3,
         };
 
         let temp_dir = std::env::temp_dir();

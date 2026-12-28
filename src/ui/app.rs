@@ -590,6 +590,10 @@ pub struct DawApp {
     virtual_midi_octave: i8,
     virtual_midi_velocity: u8,
     held_virtual_keys: std::collections::HashSet<egui::Key>,
+    midi_record_enabled: bool,
+    record_countdown_beats: u32,
+    record_countdown_remaining: f64,
+    active_recorded_notes: Vec<(u8, u8, f64)>,
 
     // Icons
     icons: IconSet,
@@ -692,6 +696,7 @@ impl DawApp {
         });
 
         let settings_time_display_format = settings.time_display_format;
+        let settings_record_countdown_beats = settings.record_countdown_beats;
         let mut app = Self {
             oxide_icon,
             engine,
@@ -809,6 +814,10 @@ impl DawApp {
             virtual_midi_octave: 4,
             virtual_midi_velocity: 100,
             held_virtual_keys: std::collections::HashSet::new(),
+            midi_record_enabled: false,
+            record_countdown_beats: settings_record_countdown_beats,
+            record_countdown_remaining: 0.0,
+            active_recorded_notes: Vec::new(),
             icons: IconSet::new(&cc.egui_ctx),
         };
 
@@ -4166,6 +4175,106 @@ impl eframe::App for DawApp {
                                     self.send_command(AudioCommand::AllLiveNotesOff);
                                 }
                             }
+
+                            // --- MIDI Record toggle ---
+                            let rec_active = self.midi_record_enabled;
+                            let rec_counting_in = rec_active && self.record_countdown_remaining > 0.0;
+                            let rec_fill = if rec_counting_in {
+                                accent_amber
+                            } else if rec_active {
+                                egui::Color32::from_rgb(215, 55, 55)
+                            } else {
+                                bg_panel
+                            };
+                            let rec_border = if rec_counting_in {
+                                accent_amber
+                            } else if rec_active {
+                                egui::Color32::from_rgb(235, 75, 75)
+                            } else {
+                                transport_border
+                            };
+                            let rec_handle = if rec_active {
+                                self.icons.get(crate::ui::icons::IconName::MidiRecordEnabled)
+                            } else {
+                                self.icons.get(crate::ui::icons::IconName::MidiRecordDisabled)
+                            };
+                            let rec_tooltip = if rec_counting_in {
+                                format!("MIDI Recording (count-in: {:.0}) — Click to stop", self.record_countdown_remaining.ceil())
+                            } else if rec_active {
+                                "MIDI Recording active — Click to stop (right-click for countdown)"
+                                    .to_string()
+                            } else {
+                                "MIDI Record — Click to record (right-click for countdown)"
+                                    .to_string()
+                            };
+                            let rec_response = ui
+                                .add_sized(
+                                    [38.0, 32.0],
+                                    egui::Button::image(
+                                        egui::Image::new(rec_handle)
+                                            .fit_to_exact_size(egui::vec2(16.0, 16.0))
+                                            .tint(if rec_active {
+                                                egui::Color32::from_rgb(18, 20, 24)
+                                            } else {
+                                                egui::Color32::from_rgb(220, 75, 75)
+                                            }),
+                                    )
+                                    .fill(rec_fill)
+                                    .corner_radius(egui::CornerRadius::same(4))
+                                    .stroke(egui::Stroke::new(1.0, rec_border)),
+                                )
+                                .on_hover_text(rec_tooltip);
+                            if rec_response.clicked() {
+                                self.midi_record_enabled = !self.midi_record_enabled;
+                                if self.midi_record_enabled {
+                                    self.record_countdown_remaining = self.record_countdown_beats as f64;
+                                    self.active_recorded_notes.clear();
+                                    if !self.playing {
+                                        self.send_command(AudioCommand::Play);
+                                    }
+                                } else {
+                                    self.record_countdown_remaining = 0.0;
+                                    self.active_recorded_notes.clear();
+                                    self.held_virtual_keys.clear();
+                                    self.send_command(AudioCommand::AllLiveNotesOff);
+                                }
+                            }
+                            rec_response.context_menu(|ui| {
+                                ui.label(egui::RichText::new("Record Countdown").strong());
+                                ui.separator();
+                                for (beats, label) in [
+                                    (0u32, "Off / No Countdown"),
+                                    (3u32, "3 counts"),
+                                    (5u32, "5 counts"),
+                                ] {
+                                    if ui
+                                        .selectable_label(self.record_countdown_beats == beats, label)
+                                        .clicked()
+                                    {
+                                        self.record_countdown_beats = beats;
+                                        self.settings.record_countdown_beats = beats;
+                                        self.persist_settings();
+                                        ui.close();
+                                    }
+                                }
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.label("Custom:");
+                                    let mut custom = self.record_countdown_beats.max(1);
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut custom)
+                                                .range(1..=32)
+                                                .suffix(" counts"),
+                                        )
+                                        .changed()
+                                    {
+                                        self.record_countdown_beats = custom;
+                                        self.settings.record_countdown_beats = custom;
+                                        self.persist_settings();
+                                    }
+                                });
+                            });
 
                             // --- Metronome ---
                             let metronome_active = self.metronome_enabled;
